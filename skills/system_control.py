@@ -111,7 +111,37 @@ def open_url(url: str) -> str:
 # ======================================================================
 # System state
 # ======================================================================
-def system_status() -> dict:
+def _busiest_processes(n: int = 5) -> list[dict]:
+    """Top processes by CPU and memory. Slow on this laptop (reading each
+    process costs about 4 s in total, likely the security software), so
+    only on request. CPU needs two readings: a first read always says 0%."""
+    import time
+
+    import psutil
+
+    procs = list(psutil.process_iter(["name"]))
+    for p in procs:
+        try:
+            p.cpu_percent(None)          # prime: the first reading is always 0
+        except Exception:
+            pass
+    time.sleep(1.0)
+    rows = []
+    for p in procs:
+        if p.info["name"] in ("System Idle Process", "Idle"):
+            continue                    # spare CPU, not a program
+        try:
+            rows.append({"name": p.info["name"], "cpu": p.cpu_percent(None),
+                         "memory_gb": round(p.memory_info().rss / 1e9, 2)})
+        except Exception:
+            pass
+    cores = psutil.cpu_count(logical=True) or 1
+    for r in rows:
+        r["cpu"] = round(r["cpu"] / cores, 1)   # as a share of the whole machine
+    return sorted(rows, key=lambda r: (r["cpu"], r["memory_gb"]), reverse=True)[:n]
+
+
+def system_status(processes: bool = False) -> dict:
     import psutil
 
     out: dict = {
@@ -144,13 +174,11 @@ def system_status() -> dict:
             }
     except Exception:
         pass
-    try:
-        out["top_processes"] = sorted(
-            ({"name": p.info["name"], "cpu": p.info["cpu_percent"]}
-             for p in psutil.process_iter(["name", "cpu_percent"])),
-            key=lambda d: d["cpu"] or 0, reverse=True)[:5]
-    except Exception:
-        pass
+    if processes:
+        try:
+            out["busiest_processes"] = _busiest_processes()
+        except Exception as e:
+            out["busiest_processes"] = f"couldn't read processes: {e}"
     return out
 
 
@@ -409,9 +437,13 @@ def register(reg) -> None:
     reg.add("open_url", "Open a website in the default browser.",
             obj({"url": s("URL or domain.")}, ["url"]), open_url)
 
-    reg.add("system_status", "Battery, CPU, RAM, disk and the busiest processes. "
-            "Use for 'how's my laptop', 'battery', 'why is it slow'.",
-            obj({}), system_status)
+    reg.add("system_status", "Battery, CPU, RAM and disk, in under a second. Use "
+            "for 'how's my laptop', 'battery', 'how much memory'.",
+            obj({"processes": boolean("Also list the busiest programs by CPU and "
+                                      "memory. Only when asked which programs are "
+                                      "using resources or why it's slow: takes "
+                                      "about 5 seconds.")}),
+            system_status)
 
     reg.add("set_volume", "Set system output volume, 0 to 100.",
             obj({"level": integer("0-100.")}, ["level"]), set_volume)

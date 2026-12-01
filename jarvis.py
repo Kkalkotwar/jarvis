@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -27,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core.brain import Brain          # noqa: E402
 from core.config import Config        # noqa: E402
 from core.consent import describe_action, parse_yes_no  # noqa: E402
+from core.speech_stream import SentenceSplitter  # noqa: E402
 from core.memory import Memory        # noqa: E402
 from skills.registry import Registry  # noqa: E402
 
@@ -41,6 +43,10 @@ if sys.platform == "win32":
             msvcrt.getch()  # consume it
             return True
         return False
+
+    def _flush_keys() -> None:
+        while msvcrt.kbhit():
+            msvcrt.getch()
 else:
     import select
 
@@ -50,6 +56,11 @@ else:
             sys.stdin.readline()
             return True
         return False
+
+    def _flush_keys() -> None:
+        while select.select([sys.stdin], [], [], 0)[0]:
+            if not sys.stdin.readline():
+                break               # end of input (not a terminal)
 
 BANNER = r"""
    ╦┌─┐┬─┐┬  ┬┬┌─┐
@@ -62,20 +73,51 @@ GOODBYES = {"goodbye jarvis", "shut down", "shutdown", "power down",
             "goodnight jarvis", "good night jarvis", "exit", "quit"}
 # End the conversation without shutting down: voice mode stops listening
 # for follow-ups and waits for the wake word / ENTER again. In text mode,
-# where there's nothing to go back to, these quit.
-SIGN_OFFS = {"bye", "bye bye", "bye jarvis", "ok bye", "okay bye", "that's all",
-             "thats all", "that's all jarvis", "thats all jarvis", "that's all for now",
-             "thanks that's all", "thank you that's all", "stop listening", "go to sleep"}
+# where there's nothing to go back to, these quit. Matched give or take
+# the assistant's name and the words in _AROUND_SIGN_OFF at either end.
+SIGN_OFFS = {"bye", "bye bye", "that's all", "thats all", "that is all", "that's all for now",
+             "thats all for now", "stop listening", "go to sleep"}
+_AROUND_SIGN_OFF = {"ok", "okay", "so", "alright", "well", "then", "thanks"}
+
+# Said the instant a reply has to wait for a tool (the tool, then another
+# model call: seconds of silence otherwise). Rendered once at start-up, so
+# they play with no delay. voice.acknowledge_tools: false turns them off.
+ACKS = ("One moment, {addr}.", "On it, {addr}.", "Just a second, {addr}.")
 
 
-def exit_intent(text: str) -> str | None:
-    """'quit', 'end' (the conversation, not JARVIS) or None for anything else.
-    Whisper adds punctuation ("Bye, Jarvis."), so that's stripped first."""
-    clean = " ".join(re.sub(r"[^\w\s']", " ", text.lower()).split())
+def _plain(text: str) -> str:
+    """Lower case, no punctuation (Whisper adds it: "Bye, Jarvis.")."""
+    return " ".join(re.sub(r"[^\w\s']", " ", text.lower()).split())
+
+
+def _is_sign_off(phrase: str, name: str) -> bool:
+    """"Okay, bye Jarvis.", "So bye.", "That's all, Jarvis." Whisper often
+    writes "bye" as "by" ("Okay, by Jarvis." in the 1 Dec log)."""
+    plain = _plain(phrase).replace("thank you", "thanks")
+    words = ["bye" if w == "by" else w for w in plain.split() if w != name]
+    while words and words[0] in _AROUND_SIGN_OFF:
+        words.pop(0)
+    while words and words[-1] in _AROUND_SIGN_OFF:
+        words.pop()
+    return " ".join(words) in SIGN_OFFS
+
+
+def exit_intent(text: str, name: str = "jarvis") -> str | None:
+    """'quit', 'end' (the conversation, not JARVIS), 'after' (reply, then
+    end the conversation) or None for anything else."""
+    name = name.lower()
+    clean = _plain(text)
     if clean in GOODBYES or clean.startswith("goodbye"):
         return "quit"
-    if clean in SIGN_OFFS:
+    if _is_sign_off(clean, name):
         return "end"
+    # A farewell closing a longer message ("Nothing much, just having my
+    # dinner. So bye.") deserves its reply; then the conversation's over.
+    parts = [p for p in re.split(r"[.!?,;]+", text) if p.strip()]
+    if len(parts) > 1:
+        last = _plain(parts[-1])
+        if _is_sign_off(last, name) or last in GOODBYES or last.startswith("goodbye"):
+            return "after"
     return None
 
 
@@ -94,12 +136,31 @@ class Jarvis:
 
         self.speaker = None
         self.ears = None
+        self.speech = None      # SpeechQueue: streamed replies, sentence by sentence
+        self._acks: list[tuple[str, Path]] = []   # (text, rendered file), see ACKS
+        self._ack_count = 0
+        self._first_line = True     # next spoken sentence starts a new "Jarvis:" line
+        self._acked = False         # this turn opened with an acknowledgement
+        self._answer_at = None      # when this turn's real answer started playing
+        self._turn_heard: dict = {} # Ears.last_timing for this turn's request
+        # Set when a real sentence starts being synthesised (or the turn
+        # ends): stops _keep_voice_warm.
+        self._voice_in_use = threading.Event()
+        self._keeping_warm = False
         if not self.text_mode:
             from core.voice_in import Ears
-            from core.voice_out import Speaker
+            from core.voice_out import Speaker, SpeechQueue
 
             self.speaker = Speaker(self.cfg)
             self.ears = Ears(self.cfg, speaker=self.speaker)
+            self.ears.on_speech = self._on_speech
+            self.ears.on_pause = self._on_pause
+            if self.cfg.get("voice.streaming", True):
+                self.speech = SpeechQueue(self.speaker)
+                self.speech.on_start = self._show_spoken
+        # Set while a confirmation question is being asked and answered, so
+        # the interruption watcher doesn't grab the mic or the keyboard.
+        self._confirming = threading.Event()
 
         self.brain = Brain(self.cfg, self.registry, self.memory,
                            confirm_fn=self.confirm)
@@ -113,8 +174,12 @@ class Jarvis:
     # ------------------------------------------------------------------
     def say(self, text: str) -> None:
         print(f"\n  {self.cfg.assistant_name}: {text}\n")
+        self._first_line = True         # streamed lines after this get their own label
+        self._voice_in_use.set()        # real speech now: stop keeping the voice warm
         if not self.speaker:
             return
+        if self.speech:
+            self.speech.wait_idle()     # never talk over a streamed reply
         if self.text_mode or not self.ears:
             self.speaker.say(text)
             return
@@ -123,6 +188,7 @@ class Jarvis:
     def _speak_interruptibly(self, text: str) -> None:
         """Speak, but stop the instant the user tries to interrupt —
         a keypress in push mode, your voice in wake-word/always mode."""
+        self._forget_earlier_keys()
         thread = threading.Thread(target=self.speaker.say, args=(text,), daemon=True)
         thread.start()
         mode = self.cfg.get("wake_word.mode", "openwakeword")
@@ -144,16 +210,206 @@ class Jarvis:
         if self.text_mode or not self.ears:
             print(f"\n  [confirm] {action}\n            {json.dumps(args)[:200]}")
             return bool(parse_yes_no(input("  Proceed? (y/n): ")))
-        for attempt in range(2):
-            self.say(f"That will {action}. Shall I go ahead?" if attempt == 0
-                     else "Sorry, was that a yes or a no?")
-            reply = self.ears.listen() or ""
-            print(f"  [you] {reply}")
-            answer = parse_yes_no(reply)
-            if answer is not None:
-                return answer
-        self.say("I didn't catch a yes, so I'll leave it.")
-        return False
+        if self.speech:
+            self.speech.wait_idle()     # let the streamed sentences finish first
+        self._confirming.set()
+        try:
+            for attempt in range(2):
+                self.say(f"That will {action}. Shall I go ahead?" if attempt == 0
+                         else "Sorry, was that a yes or a no?")
+                reply = self.ears.listen() or ""
+                print(f"  [you] {reply}")
+                answer = parse_yes_no(reply)
+                if answer is not None:
+                    return answer
+            self.say("I didn't catch a yes, so I'll leave it.")
+            return False
+        finally:
+            self._confirming.clear()
+
+    def _interrupt_requested(self) -> bool:
+        """Did the user try to cut in? A key in push mode, a voice otherwise."""
+        if self.cfg.get("wake_word.mode", "openwakeword") == "push":
+            return _key_pressed()
+        return self.ears.speech_detected()
+
+    def _forget_earlier_keys(self) -> None:
+        """Only a key pressed while JARVIS talks interrupts it. In a
+        follow-up turn nothing reads the keyboard, so an ENTER pressed out
+        of habit before speaking stayed queued and cut off the reply as its
+        first sentence began (the Iron Man story in the 1 Dec log)."""
+        if self.cfg.get("wake_word.mode", "openwakeword") == "push":
+            try:
+                _flush_keys()
+            except Exception:
+                pass
+
+    # Both online services go cold within seconds of idle on this network
+    # (Gemini: first text 2 to 3 s instead of 0.7; Microsoft's voice over a
+    # new connection: 2.9 s a sentence instead of 0.9), and a small request
+    # just before wakes them. See core/gemini.py and core/live_voice.py.
+    def _on_speech(self) -> None:
+        """The user started speaking: wake Gemini, and the voice, early."""
+        self.brain.llm.warm_up()
+        self._keep_voice_warm()
+
+    def _on_pause(self) -> None:
+        """The user paused, probably finished: Gemini's request comes in about
+        a second, the voice's first sentence a second or more after that."""
+        self.brain.llm.warm_up()
+        self._keep_voice_warm()
+
+    def _keep_voice_warm(self) -> None:
+        """Until the reply's first sentence is being synthesised, keep
+        Microsoft's voice warm. Normally that's only making sure the live
+        connection is open (it keeps itself alive). Without it, each sentence
+        opens a connection, which stays warm just 1.5 to 4 s after a request,
+        so this sends a one-word render whenever the last finished over 1.5 s
+        ago, from when you start talking, and stops after 30 s regardless."""
+        if not self.speaker or self._keeping_warm:
+            return
+        if not self.speaker.needs_warm_loop:
+            self.speaker.open_connection()
+            return
+        from core.voice_out import EDGE_STAYS_WARM_SECONDS
+
+        self._keeping_warm = True
+        self._voice_in_use.clear()
+
+        def loop() -> None:
+            try:
+                end = time.monotonic() + 30
+                while not self._voice_in_use.is_set() and time.monotonic() < end:
+                    self.speaker.warm_up(max_idle=EDGE_STAYS_WARM_SECONDS)
+                    self._voice_in_use.wait(0.25)
+            finally:
+                self._keeping_warm = False
+
+        threading.Thread(target=loop, daemon=True, name="voice-keep-warm").start()
+
+    def _show_spoken(self, text: str) -> None:
+        """Subtitles: each sentence is printed the moment JARVIS starts
+        saying it, so the text keeps pace with the voice instead of the
+        whole reply appearing after it's been spoken."""
+        if self._answer_at is None and text not in {t for t, _ in self._acks}:
+            self._answer_at = time.perf_counter()
+        name = self.cfg.assistant_name
+        lead = f"  {name}: " if self._first_line else " " * (len(name) + 4)
+        self._first_line = False
+        # One write (other threads print too; see the [tool] line in brain.py).
+        print(f"{lead}{text}\n", end="", flush=True)
+
+    def _prepare_acks(self) -> None:
+        """Render the acknowledgements once, in the background at start-up."""
+        if not self.speech or not self.cfg.get("voice.acknowledge_tools", True):
+            return
+        ready = []
+        for i, phrase in enumerate(ACKS):
+            text = phrase.format(addr=self.cfg.address_as)
+            base = Path(tempfile.gettempdir()) / f"jarvis_ack_{os.getpid()}_{i}"
+            try:
+                ready.append((text, self.speaker.render(text, base)))
+            except Exception:
+                pass                    # no acknowledgements, nothing else lost
+        self._acks = ready
+
+    def _think_and_speak(self, text: str) -> str:
+        """Phase 2: speak the reply sentence by sentence while it's still
+        being written. The brain runs on a worker thread; this thread feeds
+        nothing, it only watches for an interruption while JARVIS talks and
+        returns once the last sentence has been spoken. Each sentence is
+        printed as it starts playing (_show_spoken)."""
+        splitter = SentenceSplitter(int(self.cfg.get("voice.first_chunk_min_chars", 80)),
+                                    keep_with=(self.cfg.address_as,))
+        spoken: list[str] = []
+        self._first_line, self._acked, self._answer_at = True, False, None
+
+        def speak(sentence: str) -> None:
+            spoken.append(sentence)
+            self._voice_in_use.set()            # it's being synthesised now: warm enough
+            if not self.speech.say(sentence):
+                self._show_spoken(sentence)     # no voice: show it at once
+
+        def on_text(delta: str) -> None:
+            for sentence in splitter.feed(delta):
+                speak(sentence)
+
+        def on_tool(name: str, _args: dict) -> None:
+            # A tool call before anything's been said means seconds of
+            # silence (the tool, then another model call): fill it now.
+            # Not before a confirmation question, which comes straight away.
+            if (self._acked or spoken or not self._acks
+                    or self.cfg.needs_confirmation(name)):
+                return
+            ack_text, path = self._acks[self._ack_count % len(self._acks)]
+            self._ack_count += 1
+            self._acked = self.speech.say(ack_text, audio=path, keep=True)
+
+        result: dict = {}
+
+        def work() -> None:
+            try:
+                result["reply"] = self.brain.think(text, on_text=on_text, on_tool=on_tool)
+            except Exception as e:      # re-raised below, on this thread
+                result["error"] = e
+
+        self._forget_earlier_keys()
+        self.speech.start_turn()
+        worker = threading.Thread(target=work, daemon=True, name="think")
+        worker.start()
+        flushed = False
+        while True:
+            if not flushed and not worker.is_alive():
+                for sentence in splitter.flush():
+                    speak(sentence)
+                flushed = True
+            if flushed and not self.speech.busy:
+                break
+            if (self.speech.busy and not self._confirming.is_set()
+                    and self._interrupt_requested()):
+                print("  [interrupted]")
+                self.brain.cancel()
+                self.speech.stop()
+                worker.join(timeout=20)
+                break
+            time.sleep(0.05)
+        self._voice_in_use.set()
+        if "error" in result:
+            raise result["error"]
+        return " ".join(spoken) or result.get("reply", "")
+
+    def _print_timing(self) -> None:
+        """One line per turn: where the time went. In voice mode it counts
+        from the moment you stopped talking, which is the wait you feel:
+        heard you (transcribed), first word, and when an acknowledgement
+        filled the gap, when the answer itself began. Then the model's own
+        time to its first words, and each tool."""
+        t = getattr(self.brain, "timing", None) or {}
+        if t.get("total") is None:
+            return
+        heard = self._turn_heard or {}
+        stopped, heard_at = heard.get("speech_end"), heard.get("heard")
+        started = self.speech.turn_started if self.speech else None
+        first = self.speech.first_audio if self.speech else None
+        parts = []
+        if stopped is not None and heard_at is not None and started is not None:
+            bits = [f"heard you {heard_at - stopped:.1f}s"]
+            if first is not None:
+                bits.append(f"first word {started + first - stopped:.1f}s")
+            if self._acked and self._answer_at is not None:
+                bits.append(f"answer {self._answer_at - stopped:.1f}s")
+            parts.append("after you stopped: " + ", ".join(bits))
+        else:
+            if first is not None:
+                parts.append(f"first word {first:.1f}s")
+            elif t.get("first_text") is not None:
+                parts.append(f"first text {t['first_text']:.1f}s")
+            parts.append(f"reply done {t['total']:.1f}s")
+        if heard_at is not None and t.get("first_text") is not None:
+            parts.append(f"model {t['first_text']:.1f}s to first words")
+        if t.get("tools"):
+            parts.append("tools: " + ", ".join(f"{n} {s:.1f}s" for n, s in t["tools"]))
+        print(f"   [timing] {' · '.join(parts)}")
 
     # ------------------------------------------------------------------
     def reminder_watcher(self) -> None:
@@ -211,7 +467,7 @@ class Jarvis:
         clean = text.strip().lower().rstrip(".!?")
         if not clean:
             return "continue"
-        intent = exit_intent(text)
+        intent = exit_intent(text, self.cfg.assistant_name)
         if intent == "quit" or (intent == "end" and self.text_mode):
             self.say(f"Powering down. Do call if you need me, {self.cfg.address_as}.")
             return "quit"
@@ -223,8 +479,15 @@ class Jarvis:
             self.say("Context cleared.")
             return "continue"
 
-        reply = self.brain.think(text)
-        self.say(reply)
+        # Kept now: a confirmation's yes/no would overwrite ears.last_timing.
+        self._turn_heard = dict(self.ears.last_timing) if self.ears else {}
+        if self.speech:
+            self._think_and_speak(text)
+        else:
+            self.say(self.brain.think(text))
+        self._print_timing()
+        if intent == "after":       # "...So bye.": answered; now it's over
+            return "quit" if self.text_mode else "end"
         return "continue"
 
     # ------------------------------------------------------------------
@@ -241,8 +504,10 @@ class Jarvis:
 
     def run_voice(self) -> None:
         print("  warming up the microphone...")
-        self.ears.calibrate()
-        self.ears.load_whisper()
+        if self.speaker:
+            self.speaker.warm_up()   # the first render in a process takes ~6 s
+        self.ears.prepare()          # mic (kept open from now on), Silero, Whisper
+        threading.Thread(target=self._prepare_acks, daemon=True, name="acks").start()
 
         mode = self.cfg.get("wake_word.mode", "openwakeword")
         hint = {"openwakeword": "say 'hey Jarvis'",
@@ -266,8 +531,17 @@ class Jarvis:
                         print("  ● listening...")
                         if self.speaker:
                             self.speaker.stop()
+                            # The live voice connection, if it closed while
+                            # idle: it takes up to 2.5 s to open, and stays
+                            # open by itself once it is.
+                            self.speaker.open_connection()
+                        # Gemini (and, without the live connection, the
+                        # voice) is warmed once you start talking
+                        # (ears.on_speech / on_pause), not here: you may
+                        # wait a while, and it'd go cold within seconds.
                         text = self.ears.listen()
                         if not text:
+                            self._voice_in_use.set()   # nothing to answer
                             if first:   # silence after a follow-up is normal
                                 print("  (didn't catch anything; speak after "
                                       "'listening' appears)")
@@ -301,6 +575,13 @@ class Jarvis:
             self.running = False
             if self.ears:
                 self.ears.close()
+            if self.speaker:
+                self.speaker.close()
+            for _text, path in self._acks:
+                try:
+                    path.unlink(missing_ok=True)
+                except Exception:
+                    pass
             print("\n  Jarvis offline.\n")
 
 
@@ -376,15 +657,31 @@ def _check_voice(cfg: Config) -> None:
     speaker = Speaker(cfg)
     base = Path(tempfile.gettempdir()) / "jarvis_setup_voice"
     try:
-        out = speaker.render("Ready.", base)
+        speaker.render("Ready.", base).unlink(missing_ok=True)   # opens the connection
+        t0 = time.perf_counter()
+        out = speaker.render("All systems are ready and standing by.", base)
+        secs = time.perf_counter() - t0
+        out.unlink(missing_ok=True)
+        voice = cfg.get("voice.tts_voice")
         if out.suffix == ".wav":
             print("    note  Microsoft's online voice failed, so JARVIS will use "
                   "the Windows voice. Fix: pip install -U edge-tts")
+        elif speaker.last_route == "live":
+            print(f"    ok    voice output: online voice ({voice}) over a connection "
+                  f"kept open, {secs:.1f}s per sentence")
+        elif speaker.last_route == "edge":
+            why = ("turned off in config.yaml" if not cfg.get("voice.live_connection", True)
+                   else "unavailable with this edge-tts version" if speaker.live is None
+                   else "failed")
+            print(f"    note  voice output: online voice ({voice}), {secs:.1f}s per sentence. "
+                  f"The open connection (about 0.5s) is {why}, so each sentence "
+                  f"opens its own.")
         else:
-            print(f"    ok    voice output: online voice ({cfg.get('voice.tts_voice')})")
-        out.unlink(missing_ok=True)
+            print(f"    ok    voice output: {speaker.last_route}")
     except Exception as e:
         print(f"    note  no voice available ({e}); replies will only be printed.")
+    finally:
+        speaker.close()
     try:
         from core.voice_in import SileroStream
 
@@ -393,6 +690,36 @@ def _check_voice(cfg: Config) -> None:
     except Exception as e:
         print(f"    note  Silero VAD unavailable ({e}); listening falls back to "
               f"a loudness threshold, which is less reliable.")
+    _check_whisper(cfg)
+
+
+def _check_whisper(cfg: Config) -> None:
+    """How long one utterance takes to transcribe on this computer. Whisper
+    always works on a 30-second window, so this is roughly the cost of every
+    sentence, however short: the biggest part of the wait after you stop
+    talking."""
+    import numpy as np
+
+    size = cfg.get("voice.whisper_model", "base")
+    try:
+        from faster_whisper import WhisperModel
+
+        model = WhisperModel(size, device="cpu", compute_type="int8",
+                             cpu_threads=int(cfg.get("voice.whisper_threads", 0) or 0))
+        noise = np.random.default_rng(0).normal(0, 0.003, 32000).astype("float32")
+        secs = []
+        for _ in range(2):          # the first call in a process is slower
+            t0 = time.perf_counter()
+            segments, _ = model.transcribe(noise, language=cfg.get("voice.language", "en"),
+                                           beam_size=int(cfg.get("voice.beam_size", 5)),
+                                           vad_filter=False, without_timestamps=True)
+            list(segments)
+            secs.append(time.perf_counter() - t0)
+        slow = "  (slow: try whisper_model: base)" if secs[-1] > 2 and size != "base" else ""
+        print(f"    ok    speech-to-text: whisper '{size}', about {secs[-1]:.1f}s per "
+              f"utterance on this computer{slow}")
+    except Exception as e:
+        print(f"    note  couldn't load whisper '{size}' ({e}); voice mode needs it.")
 
 
 def _check_claude_code(cfg: Config) -> None:
@@ -453,6 +780,8 @@ def preflight() -> None:
         "psutil": "system stats", "requests": "web", "ddgs": "web search",
         "webview": "visual display windows",
     }
+    if sys.platform == "win32":
+        required["tzdata"] = "world time zones"   # macOS/Linux have their own
     for mod, why in required.items():
         try:
             __import__(mod)
@@ -519,6 +848,14 @@ def preflight() -> None:
 
 
 def main() -> None:
+    # Hindi or Marathi replies are Devanagari. A Windows console prints that
+    # fine, but output redirected to a file or pipe uses the ANSI code page,
+    # where print() raises UnicodeEncodeError mid-reply.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="JARVIS personal assistant")
     ap.add_argument("--text", action="store_true", help="type instead of talk")
     ap.add_argument("--setup", action="store_true", help="check the installation")

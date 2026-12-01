@@ -2,14 +2,25 @@
 
 Wake word  -> openWakeWord (pretrained "hey_jarvis" model), fully local and free.
 Transcribe -> faster-whisper, running locally on your CPU. Free and private.
+
+Two things keep the gap after you stop talking short:
+- The microphone is opened once and kept open (Mic), so listening never
+  waits for it and never misses your first word.
+- Transcription starts at your first pause, while the endpointer is still
+  making sure you've finished (speculative transcription). If you carry on,
+  the guess is thrown away; if you're done, the text is ready about when
+  the pause is confirmed.
 """
 
 from __future__ import annotations
 
 import queue
-import sys
+import re
+import threading
 import time
 import warnings
+from collections import deque
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -20,14 +31,19 @@ warnings.filterwarnings("ignore", category=DeprecationWarning, module="sounddevi
 
 SAMPLE_RATE = 16000
 BLOCK = 1024  # ~64 ms per block
+# JARVIS's voice keeps sounding (room echo, audio buffers) for a moment after
+# playback ends. Audio from then is never treated as the user speaking.
+ECHO_SECONDS = 0.25
+# Listening also takes up to this much audio from just before it started, so
+# a word said a fraction early (with the ENTER press, or the instant JARVIS
+# stops talking) isn't lost.
+PREROLL_SECONDS = 0.5
 
 
 def collapse_repeats(text: str) -> str:
     """Drop an immediate repeat of a sentence, or of a run of up to three:
     Whisper's looping failure on unclear audio ("I'm going. I'm going.").
     Real speech almost never repeats itself word for word like that."""
-    import re
-
     out: list[str] = []
     for sentence in re.split(r"(?<=[.!?])\s+", text.strip()):
         out.append(sentence)
@@ -37,6 +53,19 @@ def collapse_repeats(text: str) -> str:
                 del out[-k:]
                 break
     return " ".join(out)
+
+
+def echoes_prompt(text: str, prompt: str) -> bool:
+    """Whisper sometimes 'hears' its own prompt (the speech hint and
+    vocabulary) in a cough or a burst of noise. True when the text is
+    nothing but a run of three or more of the prompt's words."""
+    def words(s: str) -> list[str]:
+        return re.sub(r"[^\w\s]", " ", s.lower()).split()
+
+    t, p = words(text), words(prompt)
+    if len(t) < 3 or len(t) > len(p):
+        return False
+    return any(p[i:i + len(t)] == t for i in range(len(p) - len(t) + 1))
 
 
 class SileroStream:
@@ -85,13 +114,14 @@ class Endpointer:
     - The ~0.3 s before the start is kept, so the first syllable isn't lost.
     - It ends after `silence_seconds` without speech (audio time, not wall
       clock), gives up if nobody speaks within `wait_seconds`, and stops
-      at `max_seconds` regardless."""
+      at `max_seconds` regardless.
+    - `quiet` (seconds since the last speech) and `last_speech` (which block
+      that was) let the caller start transcribing at a pause, and tell
+      whether anything was said since."""
 
     def __init__(self, is_speech, block_seconds: float, silence_seconds: float,
                  wait_seconds: float, max_seconds: float,
                  start_blocks: int = 2, preroll_blocks: int = 5):
-        from collections import deque
-
         self.is_speech = is_speech
         self.block_seconds = block_seconds
         self.silence_seconds = silence_seconds
@@ -103,7 +133,13 @@ class Endpointer:
         self.chunks: list[np.ndarray] = []
         self.started = False
         self.elapsed = 0.0
+        self.last_speech = -1        # index in chunks of the latest speech block
         self._quiet = 0.0
+
+    @property
+    def quiet(self) -> float:
+        """Seconds of silence since the last speech (0 before speech starts)."""
+        return self._quiet if self.started else 0.0
 
     def feed(self, block: np.ndarray) -> bool:
         """Take one block; True means stop recording now."""
@@ -115,11 +151,16 @@ class Endpointer:
             if sum(self._recent) >= self.start_blocks:
                 self.started = True
                 self.chunks.extend(self._preroll)
+                self.last_speech = len(self.chunks) - 1
             elif self.elapsed >= self.wait_seconds:
                 return True                      # nobody spoke
         else:
             self.chunks.append(block)
-            self._quiet = 0.0 if speech else self._quiet + self.block_seconds
+            if speech:
+                self._quiet = 0.0
+                self.last_speech = len(self.chunks) - 1
+            else:
+                self._quiet += self.block_seconds
             if self._quiet >= self.silence_seconds:
                 return True
         return self.elapsed >= self.max_seconds
@@ -130,23 +171,191 @@ class Endpointer:
         return np.concatenate(self.chunks).ravel()
 
 
+class Mic:
+    """The microphone, opened once for the whole voice session.
+
+    Opening a stream took 0.1 s each time and 0.4 s the first time in a
+    process on this laptop, and anything said before the first block arrived
+    was lost ("What's your functionality?" reached Whisper as
+    "Functionality"). Kept open, listening starts at once and can include
+    the moment just before it (PREROLL_SECONDS). The audio only passes
+    through a two-second ring buffer in memory: nothing is stored or sent
+    anywhere, and only what's said after ENTER or the wake word is
+    transcribed, locally. Windows shows the microphone as in use while voice
+    mode runs.
+
+    Every block is tagged `echo` while JARVIS is speaking and for
+    ECHO_SECONDS after, so its own voice is never taken for the user's."""
+
+    def __init__(self, speaker=None, block: int = BLOCK, stream_factory=None):
+        self.speaker = speaker
+        self.block = block
+        self._history: deque = deque(maxlen=int(2.0 * SAMPLE_RATE / block) + 1)
+        self._readers: list[queue.Queue] = []
+        self._lock = threading.Lock()
+        self._start_lock = threading.Lock()
+        self._stream = None
+        self._factory = stream_factory   # tests pass a fake; default is sounddevice
+        self._spoke_at = -1e9
+        self.last_block_at = 0.0
+
+    def start(self) -> None:
+        """Open the stream if it isn't open, or reopen it if blocks stopped
+        arriving (a headset unplugged, a driver hiccup)."""
+        with self._start_lock:
+            if self._stream is not None:
+                if time.perf_counter() - self.last_block_at < 2.0:
+                    return
+                self._close_stream()
+            if self._factory is not None:
+                self._stream = self._factory(self._callback)
+            else:
+                import sounddevice as sd
+
+                self._stream = sd.InputStream(samplerate=SAMPLE_RATE, blocksize=self.block,
+                                              channels=1, dtype="float32",
+                                              callback=self._callback)
+                self._stream.start()
+            self.last_block_at = time.perf_counter()   # grace for the first block
+
+    def _callback(self, indata, frames, time_info, status) -> None:
+        now = time.perf_counter()
+        block = np.array(indata[:, 0] if np.ndim(indata) > 1 else indata,
+                         dtype="float32", copy=True)
+        if self.speaker is not None and self.speaker.is_speaking.is_set():
+            self._spoke_at = now
+        item = (now, block, now - self._spoke_at < ECHO_SECONDS)
+        with self._lock:
+            self.last_block_at = now
+            self._history.append(item)
+            for q in self._readers:
+                q.put(item)
+
+    @contextmanager
+    def listening(self, preroll: float = 0.0):
+        """A queue of (time, block, echo) from now on, starting with up to
+        `preroll` seconds recorded just before, though never anything from
+        before JARVIS last stopped talking."""
+        q: queue.Queue = queue.Queue()
+        with self._lock:
+            n = int(round(preroll * SAMPLE_RATE / self.block))
+            if n > 0:
+                recent = list(self._history)[-n:]
+                start = 0
+                for i in range(len(recent) - 1, -1, -1):
+                    if recent[i][2]:
+                        start = i + 1
+                        break
+                for item in recent[start:]:
+                    q.put(item)
+            self._readers.append(q)
+        try:
+            yield q
+        finally:
+            with self._lock:
+                if q in self._readers:
+                    self._readers.remove(q)
+
+    def record(self, seconds: float) -> list[np.ndarray]:
+        """The next `seconds` of audio, JARVIS's own voice left out."""
+        out: list[np.ndarray] = []
+        need = int(seconds * SAMPLE_RATE / self.block)
+        deadline = time.perf_counter() + seconds + 2
+        with self.listening() as q:
+            while len(out) < need and time.perf_counter() < deadline:
+                try:
+                    _at, block, echo = q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if not echo:
+                    out.append(block)
+        return out
+
+    def level(self, seconds: float = 0.15) -> float:
+        """Loudness (RMS) of the latest audio, whatever it is. Barge-in
+        compares it with the noise floor while JARVIS talks."""
+        n = max(1, int(round(seconds * SAMPLE_RATE / self.block)))
+        with self._lock:
+            recent = [b for _t, b, _e in list(self._history)[-n:]]
+        if not recent:
+            return 0.0
+        audio = np.concatenate(recent)
+        return float(np.sqrt(np.mean(audio ** 2)))
+
+    def _close_stream(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._start_lock:
+            self._close_stream()
+
+
+class _Guess:
+    """One speculative transcription, on its own thread. `key` is the
+    Endpointer's last_speech when it started: if that has moved on by the
+    time the pause is confirmed, the user said more and the guess is stale."""
+
+    def __init__(self, key: int, transcribe, audio: np.ndarray):
+        self.key = key
+        self._text: str | None = None
+        self._thread = threading.Thread(target=self._run, args=(transcribe, audio),
+                                        daemon=True, name="stt-guess")
+        self._thread.start()
+
+    def _run(self, transcribe, audio) -> None:
+        try:
+            self._text = transcribe(audio)
+        except Exception:
+            self._text = None        # listen() transcribes again itself
+
+    @property
+    def running(self) -> bool:
+        return self._thread.is_alive()
+
+    def result(self, timeout: float = 30.0) -> str | None:
+        """The text, waiting for it if needed; None if it failed."""
+        self._thread.join(timeout)
+        return None if self._thread.is_alive() else self._text
+
+
 class Ears:
-    def __init__(self, cfg, speaker=None):
+    def __init__(self, cfg, speaker=None, mic: Mic | None = None):
         self.cfg = cfg
         self.speaker = speaker  # so we can ignore our own voice
         self.mode = cfg.get("wake_word.mode", "openwakeword")
         self.keyword = cfg.get("wake_word.keyword", "hey_jarvis")
         self.sensitivity = float(cfg.get("wake_word.sensitivity", 0.6))
-        self.silence_seconds = float(cfg.get("voice.silence_seconds", 1.2))
+        self.silence_seconds = float(cfg.get("voice.silence_seconds", 1.0))
+        self.speculate_after = float(cfg.get("voice.speculate_after_seconds", 0.25))
         self.max_listen = float(cfg.get("voice.max_listen_seconds", 15))
         self.wait_for_speech = float(cfg.get("voice.wait_for_speech_seconds", 5))
         self.vad_threshold = float(cfg.get("voice.vad_threshold", 0.5))
         self.language = cfg.get("voice.language", "en")
         self.beam_size = int(cfg.get("voice.beam_size", 5))
+        self.threads = int(cfg.get("voice.whisper_threads", 0) or 0)
+        self.hint = str(cfg.get("voice.speech_hint", "") or "").strip()
         vocab = [cfg.assistant_name, *(cfg.get("voice.vocabulary", []) or [])]
         self.hotwords = ", ".join(dict.fromkeys(str(v) for v in vocab if v))
 
+        self.mic = mic or Mic(speaker)
+        # Called when the user starts speaking, and when they pause (probably
+        # finished). jarvis.py warms the online voice and Gemini there: the
+        # start gives them seconds of lead, the pause covers a long sentence.
+        self.on_speech = None
+        self.on_pause = None
+        # The last listen(): speech_end (when the last word arrived),
+        # heard (when its text was ready), both time.perf_counter(); and
+        # whether the speculative guess was used.
+        self.last_timing: dict = {}
+
         self._whisper = None
+        self._whisper_lock = threading.Lock()
         self._oww_model = None
         self._vad: SileroStream | None = None
         self._vad_failed = False
@@ -156,14 +365,38 @@ class Ears:
     # Setup
     # ------------------------------------------------------------------
     def load_whisper(self):
-        if self._whisper is None:
-            from faster_whisper import WhisperModel
+        with self._whisper_lock:
+            if self._whisper is None:
+                from faster_whisper import WhisperModel
 
-            size = self.cfg.get("voice.whisper_model", "base")
-            print(f"[ears] loading whisper '{size}' (first run downloads it)...")
-            self._whisper = WhisperModel(size, device="cpu", compute_type="int8")
-            print("[ears] whisper ready.")
+                size = self.cfg.get("voice.whisper_model", "base")
+                print(f"[ears] loading whisper '{size}' (first run downloads it)...")
+                self._whisper = WhisperModel(size, device="cpu", compute_type="int8",
+                                             cpu_threads=self.threads)
+                print("[ears] whisper ready.")
         return self._whisper
+
+    def prepare(self) -> None:
+        """Everything listening needs, done once at start-up so the first
+        turn is as quick as the rest: the microphone (kept open from here
+        on), the speech detector, the noise floor and Whisper, plus one
+        throwaway transcription in the background, since the first one in
+        a process is slower."""
+        self.mic.start()
+        self.speech_test()
+        self.calibrate()
+        model = self.load_whisper()
+
+        def warm() -> None:
+            try:
+                noise = np.random.default_rng(0).normal(0, 0.003, SAMPLE_RATE).astype("float32")
+                segments, _ = model.transcribe(noise, language=self.language, beam_size=1,
+                                               vad_filter=False, without_timestamps=True)
+                list(segments)
+            except Exception:
+                pass
+
+        threading.Thread(target=warm, daemon=True, name="whisper-warmup").start()
 
     def _load_wake_model(self):
         if self._oww_model is not None:
@@ -191,14 +424,12 @@ class Ears:
         word after that counted as silence. Only the loudness fallback and
         voice barge-in use this; normal listening uses Silero (see
         SileroStream)."""
-        import sounddevice as sd
-
         try:
-            audio = sd.rec(int(seconds * SAMPLE_RATE), samplerate=SAMPLE_RATE,
-                           channels=1, dtype="float32")
-            sd.wait()
-            usable = audio[: len(audio) // BLOCK * BLOCK].reshape(-1, BLOCK)
-            rms = np.sqrt((usable ** 2).mean(axis=1))
+            self.mic.start()
+            blocks = self.mic.record(seconds)
+            if not blocks:
+                raise RuntimeError("no audio from the microphone")
+            rms = [float(np.sqrt(np.mean(b ** 2))) for b in blocks]
             self.noise_floor = float(min(max(0.004, np.median(rms) * 3.0), 0.03))
             print(f"[ears] noise floor set to {self.noise_floor:.4f}")
         except Exception as e:
@@ -227,14 +458,9 @@ class Ears:
         interrupt JARVIS mid-reply in wake-word/always mode. Not tuned
         against real playback echo yet — the mic may pick up JARVIS's own
         voice from the speakers and false-trigger; raise `factor` if so."""
-        import sounddevice as sd
-
         try:
-            audio = sd.rec(int(duration * SAMPLE_RATE), samplerate=SAMPLE_RATE,
-                           channels=1, dtype="float32")
-            sd.wait()
-            rms = float(np.sqrt(np.mean(audio ** 2)))
-            return rms > self.noise_floor * factor
+            self.mic.start()
+            return self.mic.level(duration) > self.noise_floor * factor
         except Exception:
             return False
 
@@ -253,78 +479,121 @@ class Ears:
         if self.mode == "always":
             return True
 
-        import sounddevice as sd
-
         model = self._load_wake_model()
-        chunk_size = 1280  # openWakeWord: 16kHz mono int16, 80ms chunks
+        self.mic.start()
+        chunk = 1280  # openWakeWord: 16kHz mono int16, 80ms chunks
+        pending = np.zeros(0, dtype=np.int16)
         try:
-            with sd.InputStream(
-                samplerate=16000,
-                blocksize=chunk_size,
-                dtype="int16",
-                channels=1,
-            ) as stream:
+            with self.mic.listening() as blocks:
                 while True:
-                    data, _ = stream.read(chunk_size)
-                    # Don't wake on our own voice coming out of the speakers.
-                    if self.speaker is not None and self.speaker.is_speaking.is_set():
+                    try:
+                        _at, block, echo = blocks.get(timeout=0.5)
+                    except queue.Empty:
                         continue
-                    scores = model.predict(data[:, 0])
-                    if max(scores.values(), default=0.0) >= self.sensitivity:
-                        return True
+                    if echo:      # don't wake on our own voice from the speakers
+                        pending = pending[:0]
+                        continue
+                    pcm = (np.clip(block, -1.0, 1.0) * 32767).astype(np.int16)
+                    pending = np.concatenate([pending, pcm])
+                    while len(pending) >= chunk:
+                        piece, pending = pending[:chunk], pending[chunk:]
+                        scores = model.predict(piece)
+                        if max(scores.values(), default=0.0) >= self.sensitivity:
+                            reset = getattr(model, "reset", None)
+                            if callable(reset):
+                                reset()       # or the same score wakes it again
+                            return True
         except KeyboardInterrupt:
             return False
 
     # ------------------------------------------------------------------
     # Recording + transcription
     # ------------------------------------------------------------------
-    def record_until_silence(self) -> np.ndarray | None:
-        """Record from the mic, stopping once you've stopped talking.
-        None if nobody spoke within voice.wait_for_speech_seconds."""
-        import sounddevice as sd
-
-        q: "queue.Queue[np.ndarray]" = queue.Queue()
-
-        def cb(indata, frames, time_info, status):
-            q.put(indata[:, 0].copy())
-
-        ep = Endpointer(self.speech_test(), BLOCK / SAMPLE_RATE,
-                        self.silence_seconds, self.wait_for_speech, self.max_listen)
-        # Wall-clock backstop in case the device stops delivering audio.
-        deadline = time.time() + self.max_listen + 3
-        with sd.InputStream(samplerate=SAMPLE_RATE, blocksize=BLOCK,
-                            channels=1, dtype="float32", callback=cb):
-            while time.time() < deadline:
-                try:
-                    block = q.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                if ep.feed(block):
-                    break
-        return ep.audio()
-
     def transcribe(self, audio: np.ndarray) -> str:
-        """Speech to text. Beam search and a vocabulary hint (the assistant's
-        name plus voice.vocabulary) fixed mishearings like 'jealous' for
-        'Jarvis' and 'genocide' for 'generative design'; on this laptop they
-        cost about 0.2 to 1 s per sentence."""
+        """Speech to text, on this computer.
+
+        Whisper always works on a 30-second window, so every utterance
+        costs about the same however short: on this laptop ~1 s with
+        'base', ~3 s with 'small'. Beam search, the vocabulary (the
+        assistant's name plus voice.vocabulary) and voice.speech_hint keep
+        it accurate: on noisy technical requests the hint brought base's
+        word errors from 14% down to small's 9%. No timestamps: not needed,
+        and fewer tokens to decode."""
         model = self.load_whisper()
         segments, _info = model.transcribe(
             audio,
             language=self.language,
             beam_size=self.beam_size,
             vad_filter=True,
+            without_timestamps=True,
             condition_on_previous_text=False,
+            initial_prompt=self.hint or None,
             hotwords=self.hotwords or None,
         )
-        return collapse_repeats(" ".join(s.text.strip() for s in segments).strip())
+        text = collapse_repeats(" ".join(s.text.strip() for s in segments).strip())
+        if echoes_prompt(text, f"{self.hotwords}. {self.hint}"):
+            return ""
+        return text
 
     def listen(self) -> str:
-        """Record one utterance and return the text. '' if nothing was said."""
-        audio = self.record_until_silence()
+        """Record one utterance and return the text ('' if nothing was said).
+
+        Transcription starts speculatively once you've been quiet for
+        voice.speculate_after_seconds, while the endpointer waits out
+        voice.silence_seconds to be sure you've finished. Talk again and that
+        guess is dropped (a new one starts at your next pause); stay quiet
+        and its text is used, ready about when the pause is confirmed
+        instead of a full transcription after it."""
+        self.last_timing = {}
+        self.mic.start()
+        ep = Endpointer(self.speech_test(), self.mic.block / SAMPLE_RATE,
+                        self.silence_seconds, self.wait_for_speech, self.max_listen)
+        guess: _Guess | None = None
+        speech_end = None
+        # Wall-clock backstop in case the device stops delivering audio.
+        deadline = time.perf_counter() + self.max_listen + 3
+        with self.mic.listening(PREROLL_SECONDS) as blocks:
+            while time.perf_counter() < deadline:
+                try:
+                    at, block, echo = blocks.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if echo:
+                    continue
+                before, was_started = ep.last_speech, ep.started
+                stop = ep.feed(block)
+                if ep.last_speech != before:
+                    speech_end = at
+                if ep.started and not was_started:
+                    self._notify(self.on_speech)
+                if stop:
+                    break
+                if (self.speculate_after > 0 and ep.started
+                        and ep.quiet >= self.speculate_after
+                        and (guess is None or (guess.key != ep.last_speech
+                                               and not guess.running))):
+                    self._notify(self.on_pause)
+                    guess = _Guess(ep.last_speech, self.transcribe, ep.audio())
+
+        audio = ep.audio()
         if audio is None or len(audio) < SAMPLE_RATE * 0.3:
             return ""
-        return self.transcribe(audio)
+        text = guess.result() if guess is not None and guess.key == ep.last_speech else None
+        guessed = text is not None
+        if text is None:
+            text = self.transcribe(audio)
+        self.last_timing = {"speech_end": speech_end, "heard": time.perf_counter(),
+                            "guessed": guessed, "seconds": len(audio) / SAMPLE_RATE}
+        return text
+
+    @staticmethod
+    def _notify(callback) -> None:
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass            # a warm-up problem must never stop listening
 
     def close(self):
+        self.mic.close()
         self._oww_model = None

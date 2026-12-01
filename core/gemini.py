@@ -36,6 +36,11 @@ TRANSIENT_CODES = {404, 408, 429, 500, 502, 503, 504}
 FOREIGN_SIGNATURE = b"skip_thought_signature_validator"
 
 _NUMBERS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight")
+# Idle longer than this and the connection to Google is treated as cold.
+# Microsoft's voice, through the same company proxy, was warm 1.5 s after a
+# request and cold 4 s after (see core/voice_out.py), so the same short
+# window here. See Gemini.warm_up for Gemini's own measurements.
+COLD_AFTER_SECONDS = 1.5
 
 
 def status_of(exc: BaseException) -> int | None:
@@ -108,6 +113,45 @@ class Gemini:
         self._lock = threading.Lock()
         # model -> (monotonic time it's allowed first again, strikes in a row)
         self._bench: dict[str, tuple[float, int]] = {}
+        self._last_used = 0.0       # monotonic end of the last request or warm-up
+        self._warming = False
+
+    # ------------------------------------------------------------------
+    def warm_up(self, max_idle: float = COLD_AFTER_SECONDS) -> None:
+        """In the background, wake the connection to Google if it's been
+        idle over `max_idle` seconds.
+
+        Measured on this network (1 Dec 2026): back to back, a streamed
+        reply's first text came in 0.7 s; after 10 to 30 s idle it was often
+        2 to 3 s. Whatever goes cold slows the first request(s) after the
+        gap, whichever they are: a models.get (no quota used) sent first
+        took the hit itself (up to 2.2 s), and a request sent alongside it
+        was slow too. So a warm-up helps when it has finished shortly before
+        the real request, and only partly when it's still running. jarvis.py
+        fires it when the user starts speaking and again at their pause; the
+        brain fires it while a tool runs (the next request follows the
+        tool). Never wait on it before a request: sending the request alone
+        is faster than waiting for a cold warm-up and then sending it."""
+        with self._lock:
+            if self._warming or time.monotonic() - self._last_used < max_idle:
+                return
+            self._warming = True
+
+        def run() -> None:
+            try:
+                self.client.models.get(model=self.models()[0])
+            except Exception:
+                pass                    # the real request will report problems
+            finally:
+                with self._lock:
+                    self._last_used = time.monotonic()
+                    self._warming = False
+
+        threading.Thread(target=run, daemon=True, name="gemini-warmup").start()
+
+    def _used(self) -> None:
+        with self._lock:
+            self._last_used = time.monotonic()
 
     # ------------------------------------------------------------------
     def models(self) -> list[str]:
@@ -159,6 +203,41 @@ class Gemini:
                     contents=contents(model) if callable(contents) else contents,
                     config=config)
             except Exception as e:
+                self._used()
+                if not is_transient(e):
+                    raise
+                wait = self._bench_model(model, e)
+                failures.append((model, e))
+                if self.verbose:
+                    print(f"   [model] {model}: {short_error(e).split(':')[0]}"
+                          f" - benched {wait / 60:.0f} min, trying the next model")
+                continue
+            self._used()
+            self._clear(model)
+            return resp, model
+        raise AllModelsBusy(failures)
+
+    def stream(self, contents, config):
+        """Like generate(), but yields (chunk, model) as the reply arrives.
+
+        Failover happens only BEFORE the first chunk: a busy model fails
+        there (503, 504, timeout), and once words are being spoken,
+        switching model would say them twice. An error after the first
+        chunk propagates to the caller, which keeps what was said."""
+        give_up = float(self.cfg.get("assistant.give_up_after_seconds", 40))
+        start = time.monotonic()
+        failures: list[tuple[str, BaseException]] = []
+        for model in self.models():
+            if failures and time.monotonic() - start > give_up:
+                break
+            try:
+                chunks = iter(self.client.models.generate_content_stream(
+                    model=model,
+                    contents=contents(model) if callable(contents) else contents,
+                    config=config))
+                first = next(chunks, None)
+            except Exception as e:
+                self._used()
                 if not is_transient(e):
                     raise
                 wait = self._bench_model(model, e)
@@ -168,7 +247,14 @@ class Gemini:
                           f" - benched {wait / 60:.0f} min, trying the next model")
                 continue
             self._clear(model)
-            return resp, model
+            try:
+                if first is not None:
+                    yield first, model
+                for chunk in chunks:
+                    yield chunk, model
+            finally:
+                self._used()
+            return
         raise AllModelsBusy(failures)
 
 

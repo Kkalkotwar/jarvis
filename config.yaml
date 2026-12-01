@@ -17,16 +17,16 @@ assistant:
   # The model that thinks — Gemini, fast and free-tier. Needs GEMINI_API_KEY
   # in .env (get one free at aistudio.google.com). Also handles look_at_screen
   # natively — no separate vision model needed.
-  model: "gemini-3.1-flash-lite"
+  model: "gemini-3.5-flash-lite"
   # When Google turns the main model away (503 "high demand", quota, a
   # request that hangs), JARVIS moves straight on to these, in order, and
   # benches the busy one for a few minutes. Spread them across model
   # families: a model's aliases tend to be busy at the same time.
   # python jarvis.py --setup shows which ones are answering right now.
   fallback_models:
-    - "gemini-3.5-flash-lite"
     - "gemini-3-flash-preview"
     - "gemini-3.5-flash"
+    - "gemini-3.1-flash-lite"   # the old main model; busy for days in Nov 2026
   # Hard limit on one request. Without it a busy model can hang forever.
   request_timeout_seconds: 20
   # Once one reply has waited this long, stop trying further models.
@@ -53,15 +53,48 @@ voice:
   tts_voice: "en-GB-RyanNeural"
   tts_rate: "+8%"        # slightly brisk, like the films
   tts_pitch: "-4Hz"      # a touch lower
+  # Replies in Hindi or Marathi (ask JARVIS to speak them) are written in
+  # Devanagari and read by these voices; the English one can't read it.
+  tts_voice_hindi: "hi-IN-MadhurNeural"
+  tts_voice_marathi: "mr-IN-ManoharNeural"
+  # Keep one connection to Microsoft's voice open between sentences instead
+  # of opening one per sentence. Measured here: 0.35-0.6 s a sentence,
+  # against 0.9 s (recently used) to 3 s (idle a few seconds). false = the
+  # old way. It opens when a conversation starts, and closes after
+  # keep_connection_seconds without use.
+  live_connection: true
+  keep_connection_seconds: 300
+  # Speak each sentence as soon as it's written instead of waiting for the
+  # whole reply (cuts the wait before JARVIS starts talking by seconds).
+  # false = the old behaviour: think, then speak the reply in one go.
+  streaming: true
+  # A long first sentence may be cut at a comma once it's this many
+  # characters, so JARVIS starts talking sooner.
+  first_chunk_min_chars: 80
+  # When a reply has to wait for a tool (weather, search, ...), say a quick
+  # "One moment" at once instead of leaving seconds of silence.
+  acknowledge_tools: true
 
   # ---- Input ----
-  # Whisper model size: tiny | base | small | medium
-  # "base" is the sweet spot on a laptop CPU. "small" is more accurate.
-  whisper_model: "small"
+  # Whisper model size: tiny | base | small | medium. Every utterance costs
+  # about the same however short (Whisper works on 30-second windows). On
+  # this laptop, measured on noisy technical requests:
+  #   base   ~1.0-1.3 s per utterance, 9% words wrong with speech_hint below
+  #   small  ~3 s per utterance,       9% words wrong (each misses some
+  #          words the other gets; small is safer on rare technical terms)
+  whisper_model: "base"
+  # CPU threads for Whisper. 0 = its default (4). small ran best with 6 here.
+  whisper_threads: 0
+  # "en" also turns spoken Hindi into English text (Whisper translates), so
+  # you can speak Hindi to JARVIS. Spoken Marathi isn't understood by these
+  # models: type it, or speak English or Hindi.
   language: "en"
-  # 5 = careful (more accurate, a fraction of a second slower per sentence);
-  # 1 = fastest.
+  # 5 = careful (more accurate); 1 = greedy. Same speed on this laptop.
   beam_size: 5
+  # One sentence about what you talk about. Whisper reads it as context and
+  # expects those words: it cut base's mistakes on technical requests by a
+  # third. Edit it as your work changes.
+  speech_hint: "Jarvis is a technical assistant. Topics: mathematics, physics, chemistry, biology, data science, machine learning, generative AI, agentic AI, Python, documentation."
   # Names and terms you say often that speech recognition might mishear.
   # The assistant's name is always included. Keep it short: a long list can
   # make it "hear" these words where you didn't say them.
@@ -72,7 +105,12 @@ voice:
     - "brake caliper"
 
   # Stop recording after this many seconds of silence.
-  silence_seconds: 1.2
+  silence_seconds: 1.0
+  # Start transcribing after this much silence, while still waiting to be
+  # sure you've finished (silence_seconds). If you carry on talking, that
+  # attempt is dropped; if not, the text is ready about when the pause is
+  # confirmed. 0 = only transcribe after the pause.
+  speculate_after_seconds: 0.25
   # Longest single recording, however long you keep talking.
   max_listen_seconds: 15
   # After the wake word or ENTER, how long to wait for you to start talking.

@@ -56,7 +56,7 @@ mode when you're specifically changing voice code.
     └───────┬────────┘  (both run locally, nothing uploaded)
             │ text
     ┌───────▼────────┐
-    │  core/brain    │  Gemini + tool-calling loop, up to 12 hops
+    │  core/brain    │  Gemini (streamed) + tool-calling loop, up to 12 hops
     └───┬────────┬───┘
         │        │ tool_use
         │   ┌────▼─────────┐
@@ -65,7 +65,8 @@ mode when you're specifically changing voice code.
         │        │ tool_result (fed back, loop continues)
         │ final text
     ┌───▼────────────┐
-    │ core/voice_out │  edge-tts ─► pygame playback
+    │ core/voice_out │  sentence by sentence: Microsoft's voice over one
+    │                │  open socket (core/live_voice) ─► pygame playback
     └───────┬────────┘
             │
        JARVIS speaks
@@ -78,13 +79,15 @@ mode when you're specifically changing voice code.
 
 | File | Responsibility |
 |---|---|
-| `jarvis.py` | Entry point. `main()` starts pywebview's event loop on the main thread first (a hidden placeholder window, then `webview.start(func=...)`) — all of JARVIS's real logic runs inside that `func` on a background thread pywebview manages, which is what lets `show_visual` create windows on demand without freezing anything. Also: the wake→listen→think→speak loop, the reminder watcher thread, `--setup` preflight, confirmation prompts. |
-| `core/brain.py` | `Brain.think()` — the agentic loop. Builds the system prompt, calls Gemini, dispatches tools, feeds results back, returns spoken-ready text. `PERSONA` at the top is the entire personality. |
-| `core/voice_in.py` | `Ears` — wake word (openWakeWord), record-until-silence driven by streamed Silero VAD (`SileroStream` + the I/O-free `Endpointer`), Whisper transcription. |
-| `core/voice_out.py` | `Speaker` — edge-tts (default) or ElevenLabs, falling back to the system voice (Windows SAPI) when the online voice fails; played through pygame. Sets `is_speaking` so the mic ignores its own output. |
+| `jarvis.py` | Entry point. `main()` starts pywebview's event loop on the main thread first (a hidden placeholder window, then `webview.start(func=...)`) — all of JARVIS's real logic runs inside that `func` on a background thread pywebview manages, which is what lets `show_visual` create windows on demand without freezing anything. Also: the wake→listen→think→speak loop, the reminder watcher thread, `--setup` preflight (including Whisper's time per sentence), confirmation prompts, subtitles (`_show_spoken`), the cached "One moment" acknowledgements (`ACKS`), warm-ups when the user starts speaking and pauses (`_on_speech`, `_on_pause`, `_keep_voice_warm`), and the `[timing]` line counted from the end of speech. |
+| `core/brain.py` | `Brain.think(text, on_text=None)` — the agentic loop. Builds the system prompt, calls Gemini, dispatches tools, feeds results back, returns spoken-ready text. With `on_text` (voice mode) it streams: every piece the user should hear goes to `on_text` as it arrives, including JARVIS's own replies for errors and declined steps. `cancel()` stops a turn when the user cuts in; `timing` records first text, total and per-tool seconds (printed as `[timing]`). `PERSONA` at the top is the entire personality. |
+| `core/speech_stream.py` | `SentenceSplitter` — turns streamed text into speakable sentences (not at "Dr.", "3.5", "example.com"; line breaks cut at once). |
+| `core/voice_in.py` | `Ears` — wake word (openWakeWord), listening driven by streamed Silero VAD (`SileroStream` + the I/O-free `Endpointer`), Whisper transcription that starts speculatively at the first pause (`_Guess`), `on_speech`/`on_pause` hooks, `last_timing`. All of it reads one microphone stream kept open for the session (`Mic`: tags JARVIS's own voice as echo, gives a pre-roll). |
+| `core/voice_out.py` | `Speaker` — Microsoft's voice over the live connection (`core/live_voice.py`), else edge-tts's connection per sentence, or ElevenLabs; falls back to the system voice (Windows SAPI) when the online voice fails, and benches a live connection that keeps failing; played through pygame; `voice_for()` sends Devanagari sentences to the Hindi/Marathi voices; `open_connection()` / `warm_up()` keep the online voice fast; `last_route` says which way the last sentence was made. `SpeechQueue` — streamed replies: one thread renders sentence N+1 while another plays N; `on_start` (subtitles), pre-rendered clips (the "One moment" acknowledgements), `stop()` for interruptions. Both keep `is_speaking` set so the mic ignores JARVIS's own voice. |
+| `core/live_voice.py` | `LiveVoice` — one websocket to Microsoft's voice kept open between sentences (0.35–0.6 s a sentence instead of 0.9–3 s), on its own event-loop thread; `synthesize()` from any thread, `open()` when a conversation starts, keep-alive every 15 s, closed after `voice.keep_connection_seconds` unused. Built from edge-tts's own URL, headers, token and SSML. |
 | `core/memory.py` | `Memory` — SQLite over three tables: `facts`, `conversations`, `reminders`. |
 | `core/consent.py` | Confirmations: `describe_action()` (what the question says, and what JARVIS says it won't do after a no) and `parse_yes_no()` (reading a spoken or typed answer). |
-| `core/gemini.py` | Every Gemini call goes through `shared(cfg).generate()`: hard per-request timeout, failover from `assistant.model` along `assistant.fallback_models` on busy/quota/timeout errors, and a bench that skips a busy model for a few minutes (doubling while it stays busy). Raises `AllModelsBusy` (with a `.spoken()` sentence) only when every model failed. One instance per process, shared by the brain and `look_at_screen`. |
+| `core/gemini.py` | Every Gemini call goes through `shared(cfg).generate()`: hard per-request timeout, failover from `assistant.model` along `assistant.fallback_models` on busy/quota/timeout errors, and a bench that skips a busy model for a few minutes (doubling while it stays busy). Raises `AllModelsBusy` (with a `.spoken()` sentence) only when every model failed. `warm_up()` wakes the connection in the background after an idle gap (it goes cold, see Gotchas); requests never wait for it. One instance per process, shared by the brain and `look_at_screen`. |
 | `core/config.py` | `Config` (dotted lookup over `config.yaml` + `.env`, plus `cfg.models`, the main-then-fallbacks chain) and `path_is_allowed()`, the filesystem guardrail. |
 | `skills/registry.py` | `Registry` — collects tools, emits JSON-Schema tool descriptions for Gemini's function-calling, loads skill modules listed in `SKILL_MODULES` and enabled in `config.yaml`. Plus the `obj`/`s`/`num`/`integer`/`boolean` schema helpers. |
 | `skills/claude_code.py` | Hands big jobs to Claude Code (`claude -p`) in background threads, on the user's Pro subscription. Each job gets a folder under `~/JarvisWorkspace`; job records and Claude session ids persist in `data/claude_jobs.json` so `refine_claude_job` can `--resume` a build days later. `jarvis.py`'s `claude_job_watcher` announces finished jobs, opens any `index.html` they built via `show_visual`, and queues a note into the brain with `Brain.add_note()`. |
@@ -324,11 +327,83 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   loudness, capped at 0.03; only barge-in and the no-Silero fallback use it.
 - **Whisper mishears names and domain terms** on a laptop mic: "jealous"
   for Jarvis, "genocide" for generative design. `transcribe()` passes
-  `hotwords` (the assistant's name plus `voice.vocabulary`) and
-  `beam_size` 5, measured at 0.2 to 1 s extra per sentence on this CPU.
-  `collapse_repeats()` removes Whisper's sentence loops on unclear audio.
-  "Bye" / "that's all" end the conversation (back to the wake word),
-  handled before the model sees them. "Goodbye" / "shut down" quit.
+  `hotwords` (the assistant's name plus `voice.vocabulary`), the
+  `voice.speech_hint` sentence as `initial_prompt`, and `beam_size` 5.
+  `collapse_repeats()` removes Whisper's sentence loops on unclear audio,
+  and `echoes_prompt()` drops a transcript that is only the prompt's own
+  words (Whisper "hears" its prompt in noise). "Bye" / "that's all" end the
+  conversation (back to the wake word), handled before the model sees them,
+  give or take "okay", "so", "thanks" and the assistant's name; Whisper's
+  "by" counts ("Okay, by Jarvis." went to the model as a request). A
+  farewell ending a longer message ("...having my dinner. So bye.") gets
+  its reply, then ends the conversation (`exit_intent` returns `"after"`).
+  "Goodbye" / "shut down" quit.
+- **Whisper costs the same for every utterance, however short.**
+  faster-whisper pads to a 30-second window (`pad_or_trim` to 3000 frames;
+  CTranslate2 rejects anything else), so on this laptop "Thank you" takes
+  as long as a 10 s sentence: `small` ~3 s, `base` ~1 s. Beam size and
+  threads barely matter (`small` was best at 6 threads, ~15%). On 12 noisy
+  technical requests, word errors: `small` 9%, `base` 14%, `base` with the
+  speech hint 9% (each still misses some words the other gets). Hence
+  `base` + hint is the default. Measure before switching back: this was
+  half of the 30 Nov "it's lagging" complaint, and the old `[timing]`
+  line couldn't show it (its clock started after transcription).
+- **Transcription starts at the first pause** (`speculate_after_seconds`,
+  0.25 s), while the endpointer waits out `silence_seconds`. The guess is
+  keyed by `Endpointer.last_speech`: if more speech arrives it's stale and
+  ignored. One model instance serialises concurrent calls in CTranslate2,
+  so a stale guess still running delays the final transcription by its
+  remainder; that's why only one guess runs at a time.
+- **The microphone stays open for the whole voice session** (`Mic`).
+  Opening a stream cost 0.1 s, and 0.4 s the first time in a process, and
+  the first words went missing ("What's your functionality?" arrived as
+  "Functionality"). Blocks are tagged `echo` while `is_speaking` is set and
+  for 0.25 s after, and listening never uses them, including in its 0.5 s
+  pre-roll. Wake word, calibration and barge-in read the same stream; don't
+  open a second one.
+- **Both online services go cold within SECONDS of idle.** Microsoft's
+  voice, same sentence: 0.97 s right after a request, 0.86 s 1.5 s after,
+  2.93 s 4 s after. Gemini: first text 0.7 s back to back, often 2 to 3 s
+  after 10 to 30 s (noisy). A TCP connect to Microsoft took 1 ms, so a local
+  proxy (the company's security client) intercepts; DNS and TLS to it are
+  fast, and it seems to keep its own connection out only briefly. Whatever
+  is cold slows the first request(s) after the gap, whichever they are: a
+  `models.get` took the hit itself (up to 2.2 s), and a request sent
+  alongside a cold one was slow too. Two designs that failed, both caught
+  by the end-to-end bench: one warm-up at the pause with requests waiting
+  on it (the model's share rose), then one at the start of speech (the
+  voice was cold again 4 s later; first sentence 1.8 to 3.4 s after its
+  text). A one-word render every 1.5 s from the pause (the next design)
+  still left sentences at 1.9 to 4 s in the 1 Dec voice log: a cold
+  warm-up takes ~3 s itself, and the real sentence, sent while it was
+  still running, was cold too. Now the voice keeps ONE connection open
+  (`core/live_voice.py`, next gotcha), so nothing goes cold;
+  `jarvis._keep_voice_warm()` only opens it, and its old render loop runs
+  only when the live connection is unavailable. Gemini is warmed at the
+  start of speech, at the pause, and about every second while a tool runs
+  (`Brain._run_tool_kept_warm`). Requests never wait on a warm-up.
+- **The reply text used to appear after the voice.** It was printed once
+  the whole reply had been spoken. `SpeechQueue.on_start` now prints each
+  sentence as it starts playing (`Jarvis._show_spoken`), and the cached
+  "One moment" (`ACKS` in `jarvis.py`) fills the silence before a tool's
+  answer. It's skipped before confirmation-gated tools, whose question
+  follows at once.
+- **Hindi and Marathi:** the English voice can't read Devanagari, and
+  romanised Hindi ("main Hindi mein baat kar sakta hoon") read by it sounds
+  broken. `PERSONA` asks for Devanagari, `Speaker.voice_for()` routes those
+  sentences to the hi-IN or mr-IN voice by their words, and the splitter
+  cuts at the danda (।). Whisper with `language: "en"` translates spoken
+  Hindi into English text (works, even with `base`); spoken Marathi
+  doesn't work with base or small (garbage; auto-detect calls it Punjabi,
+  and auto-detect costs a second encoder pass). Measured 1 Dec on Hindi
+  and romanised-Hinglish clips: `"en"` is the best mode; `language: "hi"`
+  writes Hindi in Urdu script with `base`, auto-detect does the same and
+  costs 0.7–2 s more, `task: translate` is no better than `"en"`, and
+  `small` is no more accurate on Hindi for 2.5x the time. Hinglish full of
+  names, said into a laptop mic, still comes out garbled sometimes. Output
+  redirected to a file used cp1252 and crashed on Devanagari, so `main()`
+  reconfigures stdout to UTF-8. `PERSONA` spells the address for Devanagari
+  replies (Boss is बॉस): Gemini once wrote बोझ ("burden").
 - **edge-tts breaks whenever Microsoft changes its service:** `403,
   message='Invalid response status'`, and voice mode goes silent. 7.2.8
   broke; 7.3.1 works. `Speaker.render()` falls back to the Windows SAPI
@@ -339,6 +414,55 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   `AudioDevice` wrapper: use `.EndpointVolume`, because `.Activate()` is gone.
   `set_volume()` handles both. Any COM use (pycaw, SAPI) calls
   `comtypes.CoInitialize()` first, because tools run off the main thread.
+- **How Gemini streams (verified live, Dec 2026).** Text comes in small
+  chunks. A tool call arrives whole in its own chunk, with its
+  `thought_signature` on the part, exactly as without streaming. The last
+  chunk holds an empty or signature-only part, which must be skipped.
+  `gemini.stream()` fails over only before the first chunk; after that an
+  error is the caller's, because switching model mid-reply would repeat
+  spoken words. The brain emits `"\n"` after each hop's text so the
+  splitter speaks its last sentence before tools run. On interruption it
+  drops the cut-off reply's tool calls, since each would need a response.
+- **Gemini's text arrives within ~0.15 s of its first word** (flash-lite),
+  so cutting the first sentence early at a comma gains nothing and breaks
+  the phrasing. `SentenceSplitter` only does it past 80 characters.
+- **edge-tts opens a new websocket for every sentence**, and here that's
+  ~0.9 s a sentence when recently used, ~3 s cold, ~6 s on the first call
+  in a process (it also closes any connector it's given, so it can't reuse
+  one). One socket carries any number of sentences: send `speech.config`
+  once, then one SSML message per sentence. Measured 1 Dec: 0.35–0.6 s a
+  sentence after gaps of 0.5–20 s, the first sentence on a new socket
+  included, voices switching freely (the hi-IN voice's very first request
+  took 1.5 s, on Microsoft's side). Microsoft closes a silent socket after
+  ~35 s; resending `speech.config` every 15 s keeps it open (websocket
+  pings don't). Every reply message carries its request's `X-RequestId`,
+  which `LiveVoice` matches so a sentence never picks up another's audio.
+  Binary (audio) messages start with a 2-byte header length: edge-tts's
+  own `get_headers_and_data` glues those bytes onto the first header name,
+  so `live_voice.split_message()` parses them itself. Raw PCM isn't offered
+  ("Unsupported Edge output format"); only MP3 and WebM/Opus are.
+  `LiveVoice` imports edge-tts's internals (URL, headers, DRM token, SSML),
+  so upgrading edge-tts after a Microsoft change fixes both paths; if those
+  internals move, `Speaker.live` is None and sentences use the old path.
+- **The free web services fail from this network, so keep a backup.**
+  wttr.in answered `500` for every city on 1 Dec 2026, and the model then
+  spent 20 s on web searches before giving up; `get_weather` now asks
+  Open-Meteo first (place coordinates cached in `data/places.json`: ~1.5 s
+  per request through the proxy) and wttr.in second. Web search (`ddgs`,
+  which scrapes result pages) is flaky from the office network: only the
+  Bing and Google backends answer, and not every time (4–10 s, then
+  sometimes "No results found"); DuckDuckGo, Brave, Mojeek, Yahoo and
+  Wikipedia always come back empty. Gemini's Google Search grounding would
+  avoid scraping, but this key's free tier returns `429` for it on every
+  model (plain requests work), so it needs billing.
+- **Reading per-process data costs ~4 s on this laptop** (likely the
+  security software), while listing names takes 0.04 s. `system_status`
+  only lists the busiest programs when asked (`processes=true`), and takes
+  two readings a second apart, because psutil's first per-process CPU read
+  is always 0.0. The old version spent 4 s every call returning zeros.
+- **Don't make the model call a tool for what's already in its context.**
+  The local time is in the system prompt; `current_time` is only for other
+  cities. Each avoided tool call saves a Gemini round trip (~1–2 s here).
 - **The speaker must be muted to the mic.** `Speaker.is_speaking` is checked
   in `Ears.wait_for_wake()`. Removing that makes JARVIS wake itself up.
 - **Tool results are truncated at 12,000 chars** in `Brain._run_tool()`.
@@ -377,23 +501,28 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
 Roughly in order of value-per-effort. The first two are what would most make
 it feel like the films.
 
-### 1. Streaming replies
-Currently `Brain.think()` blocks for the full response, then speaks. Latency
-is a couple of seconds. Switch to
-`client.models.generate_content_stream(...)`, buffer the text deltas, and
-hand each complete sentence to `Speaker.say()` as it lands so it starts
-talking as soon as the first sentence is ready. The tricky part is keeping
-the tool-calling loop intact: accumulate function-call deltas across the
-stream and only dispatch once the message completes. Consider a small queue
-between brain and speaker so synthesis of sentence N+1 overlaps playback of
-sentence N.
+### 1. Streaming replies — DONE (Phase 2, Dec 2026)
+Voice mode streams: `Brain.think(text, on_text=...)` hands text to
+`SentenceSplitter`, then `SpeechQueue`, which renders sentence N+1 while N
+plays. Measured on this laptop (five standard questions, real services):
+average time to the first word fell from 6.5 s to 3.7 s; questions without
+tools start in about 2 s; there are no gaps between sentences. What's left
+is Gemini round trips (~1–2 s each on this network) and Microsoft's
+voice (0.35–0.6 s a sentence over the live connection). Playing audio as
+its first bytes arrive (~0.2–0.4 s on the live connection) would save
+another ~0.2 s; Microsoft only sends MP3 or Opus, so that needs a
+streaming decoder.
 
 ### 2. Barge-in (interrupt by talking)
-Right now `Speaker.say()` blocks. Run playback on its own thread, keep a
-lightweight VAD loop on the mic while it plays, and call `Speaker.stop()` the
-moment sustained speech is detected above the noise floor. Needs care: the
-mic will hear the speakers, so either gate on a higher threshold or add
-acoustic echo cancellation. This is the single biggest "feels real" upgrade.
+Interrupting works: any key in push mode, or detected speech in wake-word
+mode, cuts off a streamed reply (`Brain.cancel()` + `SpeechQueue.stop()`).
+Only keys pressed while JARVIS talks count: `_forget_earlier_keys()` empties
+the keyboard buffer as a reply starts, because nothing reads the keyboard in
+a follow-up turn, and an ENTER pressed out of habit before speaking cut the
+next reply off at its first sentence (1 Dec log).
+In wake-word mode the check is a loudness threshold, so the mic can hear
+the speakers and false-trigger. Silero VAD with a raised threshold while
+speaking, or acoustic echo cancellation, would make it dependable.
 
 ### 3. Proactive mode
 A background thread that occasionally asks the model "anything worth saying?"

@@ -107,7 +107,72 @@ check("current_time", lambda: call("current_time"))
 check("calculate", lambda: call("calculate", expression="(1200*1.18)/3"))
 check("run_python", lambda: call("run_python", code="print(sum(range(101)))"))
 check("run_python error path", lambda: call("run_python", code="1/0"))
-check("system_status", lambda: call("system_status"))
+class _JSON:
+    def __init__(self, data): self.data = data
+    def raise_for_status(self): pass
+    def json(self):
+        if isinstance(self.data, Exception):
+            raise self.data
+        return self.data
+def _with_fake_web(fake_get, fn):
+    """Run fn with requests.get faked and the places cache in a temp file."""
+    import tempfile as _tf
+    import skills.web as web
+    tmp = Path(_tf.gettempdir()) / "jarvis_test_places.json"
+    tmp.unlink(missing_ok=True)
+    saved = web.requests.get, web._places_file, web._places
+    web.requests.get, web._places_file, web._places = fake_get, (lambda: tmp), None
+    try:
+        return fn(web)
+    finally:
+        web.requests.get, web._places_file, web._places = saved
+        tmp.unlink(missing_ok=True)
+def _weather_defaults_to_base_city():
+    asked = []
+    def fake_get(url, params=None, **kw):
+        asked.append((url, dict(params or {})))
+        if "geocoding" in url:
+            return _JSON({"results": [{"name": params["name"], "latitude": 1.0, "longitude": 2.0,
+                                       "admin1": "Somewhere", "country": "Testland"}]})
+        if "forecast" in url:
+            return _JSON({"current": {"temperature_2m": 12.8, "apparent_temperature": 10.6,
+                                      "relative_humidity_2m": 95, "weather_code": 51,
+                                      "wind_speed_10m": 19.1},
+                          "daily": {"temperature_2m_min": [9.2], "temperature_2m_max": [13.4],
+                                    "sunrise": ["2026-12-01T07:43"], "sunset": ["2026-12-01T15:55"]}})
+        raise AssertionError(f"unexpected request to {url}")
+    home, london, _again = _with_fake_web(fake_get, lambda web: (
+        web.get_weather(), web.get_weather("London"), web.get_weather("london")))
+    geocoded = [p["name"] for u, p in asked if "geocoding" in u]
+    base = (cfg.get("user.location") or "").split(",")[0].strip()
+    assert geocoded == [base, "London"], f"looked up {geocoded} (second London should be cached)"
+    assert london.startswith("London, Somewhere, Testland: light drizzle, 13°C"), london
+    assert "sunrise 07:43 AM, sunset 03:55 PM" in london, london
+    return london
+check("weather: no city -> base city; named city wins; places cached", _weather_defaults_to_base_city)
+def _weather_falls_back():
+    asked = []
+    def fake_get(url, params=None, **kw):
+        asked.append(url)
+        if "open-meteo" in url:
+            raise ConnectionError("Open-Meteo unreachable")
+        return _JSON(ValueError("wttr.in sent junk"))
+    out = _with_fake_web(fake_get, lambda web: web.get_weather("London"))
+    assert any(u.startswith("https://wttr.in/London?") for u in asked), asked
+    assert out.startswith("Couldn't get the weather (Open-Meteo: Open-Meteo unreachable; "
+                          "wttr.in: wttr.in sent junk)"), out
+    return out
+check("weather: Open-Meteo down -> wttr.in tried; both down -> one plain sentence", _weather_falls_back)
+def _status_fast():
+    t0 = time.perf_counter(); r = call("system_status"); took = time.perf_counter() - t0
+    assert "busiest_processes" not in r and took < 2.0, (took, list(r))
+    return f"{took:.2f}s: {sorted(r)}"
+check("system_status is fast by default", _status_fast)
+def _status_processes():
+    r = call("system_status", processes=True)["busiest_processes"]
+    assert isinstance(r, list) and r and any(p["cpu"] > 0 or p["memory_gb"] > 0 for p in r), r
+    return r[:2]
+check("system_status processes=True gives real numbers", _status_processes)
 check("remember tool", lambda: call("remember", topic="family", fact="Sister is Ananya"))
 check("recall tool", lambda: call("recall", query="sister"))
 check("set_reminder", lambda: call("set_reminder", text="stand up", minutes_from_now=30))
@@ -202,14 +267,26 @@ def _silero_real_speech():
     assert speech_hits >= 10 and noise_hits == 0, (speech_hits, noise_hits)
     return f"quiet speech in loud noise: {speech_hits} speech blocks found, noise alone: {noise_hits}"
 check("Silero VAD: finds quiet speech, ignores noise", _silero_real_speech)
+class _BrokenLive:
+    """A live voice connection that fails every sentence."""
+    def __init__(self, exc=None):
+        self.exc, self.calls = exc or ConnectionError("Microsoft closed the voice connection"), 0
+    def synthesize(self, *_a):
+        self.calls += 1
+        raise self.exc
+    def open(self): pass
+    def close(self): pass
 def _tts_fallback():
     if sc.OS != "Windows":
         return "skipped (Windows voice fallback)"
     from core.voice_out import Speaker
     spk = Speaker(cfg)
-    async def broken(text, out):
+    async def broken(*_args):
         raise RuntimeError("403, message='Invalid response status'")
     spk._edge_to_file = broken
+    if spk.live is not None:            # the live connection fails the same way
+        spk.live.close()
+        spk.live = _BrokenLive()
     out = spk.render("Fallback check.", Path(tempfile.gettempdir()) / "jarvis_test_fallback")
     ok = out.suffix == ".wav" and out.stat().st_size > 1000 and spk._edge_down_until > time.time()
     out.unlink(missing_ok=True)
@@ -226,6 +303,318 @@ check("whisper repeat loop collapsed", lambda: _expect(
     "I'm not going to be here. I'm just going to leave you alone."))
 check("ordinary speech left alone", lambda: _expect(
     collapse_repeats("Open notepad. Then close it."), "Open notepad. Then close it."))
+
+print("\n=== Phase 2: sentence splitter and speech queue (nothing played) ===")
+from core.speech_stream import SentenceSplitter
+def _split(chunks, **kw):
+    sp = SentenceSplitter(**kw)
+    fed = [p for c in chunks for p in sp.feed(c)]
+    return fed, sp.flush()
+check("splitter: real Gemini stream", lambda: _expect(
+    _split(["When you", " press the pedal, fluid", " pushes the pistons. Friction",
+            " slows the disc.", " Heat goes into the disc."]),
+    (["When you press the pedal, fluid pushes the pistons.", "Friction slows the disc."],
+     ["Heat goes into the disc."])))
+check("splitter: no cut at Dr. / e.g. / 3.5 / example.com", lambda: _expect(
+    _split(["Dr. Rao measured 3.5 kg, e.g. on example.com today. ", "Done."]),
+    (["Dr. Rao measured 3.5 kg, e.g. on example.com today."], ["Done."])))
+check("splitter: short sentence not cut at its comma", lambda: _expect(
+    _split(["It's eight forty-eight in the evening, Boss", "."]),
+    ([], ["It's eight forty-eight in the evening, Boss."])))
+_LONG = ("When you press the brake pedal, hydraulic pressure forces the caliper's pistons "
+         "to push friction pads against both sides of a spinning metal rotor. ")
+_LONG_PIECES = (["When you press the brake pedal,",
+                 "hydraulic pressure forces the caliper's pistons to push friction pads "
+                 "against both sides of a spinning metal rotor."], [])
+check("splitter: long opening sentence cut at its early comma (streamed)", lambda: _expect(
+    _split([_LONG[:71], _LONG[71:101], _LONG[101:]]), _LONG_PIECES))
+check("splitter: long opening sentence cut at its early comma (one chunk)", lambda: _expect(
+    _split([_LONG]), _LONG_PIECES))
+check("splitter: an early cut keeps ', Boss,' with what comes before", lambda: _expect(
+    _split(["It is eleven degrees with light drizzle in London, Boss, with a high of "
+            "thirteen and a low of nine tonight. "], keep_with=("Boss",)),
+    (["It is eleven degrees with light drizzle in London, Boss,",
+      "with a high of thirteen and a low of nine tonight."], [])))
+check("splitter: a line break ends a piece at once", lambda: _expect(
+    _split(["Checking the weather.", "\n"]), (["Checking the weather."], [])))
+
+import threading as _th
+from core.voice_out import SpeechQueue
+class _FakeSpeaker:
+    """Records what would be rendered and played; rendering takes 0.05 s,
+    playing 0.1 s, so the queue's overlap can be seen in the log."""
+    enabled = True
+    def __init__(self):
+        self.is_speaking, self._lock, self.log = _th.Event(), _th.Lock(), []
+    def _ensure_mixer(self): return True
+    def render(self, text, base):
+        self.log.append(("render", text)); time.sleep(0.05)
+        p = Path(tempfile.gettempdir()) / f"jarvis_fake_{abs(hash(text))}.txt"
+        p.write_text(text, encoding="utf-8"); return p
+    def play_file(self, path):
+        self.log.append(("play", path.read_text(encoding="utf-8"), self.is_speaking.is_set()))
+        time.sleep(0.1)
+    def _say_with_system_voice(self, text): return False
+    def stop(self): self.log.append(("stop",)); self.is_speaking.clear()
+def _queue_in_order():
+    spk = _FakeSpeaker(); q = SpeechQueue(spk); q.start_turn()
+    for s in ("One.", "Two.", "Three."):
+        q.say(s)
+    assert q.busy and spk.is_speaking.is_set()
+    assert q.wait_idle(5), "never went idle"
+    plays = [e[1] for e in spk.log if e[0] == "play"]
+    assert plays == ["One.", "Two.", "Three."], spk.log
+    assert all(e[2] for e in spk.log if e[0] == "play"), "is_speaking dropped mid-reply"
+    second_render = spk.log.index(("render", "Two."))
+    first_play = next(i for i, e in enumerate(spk.log) if e[0] == "play")
+    assert second_render < first_play + 2, "no overlap between rendering and playing"
+    assert not spk.is_speaking.is_set() and q.first_audio is not None
+    return f"spoken in order, mic muted throughout, first word after {q.first_audio:.2f}s"
+check("speech queue: order, overlap, mic muted, first-word time", _queue_in_order)
+def _queue_stop():
+    spk = _FakeSpeaker(); q = SpeechQueue(spk)
+    for s in ("A.", "B.", "C.", "D."):
+        q.say(s)
+    time.sleep(0.12)
+    q.stop()
+    assert q.wait_idle(5)
+    plays = [e[1] for e in spk.log if e[0] == "play"]
+    assert len(plays) <= 2 and ("stop",) in spk.log, spk.log
+    q.say("Fresh.")
+    q.wait_idle(5)
+    assert [e[1] for e in spk.log if e[0] == "play"][-1] == "Fresh.", spk.log
+    return f"played {plays} before the stop, nothing after it, then speaks again"
+check("speech queue: stop() drops everything queued", _queue_stop)
+
+print("\n=== latency and accuracy fixes (1 Dec 2026 voice test) ===")
+def _queue_subtitles_and_cached():
+    spk = _FakeSpeaker(); q = SpeechQueue(spk); shown = []
+    q.on_start = lambda text: shown.append((text, len([e for e in spk.log if e[0] == "play"])))
+    cached = Path(tempfile.gettempdir()) / "jarvis_fake_cached.txt"
+    cached.write_text("One moment, Boss.", encoding="utf-8")
+    q.start_turn()
+    q.say("One moment, Boss.", audio=cached, keep=True)
+    q.say("Twelve degrees.")
+    assert q.wait_idle(5)
+    assert [t for t, _ in shown] == ["One moment, Boss.", "Twelve degrees."], shown
+    assert all(n == i for i, (_, n) in enumerate(shown)), f"text shown late: {shown}"
+    assert ("render", "One moment, Boss.") not in spk.log, "cached clip rendered again"
+    assert cached.exists(), "cached clip deleted after playing"
+    cached.unlink()
+    return "each sentence shown as it starts playing; cached clip played as-is and kept"
+check("subtitles keep pace with the voice; cached acknowledgement", _queue_subtitles_and_cached)
+def _queue_no_voice():
+    spk = _FakeSpeaker(); spk.enabled = False; q = SpeechQueue(spk)
+    assert q.say("Hello.") is False and not q.busy
+    return "no voice: say() returns False, so the caller prints the text instead"
+check("speech queue without a voice", _queue_no_voice)
+check("splitter: Hindi sentences end at the danda", lambda: _expect(
+    _split(["नमस्ते बॉस। आज मौसम", " अच्छा है। "]),
+    (["नमस्ते बॉस।", "आज मौसम अच्छा है।"], [])))
+from core.voice_out import Speaker as _Speaker
+_spk = _Speaker(cfg)
+check("voice: English sentence -> English voice", lambda: _expect(
+    _spk.voice_for("It's twelve degrees in London."), cfg.get("voice.tts_voice")))
+check("voice: Hindi (Devanagari) -> Hindi voice", lambda: _expect(
+    _spk.voice_for("नमस्ते बॉस, मैं हिंदी में बात कर सकता हूँ।"), "hi-IN-MadhurNeural"))
+check("voice: Marathi (Devanagari) -> Marathi voice", lambda: _expect(
+    _spk.voice_for("मी आता मराठीत बोलत आहे, तुम्हाला काय मदत हवी आहे?"), "mr-IN-ManoharNeural"))
+
+print("\n=== live voice connection (scripted fake of Microsoft's socket) ===")
+import asyncio as _aio
+import aiohttp as _aiohttp
+import core.live_voice as lv
+_T = _aiohttp.WSMsgType
+class _Msg:
+    def __init__(self, type_, data): self.type, self.data, self.extra = type_, data, None
+class _FakeSocket:
+    """Microsoft's end of the voice websocket: answers each SSML request with
+    turn.start, two audio chunks and turn.end, all tagged with its request id."""
+    def __init__(self, stale=False):
+        self.closed, self.sent, self.stale = False, [], stale
+        self._q = _aio.Queue()
+    def _audio(self, rid, data):
+        head = f"X-RequestId:{rid}\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n".encode()
+        self._q.put_nowait(_Msg(_T.BINARY, len(head).to_bytes(2, "big") + head + data))
+    async def send_str(self, text):
+        if self.closed:
+            raise ConnectionResetError("Cannot write to closing transport")
+        self.sent.append(text)
+        if "Path:ssml" in text:
+            rid = text.split("\r\n", 1)[0].split(":", 1)[1]
+            if self.stale:                  # the end of an earlier, abandoned sentence
+                self._audio("0ld", b"OLD")
+                self._q.put_nowait(_Msg(_T.TEXT, "X-RequestId:0ld\r\nPath:turn.end\r\n\r\n{}"))
+            self._q.put_nowait(_Msg(_T.TEXT, f"X-RequestId:{rid}\r\nPath:turn.start\r\n\r\n{{}}"))
+            self._audio(rid, b"MP3-1")
+            self._audio(rid, b"MP3-2")
+            self._q.put_nowait(_Msg(_T.TEXT, f"X-RequestId:{rid}\r\nPath:turn.end\r\n\r\n{{}}"))
+    async def receive(self):
+        return await self._q.get()
+    def server_closes(self):
+        self.closed = True
+        self._q.put_nowait(_Msg(_T.CLOSE, None))
+    async def close(self):
+        self.server_closes()
+def _live(**kw):
+    sockets = []
+    async def connect():
+        sockets.append(_FakeSocket(**kw))
+        return sockets[-1]
+    return lv.LiveVoice(keep_open_seconds=300, connect=connect), sockets
+def _live_two_sentences_one_socket():
+    live, socks = _live()
+    a = live.synthesize("It is twelve degrees.", "en-GB-RyanNeural")
+    b = live.synthesize("नमस्ते बॉस।", "hi-IN-MadhurNeural")
+    live.close()
+    assert a == b == b"MP3-1MP3-2", (a, b)
+    assert live.connects == 1 and len(socks) == 1, live.connects
+    sent = socks[0].sent
+    assert "Path:speech.config" in sent[0] and sum("Path:ssml" in m for m in sent) == 2, sent
+    assert "hi-IN, MadhurNeural" in sent[2], "voice not switched per sentence"
+    return "two sentences, two voices, one connection; speech.config sent once, first"
+check("live voice: sentences share one open connection", _live_two_sentences_one_socket)
+def _live_ignores_stale():
+    live, _socks = _live(stale=True)
+    got = live.synthesize("Hello.", "en-GB-RyanNeural")
+    live.close()
+    assert got == b"MP3-1MP3-2", got
+    return "audio and turn.end tagged with another request id ignored"
+check("live voice: leftovers from an earlier sentence ignored", _live_ignores_stale)
+def _live_reconnects():
+    live, socks = _live()
+    live.synthesize("One.", "en-GB-RyanNeural")
+    live._loop.call_soon_threadsafe(socks[0].server_closes)   # Microsoft hangs up
+    time.sleep(0.1)
+    assert not live.is_open, "closed socket still reported open"
+    got = live.synthesize("Two.", "en-GB-RyanNeural")
+    live.close()
+    assert got == b"MP3-1MP3-2" and live.connects == 2, live.connects
+    return "socket closed by Microsoft -> the next sentence opens a new one"
+check("live voice: reopens after Microsoft closes it", _live_reconnects)
+def _live_keepalive_and_idle_close():
+    saved = lv.KEEPALIVE_SECONDS
+    lv.KEEPALIVE_SECONDS = 0.2
+    try:
+        live, socks = _live()
+        live.keep_open_seconds = 1.0
+        live.synthesize("One.", "en-GB-RyanNeural")
+        time.sleep(0.7)
+        configs = sum("Path:speech.config" in m for m in socks[0].sent)
+        assert configs >= 3 and live.is_open, (configs, socks[0].sent)
+        time.sleep(1.0)
+        assert not live.is_open, "still open after keep_open_seconds unused"
+        live.close()
+    finally:
+        lv.KEEPALIVE_SECONDS = saved
+    return f"speech.config resent while quiet ({configs} sent in 0.7 s), closed once unused"
+check("live voice: kept alive while in use, closed when not", _live_keepalive_and_idle_close)
+def _speaker_uses_live():
+    spk = _Speaker(cfg)
+    if spk.live is not None:
+        spk.live.close()
+    spk.live, _socks = _live()
+    out = spk.render("Twelve degrees.", Path(tempfile.gettempdir()) / "jarvis_test_live")
+    data = out.read_bytes()
+    out.unlink(missing_ok=True)
+    spk.close()
+    assert data == b"MP3-1MP3-2" and spk.last_route == "live", spk.last_route
+    assert not spk.needs_warm_loop, "warm-up loop still on with a live connection"
+    return "rendered over the open connection; no warm-up loop needed"
+check("voice: sentences go over the live connection", _speaker_uses_live)
+def _speaker_live_falls_back():
+    spk = _Speaker(cfg)
+    if spk.live is not None:
+        spk.live.close()
+    spk.live = _BrokenLive()
+    made = []
+    async def edge_ok(text, out, voice=None):
+        made.append(text)
+        out.write_bytes(b"per-sentence")
+    spk._edge_to_file = edge_ok
+    base = Path(tempfile.gettempdir()) / "jarvis_test_live_fb"
+    for i in range(3):
+        out = spk.render(f"Sentence {i}.", base)
+        assert out.read_bytes() == b"per-sentence" and spk.last_route == "edge", spk.last_route
+    assert len(made) == 3 and spk.needs_warm_loop and spk.live.calls == 3, (made, spk.live.calls)
+    spk.render("After.", base)
+    assert spk.live.calls == 3, "benched connection tried again at once"
+    spk.live = _BrokenLive(lv.TooLong("too long for one request"))
+    spk._live_off_until = 0.0
+    spk.render("A very long announcement.", base).unlink(missing_ok=True)
+    assert spk._live_failures == 0, "a too-long text counted against the connection"
+    return "each failure falls back to a connection per sentence; 3 in a row bench it"
+check("voice: live connection failing -> old path, then benched", _speaker_live_falls_back)
+
+from core.voice_in import ECHO_SECONDS, Ears, Mic, echoes_prompt
+_hint = cfg.get("voice.speech_hint") or ""
+check("whisper echoing its prompt is dropped", lambda: _expect(
+    echoes_prompt("Topics: mathematics, physics, chemistry.", _hint), True))
+check("real speech that mentions a topic is kept", lambda: _expect(
+    echoes_prompt("Explain physics to me.", _hint), False))
+class _Flag:
+    """Just Speaker.is_speaking, which the mic reads."""
+    def __init__(self): self.is_speaking = _th.Event()
+def _blk(level):
+    return np.full((1024, 1), level, dtype="float32")
+def _preroll_skips_jarvis():
+    flag = _Flag(); mic = Mic(flag, stream_factory=lambda cb: object())
+    mic.start()
+    flag.is_speaking.set()
+    for _ in range(5):
+        mic._callback(_blk(0.9), 1024, None, None)      # JARVIS talking
+    flag.is_speaking.clear()
+    mic._callback(_blk(0.8), 1024, None, None)          # its echo, just after
+    time.sleep(ECHO_SECONDS + 0.05)
+    for _ in range(3):
+        mic._callback(_blk(0.2), 1024, None, None)      # the user, a touch early
+    with mic.listening(preroll=0.5) as q:
+        got = [q.get_nowait() for _ in range(q.qsize())]
+    levels = [round(float(b[0]), 1) for _t, b, _e in got]
+    assert levels == [0.2, 0.2, 0.2] and not any(e for _t, _b, e in got), levels
+    assert abs(mic.level(0.15) - 0.2) < 1e-6, mic.level(0.15)
+    return "the half second before listening is kept, minus JARVIS's voice and echo"
+check("mic stays open: pre-roll without JARVIS's own voice", _preroll_skips_jarvis)
+def _listen_script(levels, delay):
+    """Run Ears.listen() on scripted mic blocks (0.5 = speech, 0.0 = quiet)
+    with a fake Whisper that takes `delay` seconds and reports how many
+    speech blocks it was given."""
+    flag, hold = _Flag(), {}
+    mic = Mic(flag, stream_factory=lambda cb: hold.setdefault("cb", cb))
+    ears = Ears(cfg, speaker=flag, mic=mic)
+    ears.silence_seconds, ears.speculate_after = 1.0, 0.25
+    ears.wait_for_speech, ears.max_listen = 5.0, 15.0
+    ears.speech_test = lambda: (lambda b: float(np.abs(b).max()) > 0.1)
+    calls, pauses = [], []
+    def whisper(audio):
+        calls.append(len(audio))
+        time.sleep(delay)
+        n = sum(1 for i in range(0, len(audio), 1024) if np.abs(audio[i:i + 1024]).max() > 0.1)
+        return f"{n} speech blocks"
+    ears.transcribe = whisper
+    ears.on_speech, ears.on_pause = lambda: pauses.append("speech"), lambda: pauses.append("pause")
+    mic.start()
+    def feed():
+        time.sleep(0.1)
+        for level in levels:
+            hold["cb"](_blk(level), 1024, None, None)
+            time.sleep(0.002)
+    _th.Thread(target=feed, daemon=True).start()
+    return ears.listen(), calls, pauses, ears.last_timing
+def _guess_used():
+    text, calls, pauses, timing = _listen_script([0.0] * 5 + [0.5] * 20 + [0.0] * 40, 0.2)
+    assert text == "20 speech blocks" and len(calls) == 1, (text, calls)
+    assert pauses == ["speech", "pause"] and timing["guessed"], (pauses, timing)
+    assert timing["heard"] >= timing["speech_end"], timing
+    return "transcribed once, starting at the pause; warm-up hooks fired at the start and the pause"
+check("listen: speculative transcription used when you've finished", _guess_used)
+def _guess_dropped():
+    text, calls, _p, timing = _listen_script(
+        [0.0] * 5 + [0.5] * 10 + [0.0] * 6 + [0.5] * 10 + [0.0] * 40, 0.5)
+    assert text == "20 speech blocks" and not timing["guessed"], (text, timing)
+    assert len(calls) == 2, calls
+    return "a guess made mid-sentence is thrown away; the whole utterance is transcribed"
+check("listen: speculative guess dropped when you carry on talking", _guess_dropped)
 
 print("\n=== confirmations and sign-offs (26-11 and 30-11 voice logs) ===")
 import jarvis as jv
@@ -244,8 +633,43 @@ check("confirm question: never 'run run python'", lambda: _expect(
     "run run" in jv.describe_action("run_python", {"code": "x"}), False))
 for said, want in (("Bye.", "end"), ("Bye, Jarvis.", "end"), ("That's all.", "end"),
                    ("Goodbye Jarvis.", "quit"), ("Shut down.", "quit"),
-                   ("Bye the way, what's the time?", None), ("what's the system status", None)):
+                   ("Bye the way, what's the time?", None), ("what's the system status", None),
+                   # 1 Dec voice log: Whisper's "by", and a farewell ending a longer message
+                   ("Okay, by Jarvis.", "end"), ("So bye.", "end"),
+                   ("Thanks. That's all for now.", "end"),
+                   ("Nothing much, just having my dinner right now. So bye.", "after"),
+                   ("Okay.", None), ("Thank you.", None), ("Stand by.", None),
+                   ("Can you say bye bye in Hindi?", None)):
     check(f"sign-off: {said!r} -> {want}", lambda s=said, w=want: _expect(jv.exit_intent(s), w))
+def _keep_warm_with_live():
+    class _Spk:
+        needs_warm_loop, opened = False, 0
+        def open_connection(self): self.opened += 1
+        def warm_up(self, **_k): raise AssertionError("throwaway renders with a live connection")
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    j.speaker, j._keeping_warm, j._voice_in_use = _Spk(), False, _th.Event()
+    j._keep_voice_warm()
+    assert j.speaker.opened == 1 and not j._keeping_warm, j.speaker.opened
+    return "live connection: made sure it's open; no warm-up renders, no loop"
+check("keep voice warm: with the live connection it only opens it", _keep_warm_with_live)
+def _stale_keys_dropped():
+    class _Cfg:
+        def __init__(self, mode): self.mode = mode
+        def get(self, key, default=None): return self.mode if key == "wake_word.mode" else default
+    flushed, saved = [], jv._flush_keys
+    jv._flush_keys = lambda: flushed.append(True)
+    try:
+        j = jv.Jarvis.__new__(jv.Jarvis)
+        j.cfg = _Cfg("push")
+        j._forget_earlier_keys()
+        j.cfg = _Cfg("openwakeword")
+        j._forget_earlier_keys()
+    finally:
+        jv._flush_keys = saved
+    jv._flush_keys()                    # the real one returns at once with nothing typed
+    assert flushed == [True], flushed
+    return "push mode: keys typed before a reply no longer interrupt it; other modes untouched"
+check("interrupting: an ENTER pressed before the reply doesn't cut it off", _stale_keys_dropped)
 check("run_python accepts purpose", lambda: _expect(
     call("run_python", code="print(6*7)", purpose="multiply two numbers"), "42"))
 check("run_python/run_shell require purpose", lambda: _expect(

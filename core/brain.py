@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import platform
 import threading
+import time
 import traceback
 from datetime import datetime
 
@@ -24,6 +25,10 @@ DECLINED = ("NOT DONE: the user declined, so this did not run and nothing it "
             "would have made exists.")
 SKIPPED = "NOT RUN: skipped, because the user declined another step of this request."
 
+
+def _ignore(_text: str) -> None:
+    """Default for Brain._emit: no turn is streaming."""
+
 PERSONA = """You are {name}, {user}'s personal AI assistant — modelled on JARVIS \
 from the Iron Man films, and running locally on {user}'s {os} machine.
 
@@ -35,6 +40,10 @@ a person talks. Say "twenty-three degrees", not "23°C".
 - Understated wit is welcome. Fawning is not. If {user} is about to do something \
 unwise, say so plainly, once.
 - Never narrate your tool use ("Let me check..."). Just use the tool and answer.
+- Speak English unless {user} asks for Hindi or Marathi. Then reply in that \
+language written in Devanagari script, never romanised: a native voice reads \
+Devanagari, but romanised Hindi comes out as broken English. Still call {user} \
+"{address}", written by its English sound (Boss is बॉस).
 
 Operating principles:
 - You have real tools that touch a real computer. Prefer doing over describing.
@@ -60,12 +69,15 @@ preferences, quietly save it with the remember tool. Don't announce that you did
 intent from context rather than reading the garbled words back.
 
 Current context:
-- Local time: {now}
+- Local time: {now} (current to the minute; answer time and date questions \
+from this)
 - Platform: {os} ({release})
 - {user}'s folders: home {home}, Desktop {desktop}, Documents {documents}, \
 Downloads {downloads}. Use these exact paths for files; never guess a folder \
 from {user}'s name.
-- Home location: {location}
+- Home location: {location}. It's only the default for when {user} names no \
+place. Whenever they name a city or place (weather, local time, news, live \
+status, anything), answer for that place, not the home location.
 
 What you already know about {user}:
 {profile}
@@ -86,6 +98,9 @@ class Brain:
         # land between a function call and its response, which Gemini rejects.
         self._notes: list[str] = []
         self._notes_lock = threading.Lock()
+        self._cancel = threading.Event()   # set by cancel() when the user cuts in
+        self._emit = _ignore               # the current turn's on_text, if any
+        self.timing: dict = {}
 
         key = cfg.secret("GEMINI_API_KEY")
         if not key:
@@ -158,6 +173,24 @@ class Brain:
         return types.Content(role="model", parts=parts)
 
     # ------------------------------------------------------------------
+    def _run_tool_kept_warm(self, name: str, args: dict) -> str:
+        """_run_tool, while keeping the connection to Google awake: the
+        reply's next request follows the tool, and through this network the
+        connection goes cold within seconds of idle (core/gemini.py). A
+        quick tool never triggers a warm-up; a slow one (weather, search, a
+        confirmation question) gets one about every second."""
+        done = threading.Event()
+
+        def keep_warm() -> None:
+            while not done.wait(1.0):
+                self.llm.warm_up()
+
+        threading.Thread(target=keep_warm, daemon=True, name="gemini-keep-warm").start()
+        try:
+            return self._run_tool(name, args)
+        finally:
+            done.set()
+
     def _run_tool(self, name: str, args: dict) -> str:
         tool = self.registry.get(name)
         if tool is None:
@@ -185,8 +218,46 @@ class Brain:
         with self._notes_lock:
             self._notes.append(text)
 
-    def think(self, user_text: str) -> str:
-        """One full turn: user text in, spoken-ready reply out."""
+    def cancel(self) -> None:
+        """Stop the turn in progress as soon as possible: the user cut in.
+        Safe from any thread; think() checks it between stream chunks and
+        before each model call."""
+        self._cancel.set()
+
+    def think(self, user_text: str, on_text=None, on_tool=None) -> str:
+        """One full turn: user text in, spoken-ready reply out.
+
+        With `on_text` (voice mode, voice.streaming on) the reply is
+        streamed: every piece the user should hear goes to on_text as it
+        arrives, including JARVIS's own replies for errors and declined
+        steps, with a line break after each finished piece. Without it, the
+        turn blocks until the reply is complete, as before Phase 2.
+        `on_tool(name, args)`, if given, is called just before each tool
+        runs (voice mode fills the silence with a quick "One moment").
+        Afterwards self.timing holds first_text / total / per-tool seconds."""
+        t0 = time.perf_counter()
+        self.timing = {"first_text": None, "total": None, "tools": []}
+        self._cancel.clear()
+        try:
+            return self._think(user_text, on_text, t0, on_tool)
+        finally:
+            self.timing["total"] = time.perf_counter() - t0
+            self._emit = _ignore
+
+    def _think(self, user_text: str, on_text, t0: float, on_tool=None) -> str:
+        streaming = on_text is not None and bool(self.cfg.get("voice.streaming", True))
+
+        def emit(text: str) -> None:
+            if not text or on_text is None:
+                return
+            if self.timing["first_text"] is None and text.strip():
+                self.timing["first_text"] = time.perf_counter() - t0
+            try:
+                on_text(text)
+            except Exception as e:      # a speech problem must not break the turn
+                print(f"   [voice] {e}")
+        self._emit = emit
+
         with self._notes_lock:
             notes, self._notes = self._notes, []
         content = user_text
@@ -205,34 +276,33 @@ class Brain:
                                       parameters_json_schema=t["parameters"])
             for t in tools
         ])
+        config = types.GenerateContentConfig(
+            system_instruction=self.system_prompt(),
+            tools=[gemini_tool],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            max_output_tokens=int(self.cfg.get("assistant.max_tokens", 1600)),
+            # Minimal reasoning — this is a voice assistant chaining
+            # simple tool calls, not solving hard problems. Deep
+            # thinking is the single biggest latency cost here.
+            thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
+        )
 
         for _hop in range(12):  # generous ceiling on tool chaining
+            if self._cancel.is_set():
+                return self._interrupted("", None)
             try:
-                resp, used = self.llm.generate(
-                    contents=lambda model: [self._to_content(m, model)
-                                            for m in self.messages],
-                    config=types.GenerateContentConfig(
-                        system_instruction=self.system_prompt(),
-                        tools=[gemini_tool],
-                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                        max_output_tokens=int(self.cfg.get("assistant.max_tokens", 1600)),
-                        # Minimal reasoning — this is a voice assistant chaining
-                        # simple tool calls, not solving hard problems. Deep
-                        # thinking is the single biggest latency cost here.
-                        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
-                    ),
-                )
+                call_parts, text, cand, used, cut = self._call_model(config, streaming, emit)
             except gemini.AllModelsBusy as e:
                 return self._end_turn(e.spoken(self.cfg.address_as))
             except Exception as e:
+                partial = getattr(e, "partial_text", "")
+                if partial:     # it broke off mid-reply, after words were spoken
+                    return self._end_turn(f"Sorry, {self.cfg.address_as}, I lost the "
+                                          f"connection there.", heard=partial)
                 return self._end_turn(
                     f"My connection to the model failed: {gemini.short_error(e)}")
-
-            cand = resp.candidates[0] if resp.candidates else None
-            content = getattr(cand, "content", None)
-            parts = (getattr(content, "parts", None) or []) if content else []
-            call_parts = [p for p in parts if p.function_call]
-            text = "".join(p.text for p in parts if p.text)
+            if cut:
+                return self._interrupted(text, used)
 
             if not call_parts and not text.strip():
                 # Nothing usable came back: a length cut-off, a garbled tool
@@ -268,8 +338,19 @@ class Brain:
                     out = SKIPPED
                 else:
                     if self.verbose:
-                        print(f"   [tool] {name}({json.dumps(args)[:120]})")
-                    out = self._run_tool(name, args)
+                        # One write, before on_tool: the voice thread prints
+                        # subtitles, and print()'s separate newline let one
+                        # land mid-line ("[tool] ...  Jarvis: One moment").
+                        print(f"   [tool] {name}({json.dumps(args)[:120]})\n",
+                              end="", flush=True)
+                    if on_tool is not None:
+                        try:
+                            on_tool(name, dict(args))
+                        except Exception as e:  # a voice problem must not break the turn
+                            print(f"   [voice] {e}")
+                    started = time.perf_counter()
+                    out = self._run_tool_kept_warm(name, args)
+                    self.timing["tools"].append((name, time.perf_counter() - started))
                     if out == DECLINED:
                         declined = (name, args)
                 self.messages.append({"role": "tool", "tool_name": name, "content": out})
@@ -282,25 +363,87 @@ class Brain:
         else:
             # Twelve hops and the model still wanted tools. Close the turn
             # with a reply so the history doesn't end on bare tool results.
-            final_text = final_text or (
-                f"That took more steps than I allow in one go, "
-                f"{self.cfg.address_as}. Say carry on and I'll keep going.")
+            if not final_text:
+                final_text = (f"That took more steps than I allow in one go, "
+                              f"{self.cfg.address_as}. Say carry on and I'll keep going.")
+                emit(final_text + "\n")
             self.messages.append({"role": "model", "model": None,
                                   "function_calls": [], "text": final_text})
 
-        final_text = final_text or "Done."
+        if not final_text:
+            final_text = "Done."
+            emit(final_text + "\n")
         self.memory.log_turn("assistant", final_text)
         return final_text
 
-    def _end_turn(self, reply: str) -> str:
+    def _call_model(self, config, streaming: bool, emit):
+        """One model call. Returns (call_parts, text, candidate, model, cut);
+        cut is True when the user interrupted mid-stream.
+
+        Streaming (verified against the live API): text arrives in small
+        chunks, each passed to emit() at once; a tool call arrives whole in
+        its own chunk, with its thought_signature on the part as usual; the
+        last chunk holds an empty or signature-only part, which is skipped."""
+        contents = lambda model: [self._to_content(m, model) for m in self.messages]  # noqa: E731
+        if not streaming:
+            resp, used = self.llm.generate(contents=contents, config=config)
+            cand = resp.candidates[0] if resp.candidates else None
+            content = getattr(cand, "content", None)
+            parts = (getattr(content, "parts", None) or []) if content else []
+            return ([p for p in parts if p.function_call],
+                    "".join(p.text for p in parts if p.text), cand, used, False)
+
+        calls, texts, cand, used = [], [], None, None
+        chunks = self.llm.stream(contents=contents, config=config)
+        try:
+            for chunk, used in chunks:
+                c = chunk.candidates[0] if chunk.candidates else None
+                cand = c if c is not None else cand
+                content = getattr(c, "content", None)
+                for p in (getattr(content, "parts", None) or []) if content else []:
+                    if p.function_call:
+                        calls.append(p)
+                    elif p.text and not getattr(p, "thought", False):
+                        texts.append(p.text)
+                        emit(p.text)
+                if self._cancel.is_set():
+                    return calls, "".join(texts), cand, used, True
+        except gemini.AllModelsBusy:
+            raise
+        except Exception as e:
+            if texts:
+                try:
+                    e.partial_text = "".join(texts)
+                except Exception:
+                    pass
+            raise
+        finally:
+            chunks.close()
+        if texts:
+            emit("\n")      # this hop's text is complete: speak its last sentence now
+        return calls, "".join(texts), cand, used, False
+
+    def _interrupted(self, heard: str, used) -> str:
+        """The user cut in. Keep only what they heard, drop any tool calls
+        from the cut-off reply (each would need a response), end the turn."""
+        heard = heard.strip()
+        self.messages.append({"role": "model", "model": used, "function_calls": [],
+                              "text": f"{heard} [the user interrupted here]".strip()})
+        self.memory.log_turn("assistant", heard or "(interrupted)")
+        return heard
+
+    def _end_turn(self, reply: str, heard: str = "") -> str:
         """Finish a turn the model couldn't complete, with `reply` stored as
         its answer. Left unanswered, the request stays open in the history
         and gets answered later together with whatever is said next: a
-        request that failed minutes ago suddenly runs, alongside the new one."""
+        request that failed minutes ago suddenly runs, alongside the new one.
+        `heard` is text already spoken before a mid-reply failure."""
+        text = f"{heard.strip()} {reply}".strip()
         self.messages.append({"role": "model", "model": None,
-                              "function_calls": [], "text": reply})
-        self.memory.log_turn("assistant", reply)
-        return reply
+                              "function_calls": [], "text": text})
+        self._emit(reply + "\n")
+        self.memory.log_turn("assistant", text)
+        return text
 
     def _empty_reply(self, cand) -> str:
         """What to say when Gemini sends back nothing usable."""

@@ -40,9 +40,17 @@ def register(reg) -> None:
         mem.complete_reminder(int(reminder_id))
         return f"Cancelled reminder #{reminder_id}."
 
-    def current_time() -> str:
-        n = datetime.now()
-        return n.strftime("%A, %d %B %Y, %I:%M %p")
+    def current_time(zone: str = "") -> str:
+        if not zone:
+            return datetime.now().strftime("%A, %d %B %Y, %I:%M %p")
+        try:
+            from zoneinfo import ZoneInfo   # Windows needs the tzdata package
+
+            there = datetime.now(ZoneInfo(zone.strip()))
+            return f"{zone.strip()}: {there.strftime('%A, %d %B %Y, %I:%M %p')}"
+        except Exception:
+            return (f"'{zone}' isn't a time zone I know. Use an IANA name such "
+                    f"as 'Asia/Tokyo' or 'America/New_York'.")
 
     reg.add("set_reminder", "Set a reminder or timer. JARVIS will speak it aloud "
             "when it's due, even mid-conversation.",
@@ -60,5 +68,9 @@ def register(reg) -> None:
             obj({"reminder_id": integer("The id from list_reminders.")},
                 ["reminder_id"]), cancel_reminder)
 
-    reg.add("current_time", "The current local date and time.", obj({}),
+    reg.add("current_time", "The current date and time in a city the user names "
+            "('what time is it in Tokyo'). Their own local time is already in "
+            "your context: answer that directly, without calling this.",
+            obj({"zone": s("Blank for the user's own local time. For another city, "
+                           "its IANA time zone, e.g. 'Asia/Tokyo' or 'Europe/London'.")}),
             current_time)

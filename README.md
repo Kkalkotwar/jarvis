@@ -10,8 +10,10 @@ Say **"Jarvis"**, then talk. That's the whole interface.
 
 ## What it can already do
 
-**Hears and speaks.** Always-on "Jarvis" wake word, speech-to-text running
-locally on your machine, and a neural voice that replies out loud.
+**Hears and speaks, without the wait.** Always-on "Jarvis" wake word,
+speech-to-text running locally on your machine, and a neural voice that
+replies out loud. It starts talking as soon as its first sentence is
+written, and you can cut it off mid-reply.
 
 **Runs your computer.** Opens and closes apps, controls volume and media,
 locks the screen, reads and writes files, searches folders, runs shell
@@ -182,12 +184,35 @@ For a genuinely movie-grade voice, put an
 clone a voice there. It'll use it automatically. Costs money; the free
 Microsoft voice is honestly very good.
 
+**A fast voice.** While you're talking to JARVIS it keeps one connection to
+Microsoft's voice open, so each sentence takes about half a second to
+prepare instead of one to three seconds. It opens when a conversation
+starts and closes after five minutes without use
+(`voice: keep_connection_seconds:`). `voice: live_connection: false` goes
+back to a new connection for every sentence.
+
 **Its personality.** The whole character lives in one string: `PERSONA` at the
 top of `core/brain.py`. Rewrite it and it becomes someone else entirely.
 
-**Accuracy vs speed.** `voice: whisper_model:` — `base` is the default and
-fine on a laptop. Bump to `small` if it mishears you, drop to `tiny` if your
-machine struggles.
+**Accuracy vs speed.** `voice: whisper_model:` — `base` is the default.
+Whisper costs about the same for every sentence, however short: on this
+laptop about 1 s with `base` and about 3 s with `small`. With
+`voice: speech_hint:` (one sentence about the subjects you talk about) `base`
+made as few mistakes as `small` on technical requests, so keep that
+sentence up to date with your work. Switch to `small` if it still mishears
+rare technical words and you'll accept a slower reply; `--setup` shows the
+time per sentence on your machine.
+
+**Hindi and Marathi.** Ask JARVIS to speak Hindi or Marathi and it answers in
+that language with a native voice (`voice: tts_voice_hindi:` and
+`tts_voice_marathi:`). You can speak Hindi to it as well: speech
+recognition turns it into English text, which works well. Spoken Marathi
+isn't understood by these speech models, so type it, or speak English or
+Hindi.
+
+**The quick "One moment".** When an answer has to wait for a tool (weather,
+a web search), JARVIS says "One moment" straight away instead of going
+quiet for a few seconds. `voice: acknowledge_tools: false` turns that off.
 
 **Wake word sensitivity.** If it triggers on random speech, lower
 `wake_word: sensitivity:` toward 0.4. If it ignores you, raise it toward 0.8.
@@ -201,7 +226,9 @@ going and it keeps listening, no wake word needed, until you actually go
 quiet. Set `follow_up: false` if you'd rather it require "hey Jarvis"
 before every single turn. Say "bye" or "that's all" to end the
 conversation (it goes back to waiting for "hey Jarvis" or ENTER), or
-"goodbye Jarvis" / "shut down" to turn it off.
+"goodbye Jarvis" / "shut down" to turn it off. "Okay, bye Jarvis" works
+too, and a goodbye at the end of something longer ("Just having my dinner.
+So bye.") gets its answer first, then ends the conversation.
 
 **Which folders it can touch.** `safety: allowed_paths:` — it can only read
 and write inside these. Add folders as you need them. `forbidden_paths` wins
@@ -276,15 +303,37 @@ sounds plainer but still talks.
 **It keeps waking on background noise.** Lower `sensitivity` to 0.4.
 
 **Transcription is poor.** Add the names and terms it mishears to
-`voice: vocabulary:` (keep the list short). Switch `whisper_model:` to
-`small` if it isn't already, and keep `beam_size: 5`. Speak a beat after
-the wake word rather than over it.
+`voice: vocabulary:` (keep the list short), and make sure
+`voice: speech_hint:` names the subjects you're talking about. If it still
+mishears technical words, switch `whisper_model:` to `small` (about 2 s
+slower per reply on this laptop) and keep `beam_size: 5`. Speak a beat
+after the wake word rather than over it.
 
-**It's slow to reply.** First run is always slow (it downloads the Whisper
-model). Beyond that, Gemini's free tier is rate-limited (a handful of
-requests per minute) — if you're chaining a lot of tool calls back to back
-you can hit a `429` error; wait a few seconds and try again, or drop
-`whisper_model` to `tiny` if transcription itself feels slow.
+**It's slow to reply.** After each reply JARVIS prints a `[timing]` line,
+counted from the moment you stopped talking:
+
+```text
+   [timing] after you stopped: heard you 1.2s, first word 2.6s · model 0.7s to first words
+```
+
+*heard you* is the speech recognition (mostly the Whisper model), *first
+word* is when JARVIS started talking, *model* is Gemini's share, and any
+tools are listed with their times. When "One moment" filled a wait, an
+*answer* time shows when the real answer began. So the line says whether
+the wait is transcription, Gemini, a slow tool or the network. Whatever
+*first word* leaves after *heard you* and *model* is the voice: normally
+about half a second. If it's well over a second, run `--setup`: its voice
+line should say "over a connection kept open". First run is
+always slow (it downloads the Whisper model). Beyond that, Gemini's free
+tier is rate-limited (a handful of requests per minute): if you chain a lot
+of tool calls back to back you can hit a `429` error; wait a few seconds
+and try again.
+
+**The microphone shows as in use.** In voice mode the microphone stays open
+the whole time, so your first word is never cut off while it opens. The
+sound only passes through a two-second buffer in memory: nothing is
+recorded or sent anywhere, and only what you say after ENTER or the wake
+word is transcribed, on your machine.
 
 **"Gemini servers are swamped" / `503 UNAVAILABLE`.** That's Google turning
 a model away under load. It's not your setup and not your key. JARVIS
@@ -359,7 +408,9 @@ reads the description and decides.
 
 Your microphone audio is transcribed **on your own machine** — Whisper runs
 locally, nothing is uploaded to transcribe it. The wake word engine also
-runs locally and only listens for one phrase, "hey Jarvis."
+runs locally and only listens for one phrase, "hey Jarvis." In voice mode
+the microphone stays open (so no first word is lost), but the sound only
+passes through a two-second buffer in memory; nothing is kept.
 
 What *does* leave your laptop: the transcribed text of what you say, sent
 to Google's Gemini API to be thought about, and screenshots when you

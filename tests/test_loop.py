@@ -54,7 +54,30 @@ ATTEMPTS = []    # every model asked, including the ones that failed
 FAIL = {}        # model -> exception it keeps raising
 RAISE_NEXT = [False]
 
+class Stream:
+    """A scripted streamed reply: each argument is one chunk's parts.
+    fail_after=n raises `error` when chunk n would arrive (mid-stream)."""
+    def __init__(self, *chunks, fail_after=None, error=None):
+        self.chunks, self.fail_after, self.error = chunks, fail_after, error
+    def __iter__(self):
+        for i, parts in enumerate(self.chunks):
+            if self.fail_after == i:
+                raise self.error
+            yield FakeResponse(parts)
+
 class FakeModels:
+    def generate_content_stream(self, **kw):
+        ATTEMPTS.append(kw.get("model"))
+        if RAISE_NEXT[0]:
+            raise RuntimeError("network down")
+        if kw.get("model") in FAIL:
+            raise FAIL[kw["model"]]
+        nxt = SCRIPT.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        CALLS.append(kw)
+        return iter(nxt)
+
     def generate_content(self, **kw):
         ATTEMPTS.append(kw.get("model"))
         if RAISE_NEXT[0]:
@@ -343,7 +366,115 @@ assert "never describe it as done" in b.system_prompt()
 b.confirm_fn = confirm
 print("  PASS  every call has a response, so the next turn's history is valid")
 
-print("\n=== 18. conversation persisted to disk ===")
+print("\n=== 19. Phase 2: streaming replies ===")
+def streamed(question):
+    pieces = []
+    out = b.think(question, on_text=pieces.append)
+    return out, pieces
+b.reset(); FAIL.clear(); b.llm._bench.clear(); CALLS.clear(); ATTEMPTS.clear()
+SCRIPT[:] = [Stream([text_part("A brake caliper squeezes")], [text_part(" the pads. Friction")],
+                    [text_part(" slows the disc.")], [FakePart(thought_signature=b"sig")])]
+out, pieces = streamed("how does a brake caliper work?")
+assert pieces[:3] == ["A brake caliper squeezes", " the pads. Friction", " slows the disc."], pieces
+assert pieces[-1] == "\n" and out == "A brake caliper squeezes the pads. Friction slows the disc.", (pieces, out)
+assert b.messages[-1]["text"] == out and b.timing["first_text"] is not None
+print("  PASS  text is handed on chunk by chunk; the signature-only last chunk is ignored")
+
+SCRIPT[:] = [Stream([call_part("calculate", {"expression": "2340*0.175"})], [FakePart()]),
+             Stream([text_part("Four hundred and nine point five.")])]
+out, pieces = streamed("what's 17.5 percent of 2340?")
+assert out == "Four hundred and nine point five." and "".join(pieces).strip() == out, (out, pieces)
+assert [n for n, _ in b.timing["tools"]] == ["calculate"], b.timing
+print("  PASS  a streamed tool call runs, then the answer streams; tool time recorded")
+
+FAIL[main] = busy(); ATTEMPTS.clear()
+SCRIPT[:] = [Stream([text_part("Still here, Boss.")])]
+out, _ = streamed("you there?")
+assert ATTEMPTS == [main, backup1] and out == "Still here, Boss.", (ATTEMPTS, out)
+FAIL.clear(); b.llm._bench.clear()
+print("  PASS  a busy model fails over before the first word, like before")
+
+SCRIPT[:] = [Stream([text_part("The caliper squeezes")], [text_part(" the pads")],
+                    fail_after=1, error=FakeAPIError(503, "UNAVAILABLE", "dropped"))]
+out, pieces = streamed("explain it again")
+print("  reply:", out)
+assert pieces[0] == "The caliper squeezes" and "lost the connection" in pieces[-1], pieces
+assert b.messages[-1]["text"].startswith("The caliper squeezes Sorry"), b.messages[-1]["text"]
+print("  PASS  a mid-reply dropout keeps what was said and says so, never repeats it")
+
+def cut_in(piece):
+    b.cancel()
+SCRIPT[:] = [Stream([text_part("Long answer, part one.")],
+                    [call_part("calculate", {"expression": "1+1"})], [text_part(" Part two.")])]
+out = b.think("tell me everything", on_text=cut_in)
+assert out == "Long answer, part one." and b.messages[-1]["function_calls"] == [], b.messages[-1]
+assert "[the user interrupted here]" in b.messages[-1]["text"]
+SCRIPT[:] = [Stream([text_part("Okay.")])]
+streamed("never mind")
+roles = [c.role for c in CALLS[-1]["contents"]][-3:]
+assert roles == ["user", "model", "user"], roles
+print("  PASS  interrupting stops the stream, drops the half-made tool call, history stays valid")
+
+b.confirm_fn = lambda name, args: False
+SCRIPT[:] = [Stream([call_part("delete_file", {"path": r"C:\Docs\old.txt"})])]
+out, pieces = streamed("delete old.txt")
+assert "".join(pieces).strip() == "Understood, Boss. I won't permanently delete old.txt.", pieces
+b.confirm_fn = confirm
+for m in cfg.models:
+    FAIL[m] = busy()
+out, pieces = streamed("hello?")
+assert "swamped" in "".join(pieces), pieces
+FAIL.clear(); b.llm._bench.clear()
+print("  PASS  JARVIS's own replies (declined step, all models busy) are spoken too")
+
+print("\n=== 21. voice mode: tool hook, Gemini warm-up (1 Dec 2026) ===")
+b.reset(); CALLS.clear(); ATTEMPTS.clear()
+seen = []
+def hook(name, args):
+    seen.append((name, args.get("fact"), bool(mem.recall("Hook test fact"))))
+SCRIPT[:] = [Stream([call_part("remember", {"topic": "hook", "fact": "Hook test fact"})]),
+             Stream([text_part("Noted.")])]
+out = b.think("remember the hook test", on_text=lambda t: None, on_tool=hook)
+assert seen == [("remember", "Hook test fact", False)] and out == "Noted.", (seen, out)
+assert mem.recall("Hook test fact")
+print("  PASS  on_tool is called just before the tool runs (the cue for 'One moment')")
+
+def broken_hook(name, args):
+    raise RuntimeError("speaker unplugged")
+SCRIPT[:] = [Stream([call_part("calculate", {"expression": "6*7"})]), Stream([text_part("42.")])]
+out = b.think("six times seven", on_text=lambda t: None, on_tool=broken_hook)
+assert out == "42.", out
+seen.clear()
+b.confirm_fn = lambda name, args: False
+SCRIPT[:] = [Stream([call_part("delete_file", {"path": r"C:\x\a.txt"}),
+                     call_part("calculate", {"expression": "1+1"})])]
+b.think("delete a.txt and add one and one", on_text=lambda t: None, on_tool=hook)
+b.confirm_fn = confirm
+assert [s[0] for s in seen] == ["delete_file"], seen
+print("  PASS  a failing hook doesn't break the turn; skipped calls get no hook")
+
+warms = []
+b.llm.client.models.get = lambda model: (time.sleep(0.2), warms.append(model))
+ATTEMPTS.clear()
+b.llm._last_used = time.monotonic() - 60          # a minute since the last request
+SCRIPT[:] = [Stream([text_part("Good evening.")])]
+b.think("evening", on_text=lambda t: None)
+assert ATTEMPTS == [main] and warms == [], (ATTEMPTS, warms)
+print("  PASS  a request never waits on a warm-up (waiting for a cold one was slower)")
+b.llm._last_used = time.monotonic() - 60
+started = time.perf_counter()
+b.llm.warm_up(max_idle=5)                         # as when the user starts speaking
+assert time.perf_counter() - started < 0.1, "warm_up blocked the caller"
+b.llm.warm_up(max_idle=5)                         # the pause, while it's still running
+time.sleep(0.4)
+assert warms == [main] and time.monotonic() - b.llm._last_used < 5, warms
+b.llm.warm_up(max_idle=5)                         # just woken: nothing to do
+time.sleep(0.3)
+assert warms == [main], warms
+del b.llm.client.models.get
+print("  PASS  warm_up runs in the background, once, and only after an idle gap")
+
+print("\n=== 20. conversation persisted to disk ===")
 print("  turns logged:", len(mem.search_history("", 100)) if False else "ok")
 rows = mem.conn.execute("SELECT COUNT(*) c FROM conversations").fetchone()["c"]
 print(f"  PASS  {rows} turns in the transcript")

@@ -1,0 +1,477 @@
+"""Hands: JARVIS's control over your actual computer.
+
+Works on Windows, macOS and Linux — it detects which one you're on.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from core.config import Config, path_is_allowed
+from skills.registry import boolean, integer, num, obj, s
+
+OS = platform.system()  # "Windows" | "Darwin" | "Linux"
+_cfg = Config()
+
+# Friendly name -> what to actually launch, per platform.
+APP_ALIASES = {
+    "Windows": {
+        "chrome": "chrome", "browser": "chrome", "edge": "msedge",
+        "firefox": "firefox", "notepad": "notepad", "calculator": "calc",
+        "explorer": "explorer", "files": "explorer", "file explorer": "explorer",
+        "settings": "ms-settings:", "terminal": "wt", "cmd": "cmd",
+        "powershell": "powershell", "vscode": "code", "vs code": "code",
+        "code": "code", "spotify": "spotify", "word": "winword",
+        "excel": "excel", "powerpoint": "powerpnt", "paint": "mspaint",
+        "task manager": "taskmgr", "camera": "microsoft.windows.camera:",
+        "whatsapp": "whatsapp", "discord": "discord", "steam": "steam",
+    },
+    "Darwin": {
+        "chrome": "Google Chrome", "browser": "Safari", "safari": "Safari",
+        "firefox": "Firefox", "notes": "Notes", "calculator": "Calculator",
+        "finder": "Finder", "files": "Finder", "settings": "System Settings",
+        "terminal": "Terminal", "vscode": "Visual Studio Code",
+        "vs code": "Visual Studio Code", "code": "Visual Studio Code",
+        "spotify": "Spotify", "music": "Music", "mail": "Mail",
+        "messages": "Messages", "calendar": "Calendar", "preview": "Preview",
+        "discord": "Discord", "slack": "Slack", "whatsapp": "WhatsApp",
+    },
+    "Linux": {
+        "chrome": "google-chrome", "browser": "xdg-open https://google.com",
+        "firefox": "firefox", "files": "nautilus", "terminal": "gnome-terminal",
+        "vscode": "code", "code": "code", "calculator": "gnome-calculator",
+    },
+}
+
+
+# ======================================================================
+# Apps & windows
+# ======================================================================
+# Launched processes are kept referenced until they exit: dropping a Popen
+# whose process is still running triggers "ResourceWarning: subprocess N is
+# still running" in the console.
+_launched: list[subprocess.Popen] = []
+
+
+def _launch(cmd, **kw) -> None:
+    _launched[:] = [p for p in _launched if p.poll() is None]
+    _launched.append(subprocess.Popen(cmd, **kw))
+
+
+def open_app(name: str) -> str:
+    key = name.strip().lower()
+    target = APP_ALIASES.get(OS, {}).get(key, name.strip())
+    try:
+        if OS == "Windows":
+            _launch(f'start "" "{target}"', shell=True)
+        elif OS == "Darwin":
+            _launch(["open", "-a", target])
+        else:
+            _launch(target.split())
+        return f"Opened {name}."
+    except Exception as e:
+        return f"Couldn't open {name}: {e}"
+
+
+def close_app(name: str) -> str:
+    try:
+        import psutil
+
+        killed = 0
+        needle = name.strip().lower()
+        for p in psutil.process_iter(["name"]):
+            pname = (p.info.get("name") or "").lower()
+            if needle in pname:
+                try:
+                    p.terminate()
+                    killed += 1
+                except Exception:
+                    pass
+        return f"Closed {killed} process(es) matching '{name}'." if killed \
+            else f"Nothing running that matches '{name}'."
+    except Exception as e:
+        return f"Couldn't close it: {e}"
+
+
+def open_url(url: str) -> str:
+    import webbrowser
+
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    webbrowser.open(url)
+    return f"Opened {url}."
+
+
+# ======================================================================
+# System state
+# ======================================================================
+def system_status() -> dict:
+    import psutil
+
+    out: dict = {
+        "time": datetime.now().strftime("%A %d %B %Y, %I:%M %p"),
+        "platform": f"{OS} {platform.release()}",
+        "cpu_percent": psutil.cpu_percent(interval=0.4),
+        "cpu_cores": psutil.cpu_count(logical=True),
+    }
+    vm = psutil.virtual_memory()
+    out["ram"] = {
+        "used_gb": round(vm.used / 1e9, 1),
+        "total_gb": round(vm.total / 1e9, 1),
+        "percent": vm.percent,
+    }
+    try:
+        du = psutil.disk_usage(str(Path.home()))
+        out["disk"] = {"free_gb": round(du.free / 1e9, 1),
+                       "total_gb": round(du.total / 1e9, 1),
+                       "percent": du.percent}
+    except Exception:
+        pass
+    try:
+        b = psutil.sensors_battery()
+        if b:
+            out["battery"] = {
+                "percent": round(b.percent),
+                "plugged_in": b.power_plugged,
+                "minutes_left": (round(b.secsleft / 60)
+                                 if b.secsleft and b.secsleft > 0 else None),
+            }
+    except Exception:
+        pass
+    try:
+        out["top_processes"] = sorted(
+            ({"name": p.info["name"], "cpu": p.info["cpu_percent"]}
+             for p in psutil.process_iter(["name", "cpu_percent"])),
+            key=lambda d: d["cpu"] or 0, reverse=True)[:5]
+    except Exception:
+        pass
+    return out
+
+
+def set_volume(level: int) -> str:
+    level = max(0, min(100, int(level)))
+    try:
+        if OS == "Darwin":
+            subprocess.run(["osascript", "-e",
+                            f"set volume output volume {level}"], check=True)
+        elif OS == "Windows":
+            import comtypes
+            from pycaw.pycaw import AudioUtilities
+
+            comtypes.CoInitialize()   # tools run off the main thread
+            try:
+                speakers = AudioUtilities.GetSpeakers()
+                if hasattr(speakers, "EndpointVolume"):
+                    # pycaw 2025+: GetSpeakers() returns an AudioDevice
+                    # wrapper with the volume control built in.
+                    vol = speakers.EndpointVolume
+                else:
+                    # older pycaw: a raw device that has to be activated
+                    from ctypes import POINTER, cast
+
+                    from comtypes import CLSCTX_ALL
+                    from pycaw.pycaw import IAudioEndpointVolume
+
+                    iface = speakers.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+                    vol = cast(iface, POINTER(IAudioEndpointVolume))
+                vol.SetMasterVolumeLevelScalar(level / 100.0, None)
+            finally:
+                comtypes.CoUninitialize()
+        else:
+            subprocess.run(["amixer", "-D", "pulse", "sset", "Master",
+                            f"{level}%"], check=True)
+        return f"Volume at {level} percent."
+    except Exception as e:
+        return f"Couldn't change the volume: {e}"
+
+
+def media_control(action: str) -> str:
+    """play_pause | next | previous | volume_up | volume_down | mute"""
+    keymap = {
+        "play_pause": "playpause", "next": "nexttrack",
+        "previous": "prevtrack", "volume_up": "volumeup",
+        "volume_down": "volumedown", "mute": "volumemute",
+    }
+    key = keymap.get(action)
+    if not key:
+        return f"Unknown media action '{action}'."
+    try:
+        import pyautogui
+
+        pyautogui.press(key)
+        return f"{action.replace('_', ' ').title()}."
+    except Exception as e:
+        return f"Media key failed: {e}"
+
+
+def lock_screen() -> str:
+    try:
+        if OS == "Windows":
+            subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"])
+        elif OS == "Darwin":
+            subprocess.run(["pmset", "displaysleepnow"])
+        else:
+            subprocess.run(["loginctl", "lock-session"])
+        return "Locked."
+    except Exception as e:
+        return f"Couldn't lock the screen: {e}"
+
+
+# ======================================================================
+# Eyes — screenshot, and actually looking at it
+# ======================================================================
+def _grab_screen() -> Path:
+    import mss
+
+    out = _cfg.data_dir / "screen.png"
+    grabber = getattr(mss, "MSS", None) or mss.mss   # mss.mss is deprecated in 10.x
+    with grabber() as sct:
+        sct.shot(mon=-1, output=str(out))
+    return out
+
+
+def take_screenshot(save_to: str = "") -> str:
+    shot = _grab_screen()
+    if save_to:
+        ok, why = path_is_allowed(_cfg, save_to)
+        if not ok:
+            return why
+        shutil.copy(shot, Path(save_to).expanduser())
+        return f"Screenshot saved to {save_to}."
+    return f"Screenshot captured at {shot}."
+
+
+def look_at_screen(question: str = "What is on the screen right now?") -> str:
+    """Capture the screen and actually read it, using Gemini's vision."""
+    try:
+        from google.genai import types
+
+        from core import gemini
+
+        shot = _grab_screen()
+        # Same failover chain as the brain: a busy model is skipped here too.
+        resp, _model = gemini.shared(_cfg).generate(
+            contents=[types.Part.from_bytes(data=shot.read_bytes(), mime_type="image/png"),
+                      question],
+            config=types.GenerateContentConfig(
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)),
+        )
+        return resp.text or "Couldn't make anything out."
+    except Exception as e:
+        try:
+            from core.gemini import short_error
+            detail = short_error(e)
+        except Exception:      # google-genai itself missing
+            detail = str(e)
+        return f"Couldn't read the screen: {detail}"
+
+
+# ======================================================================
+# Files
+# ======================================================================
+def list_files(folder: str, pattern: str = "*") -> str:
+    ok, why = path_is_allowed(_cfg, folder)
+    if not ok:
+        return why
+    p = Path(folder).expanduser()
+    if not p.is_dir():
+        return f"{p} isn't a folder."
+    items = sorted(p.glob(pattern))[:200]
+    if not items:
+        return f"Nothing matching '{pattern}' in {p}."
+    lines = []
+    for i in items:
+        try:
+            size = f"{i.stat().st_size / 1024:.0f} KB" if i.is_file() else "folder"
+        except OSError:
+            size = "?"
+        lines.append(f"{i.name}  ({size})")
+    return f"{len(items)} item(s) in {p}:\n" + "\n".join(lines)
+
+
+def find_files(folder: str, name_contains: str, limit: int = 30) -> str:
+    ok, why = path_is_allowed(_cfg, folder)
+    if not ok:
+        return why
+    root = Path(folder).expanduser()
+    needle = name_contains.lower()
+    hits: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in filenames:
+            if needle in fn.lower():
+                hits.append(str(Path(dirpath) / fn))
+                if len(hits) >= limit:
+                    return "\n".join(hits) + f"\n(stopped at {limit})"
+    return "\n".join(hits) if hits else f"No files matching '{name_contains}'."
+
+
+def read_file(path: str, max_chars: int = 6000) -> str:
+    ok, why = path_is_allowed(_cfg, path)
+    if not ok:
+        return why
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return f"{p} isn't a file."
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        return f"Couldn't read it: {e}"
+    return text[:max_chars] + ("\n...(truncated)" if len(text) > max_chars else "")
+
+
+def write_file(path: str, content: str, append: bool = False) -> str:
+    ok, why = path_is_allowed(_cfg, path)
+    if not ok:
+        return why
+    p = Path(path).expanduser()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a" if append else "w", encoding="utf-8") as f:
+        f.write(content)
+    return f"{'Appended to' if append else 'Wrote'} {p}."
+
+
+def move_file(source: str, destination: str) -> str:
+    for t in (source, destination):
+        ok, why = path_is_allowed(_cfg, t)
+        if not ok:
+            return why
+    src, dst = Path(source).expanduser(), Path(destination).expanduser()
+    if dst.is_dir():
+        dst = dst / src.name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    return f"Moved to {dst}."
+
+
+def delete_file(path: str) -> str:
+    ok, why = path_is_allowed(_cfg, path)
+    if not ok:
+        return why
+    p = Path(path).expanduser()
+    if not p.exists():
+        return f"{p} doesn't exist."
+    if p.is_dir():
+        shutil.rmtree(p)
+    else:
+        p.unlink()
+    return f"Deleted {p}."
+
+
+# ======================================================================
+# Shell
+# ======================================================================
+def run_shell(command: str, timeout: int = 60, purpose: str = "") -> str:
+    # `purpose` is only read aloud by the confirmation prompt (jarvis.py).
+    try:
+        r = subprocess.run(command, shell=True, capture_output=True,
+                           text=True, timeout=timeout)
+        out = (r.stdout or "").strip()
+        err = (r.stderr or "").strip()
+        parts = [f"exit code {r.returncode}"]
+        if out:
+            parts.append(f"stdout:\n{out[:4000]}")
+        if err:
+            parts.append(f"stderr:\n{err[:2000]}")
+        return "\n".join(parts)
+    except subprocess.TimeoutExpired:
+        return f"Command timed out after {timeout}s."
+    except Exception as e:
+        return f"Command failed: {e}"
+
+
+def type_text(text: str) -> str:
+    try:
+        import pyautogui
+
+        pyautogui.typewrite(text, interval=0.01)
+        return f"Typed {len(text)} characters."
+    except Exception as e:
+        return f"Couldn't type that: {e}"
+
+
+# ======================================================================
+def register(reg) -> None:
+    reg.add("open_app", "Launch an application by name (chrome, spotify, vscode, "
+            "notepad, terminal, settings...).",
+            obj({"name": s("Application name.")}, ["name"]), open_app)
+
+    reg.add("close_app", "Force-quit an application by name.",
+            obj({"name": s("Application or process name.")}, ["name"]), close_app)
+
+    reg.add("open_url", "Open a website in the default browser.",
+            obj({"url": s("URL or domain.")}, ["url"]), open_url)
+
+    reg.add("system_status", "Battery, CPU, RAM, disk and the busiest processes. "
+            "Use for 'how's my laptop', 'battery', 'why is it slow'.",
+            obj({}), system_status)
+
+    reg.add("set_volume", "Set system output volume, 0 to 100.",
+            obj({"level": integer("0-100.")}, ["level"]), set_volume)
+
+    reg.add("media_control", "Control whatever is playing.",
+            obj({"action": s("What to do.", ["play_pause", "next", "previous",
+                                             "volume_up", "volume_down", "mute"])},
+                ["action"]), media_control)
+
+    reg.add("lock_screen", "Lock the computer / put the display to sleep.",
+            obj({}), lock_screen)
+
+    reg.add("take_screenshot", "Capture the screen to a file.",
+            obj({"save_to": s("Optional path to save it to.")}), take_screenshot)
+
+    reg.add("look_at_screen", "Actually LOOK at what's on screen and answer a "
+            "question about it. Use for 'what am I looking at', 'read this error', "
+            "'summarise this page'.",
+            obj({"question": s("What to determine from the screen.")}),
+            look_at_screen)
+
+    reg.add("list_files", "List the contents of a folder.",
+            obj({"folder": s("Folder path, e.g. ~/Downloads."),
+                 "pattern": s("Optional glob, e.g. '*.pdf'.")}, ["folder"]),
+            list_files)
+
+    reg.add("find_files", "Search a folder tree for files whose name contains "
+            "something.",
+            obj({"folder": s("Where to start."),
+                 "name_contains": s("Text in the filename."),
+                 "limit": integer("Max results.")},
+                ["folder", "name_contains"]), find_files)
+
+    reg.add("read_file", "Read a text file's contents.",
+            obj({"path": s("File path."),
+                 "max_chars": integer("Cap on characters returned.")}, ["path"]),
+            read_file)
+
+    reg.add("write_file", "Create or overwrite a text file.",
+            obj({"path": s("File path."), "content": s("What to write."),
+                 "append": boolean("Append instead of overwrite.")},
+                ["path", "content"]), write_file)
+
+    reg.add("move_file", "Move or rename a file.",
+            obj({"source": s("Current path."),
+                 "destination": s("New path or folder.")},
+                ["source", "destination"]), move_file)
+
+    reg.add("delete_file", "Permanently delete a file or folder. Destructive.",
+            obj({"path": s("What to delete.")}, ["path"]), delete_file)
+
+    reg.add("run_shell", "Run a shell/terminal command on this machine and return "
+            "its output. Powerful — use when no other tool fits. The user is "
+            "asked out loud before it runs, using `purpose`.",
+            obj({"command": s("The command line."),
+                 "purpose": s("What the command will do, as a short phrase "
+                              "starting with a verb, e.g. 'list the files in "
+                              "Downloads'. Read aloud when asking permission."),
+                 "timeout": integer("Seconds before giving up.")}, ["command", "purpose"]),
+            run_shell)
+
+    reg.add("type_text", "Type text into whatever window is focused.",
+            obj({"text": s("The text to type.")}, ["text"]), type_text)

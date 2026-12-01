@@ -1,0 +1,18 @@
+# Secrets: API keys and tokens live here, never commit it
+.env
+
+# Runtime state: memory database, saved visuals, Claude job records, scratch files
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Test-session logs (conversation text and machine paths)
+doc/*-log.txt
+*.log
+
+# Local editor / tool settings
+.claude/settings.local.json
+.vscode/

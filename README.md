@@ -1,0 +1,403 @@
+# JARVIS
+
+A voice assistant that actually does things on your laptop — hears you, thinks,
+and then opens apps, reads your screen, searches the web, manages your files,
+remembers your life, and talks back in a British accent.
+
+Say **"Jarvis"**, then talk. That's the whole interface.
+
+---
+
+## What it can already do
+
+**Hears and speaks.** Always-on "Jarvis" wake word, speech-to-text running
+locally on your machine, and a neural voice that replies out loud.
+
+**Runs your computer.** Opens and closes apps, controls volume and media,
+locks the screen, reads and writes files, searches folders, runs shell
+commands and Python.
+
+**Looks at your screen.** "Jarvis, what's this error?" — it takes a
+screenshot and actually reads it.
+
+**Knows the world.** Web search, reads web pages, weather, news, word
+definitions.
+
+**Shows you things.** "Show me a rotating 3D cube" — it writes real HTML/JS
+(Three.js, Chart.js, whatever fits) and opens it in its own window, live.
+Everything it builds is saved, so "make it red" or "widen the wingspan"
+refines the existing thing instead of starting over — even days later, in a
+completely new session.
+
+**Hands the big jobs to Claude.** "Build me a detailed 3D spaceship" or
+"write me a budget app" goes to Claude Code, running on your Claude Pro
+plan, so there's no extra cost. It works in the background, so you can keep
+talking, and JARVIS tells you when it's done and opens anything visual it
+built. "Make the wings longer" picks up the same Claude session, so it
+edits the existing build rather than starting over. Builds live in
+`~/JarvisWorkspace`.
+
+**Draws you things.** Image generation for concept art, textures and
+reference images (needs billing enabled on your Gemini API project — the
+free tier has no quota for it).
+
+**Does real maths and data science.** Symbolic calculus, statistics, data
+analysis, plots, basic ML — via a real Python interpreter with sympy,
+scipy, pandas, matplotlib and scikit-learn on tap.
+
+**Remembers you.** Anything you tell it about yourself, your people, your
+preferences and your projects gets saved to a local database and is there
+next week. It also keeps a searchable transcript of every conversation.
+
+**Nags you.** Reminders and timers that it speaks aloud when they're due,
+even mid-conversation.
+
+**Optional, once you set them up:** Google Calendar and Gmail, and smart-home
+control over lights, fans, AC and TV.
+
+That's 41 tools it can chain together on its own. Ask for something that takes
+four steps and it'll just do the four steps.
+
+---
+
+## Setup — about 20 minutes, once
+
+### 1. Get Python
+
+You need Python 3.10 or newer. Check with:
+
+```
+python --version
+```
+
+If it's missing, get it from [python.org](https://www.python.org/downloads/).
+**On Windows, tick "Add Python to PATH" during install** — this is the single
+most common thing people miss.
+
+### 2. Install the packages
+
+Open a terminal in the `jarvis` folder and run:
+
+```
+pip install -r requirements.txt
+```
+
+This takes a few minutes. It's pulling down a speech recognition engine, so be
+patient on the first run.
+
+*If `sounddevice` complains about PortAudio:*
+- **macOS** — `brew install portaudio`, then re-run the pip command
+- **Linux** — `sudo apt install portaudio19-dev`, then re-run
+- **Windows** — usually fine; if not, `pip install --force-reinstall sounddevice`
+
+### 3. Set up Gemini
+
+**A Gemini API key — required.** This is the brain. It runs in the cloud
+(so it needs internet), but replies land in a couple of seconds rather than
+the minute-plus you'd get running a model locally on a laptop CPU.
+
+Go to [aistudio.google.com](https://aistudio.google.com), sign in with any
+Google account, and click **Get API key**. Free tier, no card needed —
+takes about two minutes. Also handles "what's on my screen" natively, no
+separate vision model to download.
+
+**The wake word — free, nothing to set up.** JARVIS listens for "hey
+Jarvis" using openWakeWord, which ships a pretrained model for that exact
+phrase and runs entirely on your machine. The first time you run it, it
+auto-downloads that model (a few MB) from GitHub — needs internet once,
+then it's fully offline.
+
+*Want to skip voice entirely for now?* Open `config.yaml` and set
+`wake_word: mode: push` — then you press ENTER to talk instead.
+
+### 4. Put the key in
+
+Copy `.env.example` to a new file called exactly `.env` (if you haven't
+already), open it in any text editor, and paste your key in:
+
+```
+GEMINI_API_KEY=your-actual-key-here
+```
+
+Never share this file. It's already in `.gitignore`.
+
+### 5. Check everything
+
+```
+python jarvis.py --setup
+```
+
+This tells you exactly what's missing, if anything, and how to fix it. Fix
+anything marked `MISSING` or `BROKEN`, then run it again until it says
+**"All set."**
+
+### 6. Talk to it
+
+Start in text mode first, to confirm the brain works without wrestling with
+microphones:
+
+```
+python jarvis.py --text
+```
+
+Try: *"what's my battery at"*, *"what's the weather in Pune"*,
+*"remember that I prefer chai over coffee"*, *"open chrome"*.
+
+Then go live:
+
+```
+python jarvis.py
+```
+
+Wait for **"Systems online"**, then say **"hey Jarvis"**, pause half a beat,
+and talk. To stop, say *"goodbye Jarvis"* or press Ctrl-C.
+
+On Windows you can just double-click `start_jarvis.bat`. On Mac/Linux,
+`chmod +x start_jarvis.sh` once, then run `./start_jarvis.sh`.
+
+---
+
+## Making it yours
+
+Everything personality-related lives in `config.yaml`.
+
+**How it addresses you.** It's set to `ma'am` right now. Change
+`user: address_as:` to whatever you like.
+
+**The voice.** `voice: tts_voice:` — currently `en-GB-RyanNeural`, the closest
+free voice to the films. Others worth trying:
+
+| Voice | Sounds like |
+|---|---|
+| `en-GB-RyanNeural` | British male, crisp — the default |
+| `en-GB-ThomasNeural` | British male, softer |
+| `en-GB-SoniaNeural` | British female |
+| `en-IN-PrabhatNeural` | Indian male |
+| `en-IN-NeerjaNeural` | Indian female |
+
+Run `edge-tts --list-voices` to see all several hundred of them.
+
+For a genuinely movie-grade voice, put an
+[ElevenLabs](https://elevenlabs.io) key and voice ID in `.env` — you can even
+clone a voice there. It'll use it automatically. Costs money; the free
+Microsoft voice is honestly very good.
+
+**Its personality.** The whole character lives in one string: `PERSONA` at the
+top of `core/brain.py`. Rewrite it and it becomes someone else entirely.
+
+**Accuracy vs speed.** `voice: whisper_model:` — `base` is the default and
+fine on a laptop. Bump to `small` if it mishears you, drop to `tiny` if your
+machine struggles.
+
+**Wake word sensitivity.** If it triggers on random speech, lower
+`wake_word: sensitivity:` toward 0.4. If it ignores you, raise it toward 0.8.
+openWakeWord's pretrained catalog is smaller than Porcupine's — `alexa`,
+`hey_jarvis`, `hey_mycroft`, `hey_google`, `timer` — and switching `keyword:`
+to one of those switches which phrase it listens for, not a free-form word.
+
+**Staying in conversation.** By default (`wake_word: follow_up: true`) you
+only need to say "hey Jarvis" to start talking — after it replies, keep
+going and it keeps listening, no wake word needed, until you actually go
+quiet. Set `follow_up: false` if you'd rather it require "hey Jarvis"
+before every single turn. Say "bye" or "that's all" to end the
+conversation (it goes back to waiting for "hey Jarvis" or ENTER), or
+"goodbye Jarvis" / "shut down" to turn it off.
+
+**Which folders it can touch.** `safety: allowed_paths:` — it can only read
+and write inside these. Add folders as you need them. `forbidden_paths` wins
+over everything.
+
+**What it asks permission for.** `safety: confirm_before:` — currently
+deleting files, running shell commands, and running Python. It'll ask out
+loud and wait for a spoken "yes".
+
+---
+
+## Giving JARVIS your calendar and email
+
+Optional, ~10 minutes, and worth it — this is what turns it from a gadget into
+an assistant.
+
+1. Go to [console.cloud.google.com](https://console.cloud.google.com), make a
+   new project.
+2. **APIs & Services → Library** → enable **Google Calendar API** and
+   **Gmail API**.
+3. **APIs & Services → OAuth consent screen** → choose External, fill in the
+   basics, and add your own Gmail address under **Test users**.
+4. **Credentials → Create Credentials → OAuth client ID → Desktop app.**
+   Download the JSON.
+5. Rename it to `credentials.json` and put it in the `data/` folder.
+6. In `config.yaml`, set `skills: google: true`.
+7. Run JARVIS. A browser opens once to approve. Google will warn you the app
+   isn't verified — that's expected, it's your own app. Click through.
+
+Then: *"what's on my calendar tomorrow"*, *"any unread email from my
+professor"*, *"put lunch with Riya on Saturday at one"*.
+
+---
+
+## Giving JARVIS your room
+
+For lights, fans, AC and TV, install
+[Home Assistant](https://www.home-assistant.io/installation/) — the free
+open-source hub that speaks to nearly every smart device made. A Raspberry Pi
+or an old laptop is plenty.
+
+Once your devices show up in it: **Profile → Security → Long-lived access
+tokens → Create token.** Put the token and your Home Assistant URL in `.env`,
+set `skills: smart_home: true` in `config.yaml`.
+
+Then: *"lights to thirty percent"*, *"turn the AC to twenty-four"*,
+*"movie night"*.
+
+---
+
+## When something misbehaves
+
+**It doesn't hear the wake word.** Raise `sensitivity` to 0.8. Check the right
+microphone is your system default. Try `mode: push` to confirm everything else
+works.
+
+**It cuts you off mid-sentence.** Raise `voice: silence_seconds:` to 2.0.
+
+**It stops listening while you're still talking, or says "didn't catch
+anything".** Run `--setup`: it should say `speech detection: Silero VAD`.
+If it does, lower `voice: vad_threshold:` to 0.35 so quieter speech counts,
+and check Windows is using the microphone you're speaking into.
+
+**It's silent, and prints "Microsoft's online voice failed".** Microsoft
+changed its voice service and edge-tts needs updating:
+`pip install -U edge-tts`. Until then JARVIS uses the Windows voice, so it
+sounds plainer but still talks.
+
+**Web searches come back empty.** The search package is out of date:
+`pip install -U ddgs`.
+
+**It keeps waking on background noise.** Lower `sensitivity` to 0.4.
+
+**Transcription is poor.** Add the names and terms it mishears to
+`voice: vocabulary:` (keep the list short). Switch `whisper_model:` to
+`small` if it isn't already, and keep `beam_size: 5`. Speak a beat after
+the wake word rather than over it.
+
+**It's slow to reply.** First run is always slow (it downloads the Whisper
+model). Beyond that, Gemini's free tier is rate-limited (a handful of
+requests per minute) — if you're chaining a lot of tool calls back to back
+you can hit a `429` error; wait a few seconds and try again, or drop
+`whisper_model` to `tiny` if transcription itself feels slow.
+
+**"Gemini servers are swamped" / `503 UNAVAILABLE`.** That's Google turning
+a model away under load. It's not your setup and not your key. JARVIS
+already copes: it moves on to the backup models in `assistant.fallback_models`
+and skips the busy one for a few minutes. Run `python jarvis.py --setup` to
+see which models are answering right now. If even the backups are busy, wait
+a few minutes, or add another model that `--setup` shows as answering.
+
+**"No such file or directory" on your own files.** The path isn't in
+`safety: allowed_paths:`. Add it.
+
+**It refuses something reasonable.** Check `forbidden_paths` and
+`confirm_before` in `config.yaml`.
+
+---
+
+## How it's put together
+
+```
+jarvis.py              the loop: wake -> listen -> think -> speak
+config.yaml            personality, voice, safety rules
+.env                   optional extras only (never share this)
+
+core/
+  brain.py             Gemini + the agentic tool-calling loop
+  gemini.py            busy-model failover, timeouts, model bench
+  voice_in.py          wake word (openWakeWord) + speech-to-text
+  voice_out.py         text-to-speech
+  memory.py            SQLite: facts, transcript, reminders
+  config.py            settings + the path guardrails
+
+skills/                  <- everything JARVIS can DO
+  registry.py          collects skills into tools the model can call
+  system_control.py    apps, files, volume, screen, shell
+  web.py               search, pages, weather, news
+  knowledge.py         remember / recall / forget
+  reminders.py         reminders and timers
+  code.py              writes and runs Python
+  visuals.py           3D scenes, charts and UIs in their own window
+  imagery.py           image generation
+  claude_code.py       hands big builds to Claude Code (your Pro plan)
+  smart_home.py        Home Assistant
+  google_services.py   Calendar + Gmail
+```
+
+**Adding a new ability** is deliberately easy. Write a function, describe it,
+register it — the model works out the rest:
+
+```python
+# skills/my_skill.py
+from skills.registry import obj, s
+
+def order_chai(sweetness: str = "medium") -> str:
+    # ...your code...
+    return f"Chai ordered, {sweetness} sweet."
+
+def register(reg):
+    reg.add("order_chai",
+            "Order chai. Use when the user wants tea.",
+            obj({"sweetness": s("less, medium or extra")}),
+            order_chai)
+```
+
+Then add `"my_skill": "skills.my_skill"` to `SKILL_MODULES` in
+`skills/registry.py` and `my_skill: true` under `skills:` in `config.yaml`.
+You never write a single line telling it *when* to call your function — it
+reads the description and decides.
+
+---
+
+## A word on privacy and safety
+
+Your microphone audio is transcribed **on your own machine** — Whisper runs
+locally, nothing is uploaded to transcribe it. The wake word engine also
+runs locally and only listens for one phrase, "hey Jarvis."
+
+What *does* leave your laptop: the transcribed text of what you say, sent
+to Google's Gemini API to be thought about, and screenshots when you
+specifically ask JARVIS to look at your screen. That's the trade made for
+fast replies — a local model on ordinary laptop hardware is slow enough
+(a minute or more per reply) that it stops feeling like a conversation. If
+you'd rather nothing ever leave the machine and are fine with slower
+replies, `core/brain.py` can be pointed back at a local Ollama model
+instead — ask if you want that reverted.
+
+When JARVIS hands a job to Claude, the brief goes to Anthropic through
+Claude Code, under your Claude account. Those jobs can only read and write
+files inside their own folder in `~/JarvisWorkspace`, and they can't run
+commands unless you set `claude_code.allow_shell: true`. Letting Claude work
+on one of your own project folders always asks for your yes first.
+
+Your memory database is a plain file at `data/jarvis.db`. It never leaves your
+machine. Delete it and JARVIS forgets everything.
+
+It can run shell commands and delete files. The `confirm_before` list and
+`allowed_paths` in `config.yaml` are your seatbelt — loosen them deliberately,
+not casually.
+
+---
+
+## Where to take it next
+
+Things worth building once the basics feel good:
+
+- **Streaming replies** — speak each sentence as it's generated, so it starts
+  answering within half a second instead of two.
+- **Interrupt on speech** — talk over it and it stops, the way the real one does.
+- **A HUD** — a translucent always-on-top window with a waveform and the
+  current transcript.
+- **Proactive JARVIS** — a background loop that speaks up unprompted: battery
+  low, a meeting in ten minutes, it's 2am and you're still working.
+- **Phone access** — expose it over your local network so you can talk to the
+  same assistant, with the same memory, from anywhere in the house.
+
+Ask me for any of these and I'll build it into this codebase.
+

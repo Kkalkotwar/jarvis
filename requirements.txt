@@ -1,0 +1,41 @@
+# ---- Core (required) ----
+google-genai>=1.0.0         # the brain — talks to the Gemini API
+python-dotenv>=1.0.0       # loads your API keys from .env
+PyYAML>=6.0                # config file
+rich>=13.7.0               # pretty console output
+
+# ---- Voice (required for voice mode) ----
+sounddevice>=0.4.6         # microphone capture
+numpy>=1.24.0
+faster-whisper>=1.0.0      # speech-to-text, runs locally & free
+edge-tts>=7.3.1            # text-to-speech, free Microsoft neural voices (older: 403)
+pygame>=2.5.0              # audio playback
+openwakeword>=0.6.0        # "Jarvis" wake word detection, fully local
+onnxruntime>=1.17.0        # inference backend for openwakeword
+
+# ---- Computer control ----
+psutil>=5.9.0              # system stats
+pyautogui>=0.9.54          # screenshots, typing, clicking
+mss>=9.0.1                 # fast screen capture
+pywebview>=5.0              # dedicated windows for generated visuals (3D, charts, UIs)
+
+# ---- Web ----
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+ddgs>=9.0.0                # web search, no API key (duckduckgo-search's new name; the old package now finds nothing)
+
+# ---- Advanced computing: maths, physics, data science (for run_python) ----
+sympy>=1.12                # symbolic algebra, calculus, equation solving
+scipy>=1.11.0               # numerical/scientific computing
+pandas>=2.1.0               # data manipulation and analysis
+matplotlib>=3.8.0           # plots and charts
+scikit-learn>=1.3.0         # classical ML: classification, regression, clustering
+
+# ---- Optional: Windows-only volume/media control ----
+pycaw>=20240210 ; sys_platform == "win32"
+comtypes>=1.2.0 ; sys_platform == "win32"
+
+# ---- Optional: Google Calendar + Gmail ----
+google-api-python-client>=2.100.0
+google-auth-oauthlib>=1.1.0
+google-auth-httplib2>=0.1.1

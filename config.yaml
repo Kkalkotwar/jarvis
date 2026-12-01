@@ -1,0 +1,148 @@
+# ============================================================
+#  JARVIS — personality & behaviour.  Edit freely.
+# ============================================================
+
+user:
+  name: "Kunal Kalkotwar"
+  # How JARVIS addresses you. In the films it's "sir".
+  address_as: "Boss"
+  timezone: "Asia/Kolkata"
+  # Your city, e.g. "Mumbai, India". Used for "what's the weather" when you
+  # don't name a place. Blank = detected from your internet connection,
+  # which on a company VPN may be the VPN's city rather than yours.
+  location: "Pune, Maharashtra, India"
+
+assistant:
+  name: "Jarvis"
+  # The model that thinks — Gemini, fast and free-tier. Needs GEMINI_API_KEY
+  # in .env (get one free at aistudio.google.com). Also handles look_at_screen
+  # natively — no separate vision model needed.
+  model: "gemini-3.1-flash-lite"
+  # When Google turns the main model away (503 "high demand", quota, a
+  # request that hangs), JARVIS moves straight on to these, in order, and
+  # benches the busy one for a few minutes. Spread them across model
+  # families: a model's aliases tend to be busy at the same time.
+  # python jarvis.py --setup shows which ones are answering right now.
+  fallback_models:
+    - "gemini-3.5-flash-lite"
+    - "gemini-3-flash-preview"
+    - "gemini-3.5-flash"
+  # Hard limit on one request. Without it a busy model can hang forever.
+  request_timeout_seconds: 20
+  # Once one reply has waited this long, stop trying further models.
+  give_up_after_seconds: 40
+  # How long a busy model sits out before it's tried first again. Doubles
+  # each time it's still busy when it comes back, up to eight times this.
+  model_cooldown_seconds: 300
+  # Image generation (generate_image). Needs billing enabled on your AI
+  # Studio project — the free tier returns 429 quota errors for these.
+  image_model: "gemini-3.1-flash-image"
+  max_tokens: 1600
+  # How many past turns to keep in working memory.
+  context_turns: 12
+
+voice:
+  enabled: true
+  # ---- Output voice ----
+  # Free Microsoft neural voices. Good JARVIS-like options:
+  #   en-GB-RyanNeural      (British male — closest to the films)
+  #   en-GB-ThomasNeural    (British male, softer)
+  #   en-GB-SoniaNeural     (British female)
+  #   en-US-GuyNeural       (American male)
+  # Full list:  edge-tts --list-voices
+  tts_voice: "en-GB-RyanNeural"
+  tts_rate: "+8%"        # slightly brisk, like the films
+  tts_pitch: "-4Hz"      # a touch lower
+
+  # ---- Input ----
+  # Whisper model size: tiny | base | small | medium
+  # "base" is the sweet spot on a laptop CPU. "small" is more accurate.
+  whisper_model: "small"
+  language: "en"
+  # 5 = careful (more accurate, a fraction of a second slower per sentence);
+  # 1 = fastest.
+  beam_size: 5
+  # Names and terms you say often that speech recognition might mishear.
+  # The assistant's name is always included. Keep it short: a long list can
+  # make it "hear" these words where you didn't say them.
+  vocabulary:
+    - "Claude"
+    - "Gemini"
+    - "generative design"
+    - "brake caliper"
+
+  # Stop recording after this many seconds of silence.
+  silence_seconds: 1.2
+  # Longest single recording, however long you keep talking.
+  max_listen_seconds: 15
+  # After the wake word or ENTER, how long to wait for you to start talking.
+  wait_for_speech_seconds: 5
+  # Speech detection (Silero, runs locally): 0-1, how sure it must be that a
+  # sound is a voice. Lower it if it misses quiet speech, raise it if
+  # background noise keeps a recording going.
+  vad_threshold: 0.5
+
+wake_word:
+  # "openwakeword" = proper always-on wake word, fully local and free.
+  # "push"         = press ENTER to talk (good for testing).
+  # "always"       = no wake word, transcribes everything (uses more CPU).
+  mode: "push"
+  # openWakeWord's pretrained model name — this is a fixed catalog, not a
+  # free-form word: alexa, hey_jarvis, hey_mycroft, hey_google, timer.
+  # Switching phrases means switching models, not editing this string.
+  keyword: "hey_jarvis"
+  sensitivity: 0.6       # 0.0 - 1.0. Higher = triggers more easily.
+  # After JARVIS replies, keep listening for a follow-up without needing
+  # "hey Jarvis" again — only falls back to requiring it once you go quiet.
+  # Set to false to require the wake word before every single turn.
+  follow_up: true
+
+claude_code:
+  # Big jobs (detailed 3D scenes, apps, multi-file code) are handed to
+  # Claude Code running on your Claude Pro plan — no API key, no extra cost,
+  # but they do share your plan's usage limits with your normal Claude use.
+  # Blank = find it automatically (PATH, ~/.local/bin, then VS Code's copy).
+  path: ""
+  # Each job gets its own folder in here. Keep it OUTSIDE this project:
+  # Claude Code reads every CLAUDE.md above where it runs.
+  workspace: "~/JarvisWorkspace"
+  # Blank = your plan's default model. Or "opus" / "sonnet" / "haiku".
+  model: ""
+  # Blank = default. Or low | medium | high | xhigh | max.
+  effort: ""
+  max_parallel_jobs: 1
+  timeout_minutes: 20
+  # false = Claude can only read and write files in its job folder.
+  # true  = it may also run shell commands (run tests, install packages).
+  allow_shell: false
+
+safety:
+  # JARVIS will ask out loud before doing anything on this list.
+  confirm_before:
+    - "delete_file"
+    - "run_shell"
+    - "run_python"
+    - "claude_edit_project"
+  # Folders JARVIS is allowed to read/write. "~" means your home folder —
+  # this grants your whole user account (Desktop, Documents, Downloads,
+  # OneDrive, projects, everywhere under C:\Users\<you>), but not Windows,
+  # Program Files, or other users' profiles. forbidden_paths below still
+  # wins even inside this — add anything else you want walled off there.
+  allowed_paths:
+    - "~"
+  # Never let it touch these, even if asked.
+  forbidden_paths:
+    - "~/.ssh"
+    - "~/.aws"
+
+skills:
+  system_control: true
+  web: true
+  knowledge: true
+  reminders: true
+  code: true
+  visuals: true           # show_visual — 3D models, charts, generated UIs
+  imagery: true           # generate_image — needs API billing enabled
+  claude_code: true       # hand big builds to Claude Code (your Pro plan)
+  smart_home: false      # flip to true once Home Assistant is set up
+  google: false          # flip to true once you've done the Google OAuth step

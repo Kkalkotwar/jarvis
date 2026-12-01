@@ -1,0 +1,64 @@
+"""Reminders, timers and alarms. The background watcher lives in jarvis.py."""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime
+
+from skills.registry import integer, num, obj, s
+
+
+def register(reg) -> None:
+    mem = reg.memory
+
+    def set_reminder(text: str, minutes_from_now: float = 0,
+                     at_iso: str = "") -> str:
+        if at_iso:
+            try:
+                due = datetime.fromisoformat(at_iso.strip()).timestamp()
+            except ValueError:
+                return ("I couldn't parse that time. Give it to me as "
+                        "YYYY-MM-DDTHH:MM, or use minutes_from_now.")
+        elif minutes_from_now and minutes_from_now > 0:
+            due = time.time() + minutes_from_now * 60
+        else:
+            return "I need either minutes_from_now or an at_iso timestamp."
+
+        if due <= time.time():
+            return "That time has already passed."
+        mem.add_reminder(text.strip(), due)
+        when = datetime.fromtimestamp(due)
+        return f"Reminder set for {when.strftime('%A %d %B at %I:%M %p')}: {text}"
+
+    def list_reminders() -> str:
+        rows = mem.pending_reminders()
+        if not rows:
+            return "Nothing pending."
+        return "\n".join(f"#{r['id']} — {r['due']} — {r['text']}" for r in rows)
+
+    def cancel_reminder(reminder_id: int) -> str:
+        mem.complete_reminder(int(reminder_id))
+        return f"Cancelled reminder #{reminder_id}."
+
+    def current_time() -> str:
+        n = datetime.now()
+        return n.strftime("%A, %d %B %Y, %I:%M %p")
+
+    reg.add("set_reminder", "Set a reminder or timer. JARVIS will speak it aloud "
+            "when it's due, even mid-conversation.",
+            obj({"text": s("Just the thing to remember, e.g. 'stretch' or 'call "
+                           "the bank'. It's spoken as 'Reminder, <how you "
+                           "address them>: <text>', so no greeting or name."),
+                 "minutes_from_now": num("Fire this many minutes from now."),
+                 "at_iso": s("Or an exact local time, YYYY-MM-DDTHH:MM.")},
+                ["text"]), set_reminder)
+
+    reg.add("list_reminders", "Show all pending reminders.", obj({}),
+            list_reminders)
+
+    reg.add("cancel_reminder", "Cancel a pending reminder by its id.",
+            obj({"reminder_id": integer("The id from list_reminders.")},
+                ["reminder_id"]), cancel_reminder)
+
+    reg.add("current_time", "The current local date and time.", obj({}),
+            current_time)

@@ -63,7 +63,12 @@ def _model_chain():
     assert len(set(chain)) == len(chain), f"duplicates: {chain}"
     return chain
 check("model chain: main first, then backups", _model_chain)
-check("skill flags", lambda: [k for k in ("system_control","web","knowledge","reminders","code","smart_home","google") if cfg.skill_enabled(k)])
+check("skill flags", lambda: [k for k in ("system_control","web","knowledge","reminders","code","reasoning","documents","data_science","smart_home","google") if cfg.skill_enabled(k)])
+def _reasoning_chain():
+    chain = cfg.get("assistant.reasoning_models")
+    assert chain and chain[0] != cfg.model, chain
+    return chain
+check("reasoning models configured, distinct from the main one", _reasoning_chain)
 check("path guard allows Desktop", lambda: path_is_allowed(cfg, "~/Desktop/a.txt"))
 check("path guard blocks /etc", lambda: path_is_allowed(cfg, "/etc/passwd"))
 check("path guard blocks .ssh", lambda: path_is_allowed(cfg, "~/.ssh/id_rsa"))
@@ -303,6 +308,33 @@ check("whisper repeat loop collapsed", lambda: _expect(
     "I'm not going to be here. I'm just going to leave you alone."))
 check("ordinary speech left alone", lambda: _expect(
     collapse_repeats("Open notepad. Then close it."), "Open notepad. Then close it."))
+check("whisper word loop collapsed (2 Dec log)", lambda: _expect(
+    collapse_repeats("Okay, so, so, so, so, so, so, so, so,"), "Okay, so,"))
+check("emphasis and stammers kept", lambda: _expect(
+    collapse_repeats("No, no, no. Can you, can you prepare me a data set?"),
+    "No, no, no. Can you, can you prepare me a data set?"))
+from core import language as _lang
+for said, now, want in (("Can we speak in Hindi?", "english", "hindi"),
+                        ("I told you can we speak in Hindi?", "marathi", "hindi"),
+                        ("Could you speak in Marathi?", "english", "marathi"),
+                        ("Talk in Hindi.", "english", "hindi"),
+                        ("Hindi mein baat karo.", "english", "hindi"),
+                        ("Please speak in English from now on.", "hindi", "english"),
+                        ("I told you to speak in Hindi, why are you speaking in English?",
+                         "english", "hindi"),
+                        ("Stop speaking Hindi.", "hindi", "english"),
+                        ("Yes, Hindi.", "english", "hindi"), ("No, English.", "hindi", "english"),
+                        ("Can we speak in these herbs?", "english", None),
+                        ("How do you say thank you in Hindi?", "english", None),
+                        ("Reply to the email in Hindi.", "english", None),
+                        ("You are speaking Hindi well.", "hindi", None),
+                        ("I am saying that you are not listening to my Hindi or English "
+                         "properly.", "hindi", None)):
+    check(f"language asked: {said[:44]!r} -> {want}",
+          lambda s=said, n=now, w=want: _expect(_lang.requested(s, n), w))
+check("language: a remembered 'converse in Marathi' is left out of the prompt", lambda: _expect(
+    (_lang.is_language_preference("Kunal speaks Marathi and wants to converse in Marathi."),
+     _lang.is_language_preference("Kunal Kalkotwar prefers chai over coffee.")), (True, False)))
 
 print("\n=== Phase 2: sentence splitter and speech queue (nothing played) ===")
 from core.speech_stream import SentenceSplitter
@@ -533,18 +565,133 @@ def _speaker_live_falls_back():
         out.write_bytes(b"per-sentence")
     spk._edge_to_file = edge_ok
     base = Path(tempfile.gettempdir()) / "jarvis_test_live_fb"
+    tries = len(spk.voice_chain("Sentence."))     # each voice tried on the connection first
     for i in range(3):
         out = spk.render(f"Sentence {i}.", base)
         assert out.read_bytes() == b"per-sentence" and spk.last_route == "edge", spk.last_route
-    assert len(made) == 3 and spk.needs_warm_loop and spk.live.calls == 3, (made, spk.live.calls)
+    assert len(made) == 3 and spk.needs_warm_loop and spk.live.calls == 3 * tries, \
+        (made, spk.live.calls)
     spk.render("After.", base)
-    assert spk.live.calls == 3, "benched connection tried again at once"
+    assert spk.live.calls == 3 * tries, "benched connection tried again at once"
     spk.live = _BrokenLive(lv.TooLong("too long for one request"))
     spk._live_off_until = 0.0
     spk.render("A very long announcement.", base).unlink(missing_ok=True)
     assert spk._live_failures == 0, "a too-long text counted against the connection"
     return "each failure falls back to a connection per sentence; 3 in a row bench it"
 check("voice: live connection failing -> old path, then benched", _speaker_live_falls_back)
+# 2 Dec voice log: Microsoft's Hindi voice sent no audio for "ज़रूर बॉस।" once;
+# the voice was benched for 10 minutes and every Hindi and Marathi reply
+# after it was silent ("Bad WAV file (no DATA chunk)" from the Windows voice).
+from core.voice_out import NoSystemVoice
+def _no_audio(*_a):
+    from edge_tts.exceptions import NoAudioReceived
+    raise NoAudioReceived("No audio was received. Please verify that your parameters are correct.")
+def _offline_speaker():
+    spk = _Speaker(cfg)
+    if spk.live is not None:
+        spk.live.close()
+    spk.live = None
+    return spk
+def _no_audio_next_voice():
+    spk, calls = _offline_speaker(), []
+    async def flaky(text, out, voice=None):
+        calls.append(voice)
+        if voice == "hi-IN-MadhurNeural":
+            _no_audio()
+        out.write_bytes(voice.encode())
+    spk._edge_to_file = flaky
+    out = spk.render("ज़रूर बॉस।", Path(tempfile.gettempdir()) / "jarvis_test_no_audio")
+    backup = cfg.get("voice.tts_backup_voices")["hindi"][0]
+    assert out.read_bytes() == backup.encode() and spk.last_route == "edge", out.read_bytes()
+    assert calls == ["hi-IN-MadhurNeural", backup] and spk._edge_down_until == 0.0, calls
+    assert spk.voice_chain("बताइए, आज क्या करना है?")[0] == backup, "the failed voice wasn't rested"
+    out.unlink(missing_ok=True)
+    return f"no audio from Madhur: {backup} said it at once; Madhur rests, the voice stays online"
+check("voice: a voice sending no audio hands the sentence to its backup", _no_audio_next_voice)
+class _PickyLive:
+    """A live connection on which one voice fails the way Madhur did on
+    2 Dec (Microsoft closes the connection), and every other voice works."""
+    def __init__(self, bad):
+        self.bad, self.calls = bad, []
+    def synthesize(self, text, voice, *_a):
+        self.calls.append(voice)
+        if voice == self.bad:
+            raise ConnectionError("Microsoft closed the voice connection")
+        return f"audio:{voice}".encode()
+    def open(self): pass
+    def close(self): pass
+def _live_failover():
+    spk = _offline_speaker()
+    spk.live = _PickyLive("hi-IN-MadhurNeural")
+    spk.language_source = lambda: "hindi"
+    async def no_edge(*_a):
+        raise AssertionError("went to a connection per sentence")
+    spk._edge_to_file = no_edge
+    base = Path(tempfile.gettempdir()) / "jarvis_test_failover"
+    out = spk.render("माफ कीजिए बॉस, मैं समझ गया हूँ।", base)
+    backup = spk.backups["hindi"][0]
+    assert out.read_bytes() == f"audio:{backup}".encode() and spk.last_route == "live", out
+    assert spk._live_failures == 0 and spk._live_ready(), "the open connection was blamed"
+    spk.render("बताइए, आज क्या करना है?", base).unlink(missing_ok=True)
+    assert spk.live.calls == ["hi-IN-MadhurNeural", backup, backup], spk.live.calls
+    return "Madhur fails on the open connection: the backup says it on the same connection; " \
+           "the next sentence goes straight to the backup"
+check("voice: a failing voice falls over to its backup on the open connection", _live_failover)
+def _chosen_language_voice():
+    spk = _offline_speaker()
+    hindi_words = "नमस्ते बॉस, मैं हिंदी में बात कर सकता हूँ।"
+    spk.language_source = lambda: "marathi"
+    assert spk.voice_for(hindi_words) == spk.voices["marathi"], spk.voice_for(hindi_words)
+    spk.language_source = lambda: "english"
+    assert spk.voice_for(hindi_words) == spk.voices["hindi"]
+    assert spk.voice_for("Back to English, Boss.") == spk.voice
+    return "Devanagari is read in the language the user chose; the words decide only without one"
+check("voice: Devanagari read in the chosen language's voice", _chosen_language_voice)
+def _no_audio_keeps_trying():
+    if sc.OS != "Windows":
+        return "skipped (Windows voice fallback)"
+    spk = _offline_speaker()
+    async def silent(*_a):
+        _no_audio()
+    spk._edge_to_file = silent
+    base = Path(tempfile.gettempdir()) / "jarvis_test_no_audio2"
+    try:
+        spk.render("ज़रूर बॉस।", base).unlink(missing_ok=True)
+        hindi = "a Windows Hindi voice read it"
+    except NoSystemVoice as e:
+        assert "on screen" in str(e) and "Bad WAV" not in str(e), e
+        hindi = "no Windows Hindi voice: said so plainly"
+    assert spk._edge_down_until == 0.0, "benched after one sentence"
+    spk.render("Second sentence.", base).unlink(missing_ok=True)
+    assert spk._edge_down_until == 0.0 and spk.last_route == "system", spk.last_route
+    spk.render("Third sentence.", base).unlink(missing_ok=True)
+    assert spk._edge_down_until > time.time(), "never benched"
+    return f"{hindi}; Microsoft tried again each sentence, benched only after 3 in a row"
+check("voice: Hindi without Microsoft's voice fails plainly; bench after 3", _no_audio_keeps_trying)
+def _blip_short_bench():
+    if sc.OS != "Windows":
+        return "skipped (Windows voice fallback)"
+    spk = _offline_speaker()
+    async def down(*_a):
+        raise ConnectionError("Cannot connect to host speech.platform.bing.com")
+    spk._edge_to_file = down
+    spk.render("Network check.", Path(tempfile.gettempdir()) / "jarvis_test_blip").unlink(
+        missing_ok=True)
+    left = spk._edge_down_until - time.time()
+    assert 100 < left <= 120, left
+    return f"a connection error benches it for {left / 60:.0f} minutes, not 10"
+check("voice: a network blip benches the online voice briefly", _blip_short_bench)
+def _marathi_routing():
+    spk = _offline_speaker()
+    hi, mr = "hi-IN-MadhurNeural", "mr-IN-ManoharNeural"
+    said = [("ज़रूर बॉस।", hi), ("डिज़ाइन के कामों में मैं आपकी कैसे मदद कर सकता हूँ?", hi),
+            ("नक्कीच बॉस.", mr), ("आतापासून आपण मराठीत बोलूया.", mr),
+            ("सांगा, मी आपल्याला कशी मदत करू?", mr), ("ठीक बॉस?", mr),   # carries on
+            ("हाँ बॉस, अब से मैं हिंदी में ही बात करूँगा।", hi)]
+    got = [spk.voice_for(t) for t, _v in said]
+    assert got == [v for _t, v in said], list(zip([t for t, _v in said], got))
+    return "the 2 Dec replies each go to their language's voice"
+check("voice: Hindi and Marathi replies routed by words, ending, then context", _marathi_routing)
 
 from core.voice_in import ECHO_SECONDS, Ears, Mic, echoes_prompt
 _hint = cfg.get("voice.speech_hint") or ""
@@ -575,22 +722,23 @@ def _preroll_skips_jarvis():
     assert abs(mic.level(0.15) - 0.2) < 1e-6, mic.level(0.15)
     return "the half second before listening is kept, minus JARVIS's voice and echo"
 check("mic stays open: pre-roll without JARVIS's own voice", _preroll_skips_jarvis)
-def _listen_script(levels, delay):
+def _listen_script(levels, delay, words=None, pace=0.002, max_listen=15.0):
     """Run Ears.listen() on scripted mic blocks (0.5 = speech, 0.0 = quiet)
     with a fake Whisper that takes `delay` seconds and reports how many
-    speech blocks it was given."""
+    speech blocks it was given (or `words(n)`, the text it 'heard' for n
+    speech blocks). Blocks arrive every `pace` seconds (real time: 0.064)."""
     flag, hold = _Flag(), {}
     mic = Mic(flag, stream_factory=lambda cb: hold.setdefault("cb", cb))
     ears = Ears(cfg, speaker=flag, mic=mic)
-    ears.silence_seconds, ears.speculate_after = 1.0, 0.25
-    ears.wait_for_speech, ears.max_listen = 5.0, 15.0
+    ears.silence_seconds, ears.speculate_after, ears.unfinished_silence = 1.0, 0.25, 2.5
+    ears.wait_for_speech, ears.max_listen = 5.0, max_listen
     ears.speech_test = lambda: (lambda b: float(np.abs(b).max()) > 0.1)
     calls, pauses = [], []
     def whisper(audio):
         calls.append(len(audio))
         time.sleep(delay)
         n = sum(1 for i in range(0, len(audio), 1024) if np.abs(audio[i:i + 1024]).max() > 0.1)
-        return f"{n} speech blocks"
+        return words(n) if words else f"{n} speech blocks"
     ears.transcribe = whisper
     ears.on_speech, ears.on_pause = lambda: pauses.append("speech"), lambda: pauses.append("pause")
     mic.start()
@@ -598,11 +746,11 @@ def _listen_script(levels, delay):
         time.sleep(0.1)
         for level in levels:
             hold["cb"](_blk(level), 1024, None, None)
-            time.sleep(0.002)
+            time.sleep(pace)
     _th.Thread(target=feed, daemon=True).start()
     return ears.listen(), calls, pauses, ears.last_timing
 def _guess_used():
-    text, calls, pauses, timing = _listen_script([0.0] * 5 + [0.5] * 20 + [0.0] * 40, 0.2)
+    text, calls, pauses, timing = _listen_script([0.0] * 5 + [0.5] * 20 + [0.0] * 45, 0.2)
     assert text == "20 speech blocks" and len(calls) == 1, (text, calls)
     assert pauses == ["speech", "pause"] and timing["guessed"], (pauses, timing)
     assert timing["heard"] >= timing["speech_end"], timing
@@ -610,11 +758,88 @@ def _guess_used():
 check("listen: speculative transcription used when you've finished", _guess_used)
 def _guess_dropped():
     text, calls, _p, timing = _listen_script(
-        [0.0] * 5 + [0.5] * 10 + [0.0] * 6 + [0.5] * 10 + [0.0] * 40, 0.5)
+        [0.0] * 5 + [0.5] * 10 + [0.0] * 6 + [0.5] * 10 + [0.0] * 45, 0.5)
     assert text == "20 speech blocks" and not timing["guessed"], (text, timing)
     assert len(calls) == 2, calls
     return "a guess made mid-sentence is thrown away; the whole utterance is transcribed"
 check("listen: speculative guess dropped when you carry on talking", _guess_dropped)
+# 2 Dec voice log: "Okay, but yeah..." and "...Let's say for the development
+# of the Jarvis." were cut at a thinking pause, "...across the optimized" at
+# the old 15-second limit.
+def _waits_after_lead_in():
+    said = lambda n: "Can you do one thing?" if n == 15 else f"{n} speech blocks."
+    text, calls, _p, timing = _listen_script(
+        [0.0] * 5 + [0.5] * 15 + [0.0] * 23 + [0.5] * 15 + [0.0] * 60, 0.0, said, pace=0.005)
+    assert text == "30 speech blocks." and timing["guessed"], (text, timing)
+    assert not timing["held"], timing
+    return "a 1.5 s pause after 'Can you do one thing?' didn't end it; both parts heard"
+check("listen: waits through a pause when the sentence isn't finished", _waits_after_lead_in)
+def _finished_not_delayed():
+    text, _c, _p, timing = _listen_script(
+        [0.0] * 5 + [0.5] * 20 + [0.0] * 60, 0.0, lambda n: "Open Chrome.", pace=0.005)
+    quiet = timing["seconds"] - (3 + 20) * 0.064     # 3 quiet blocks of pre-roll
+    assert text == "Open Chrome." and not timing["held"], (text, timing)
+    assert quiet < 1.0 + 6 * 0.064, f"waited {quiet:.2f}s after a finished sentence"
+    return f"stopped {quiet:.2f}s after the last word, as before"
+check("listen: a finished sentence still ends at the usual pause", _finished_not_delayed)
+def _unfinished_gives_up():
+    text, _c, _p, timing = _listen_script(
+        [0.0] * 5 + [0.5] * 20 + [0.0] * 60, 0.0, lambda n: "Update the document with the...",
+        pace=0.005)
+    quiet = timing["seconds"] - (3 + 20) * 0.064     # 3 quiet blocks of pre-roll
+    assert timing["held"] and 2.5 <= quiet < 2.5 + 3 * 0.064, (quiet, timing)
+    return f"an unfinished sentence and no more speech: stopped after {quiet:.2f}s"
+check("listen: stops after the longer wait if nothing more comes", _unfinished_gives_up)
+def _long_request():
+    limit = float(cfg.get("voice.max_listen_seconds", 60))
+    text, _c, _p, timing = _listen_script(
+        [0.0] * 5 + ([0.5] * 12 + [0.0] * 4) * 20 + [0.0] * 45, 0.0, max_listen=limit)
+    assert text == "240 speech blocks", (text, f"{timing['seconds']:.1f}s kept")
+    return f"{timing['seconds']:.1f}s request kept whole (limit {limit:.0f}s)"
+check("listen: a 20-second request isn't cut off", _long_request)
+def _keep_level():
+    ep = Endpointer(lambda b: float(b.max()), 0.064, 1.0, 5.0, 60.0,
+                    start_level=0.5, keep_level=0.35)
+    for level in [0.6] * 3 + [0.4] * 20 + [0.0] * 30:
+        if ep.feed(np.full(1024, level, dtype="float32")):
+            break
+    assert ep.last_speech >= 22, ep.last_speech
+    quiet_start = Endpointer(lambda b: float(b.max()), 0.064, 1.0, 5.0, 60.0,
+                             start_level=0.5, keep_level=0.35)
+    for _ in range(100):
+        if quiet_start.feed(np.full(1024, 0.4, dtype="float32")):
+            break
+    assert not quiet_start.started
+    return "quieter word endings count as speech once you're talking, but can't start a recording"
+check("endpointer: lower level to keep going than to start", _keep_level)
+from core.voice_in import sounds_unfinished
+# Whisper's own output (base + speech hint) on finished and cut-off speech,
+# measured on this laptop, plus requests from the voice logs.
+for said, want in (("Open Crow.", False), ("What's my battery at?", False),
+                   ("Write a detailed implementation document on generative design "
+                    "of a lightweight brake caliper.", False),
+                   ("Okay, add a section on manufacturing cost to the document.", False),
+                   ("Yes.", False), ("Okay.", False), ("Remove figure 2.", False),
+                   ("Turn the volume down.", False), ("Add the load cases also.", False),
+                   ("What is it made of?", False), ("What is this for?", False),
+                   ("I think so.", False), ("Set a timer for 5.", False), ("So?", False),
+                   ("Okay, do one thing. Modify the bar graph based on the new data.", False),
+                   ("I wanted you to prepare a generative design documentation for "
+                    "let's say the multi calipers.", False), ("", False),
+                   ("Let's say I give you a dataset, chart it.", False),
+                   ("I just wanted to ask one thing. Let's say I am working on the model "
+                    "development of Jarvis and I want to compare three language models on "
+                    "accuracy, speed and cost, then prepare a comparison document.", False),
+                   ("Update the document with the...", True), ("Okay, but yeah...", True),
+                   ("I want you to prepare a document on UM.", True),
+                   ("Can you add some figures for?", True),
+                   ("So in that document can you add some more load cases because?", True),
+                   ("Okay, can you do one thing?", True), ("I have a question.", True),
+                   ("I just wanted to ask one thing to you.", True), ("Okay so.", True),
+                   ("Let's say for the development of the Jarvis.", True),
+                   ("The static stress analysis, in that you have included the", True)):
+    check(f"sounds unfinished: {said[:48]!r} -> {want}",
+          lambda s=said, w=want: _expect(sounds_unfinished(s), w))
 
 print("\n=== confirmations and sign-offs (26-11 and 30-11 voice logs) ===")
 import jarvis as jv
@@ -641,6 +866,23 @@ for said, want in (("Bye.", "end"), ("Bye, Jarvis.", "end"), ("That's all.", "en
                    ("Okay.", None), ("Thank you.", None), ("Stand by.", None),
                    ("Can you say bye bye in Hindi?", None)):
     check(f"sign-off: {said!r} -> {want}", lambda s=said, w=want: _expect(jv.exit_intent(s), w))
+def _hindi_acks():
+    class _Spk:
+        def render(self, text, base):
+            p = Path(str(base) + ".mp3")
+            p.write_text(text, encoding="utf-8")
+            return p
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    j.cfg, j.speaker, j.speech = cfg, _Spk(), object()
+    j._acks, j._acks_started = {}, set()
+    j._prepare_acks("hindi")
+    texts = [t for t, _p in j._acks["hindi"]]
+    for _t, p in j._acks["hindi"]:
+        p.unlink(missing_ok=True)
+    import re as _re
+    assert texts and all("बॉस" in t and not _re.search("[A-Za-z]", t) for t in texts), texts
+    return " / ".join(texts)
+check("'One moment' in Hindi when replies are in Hindi", _hindi_acks)
 def _keep_warm_with_live():
     class _Spk:
         needs_warm_loop, opened = False, 0
@@ -775,8 +1017,567 @@ cc._jobs.update(_saved_jobs)
 import shutil as _sh
 _sh.rmtree(_tmp, ignore_errors=True)
 
+print("\n=== Phase 3: background tasks ===")
+from core import background as bg
+def _background():
+    bg.run("unit test task", lambda: ("it's done.", "The unit test task finished."))
+    def broken():
+        raise RuntimeError("boom")
+    bg.run("broken task", broken)
+    assert bg.wait(5), bg.running()
+    done = bg.pop_finished()
+    assert sorted(i["ok"] for i in done) == [False, True] and bg.pop_finished() == [], done
+    failed = next(i for i in done if not i["ok"])
+    assert "boom" in failed["spoken"] and "boom" in failed["note"], failed
+    return [i["spoken"] for i in done]
+check("background work is announced once; a failure is said plainly", _background)
+
+print("\n=== Phase 3: documents ===")
+import re
+import shutil as _shutil
+import skills.documents as docs
+# A fresh folder per run: the repo sits in OneDrive, which can hold a folder
+# for a while after it's emptied, so deleting the last run's may fail.
+for _old in cfg.data_dir.glob("_test_docs*"):
+    _shutil.rmtree(_old, ignore_errors=True)
+_docdir = cfg.data_dir / f"_test_docs_{os.getpid()}"
+_docdir.mkdir(parents=True, exist_ok=True)
+# Never open Word, never close a document in it, never touch the real list
+# of recent documents.
+_doc_hooks = docs.open_file, docs._release_from_word, docs._docs_file
+docs.open_file = lambda p: False
+docs._release_from_word = lambda p: (False, "")
+docs._docs_file = lambda: _docdir / "documents.json"
+_DOC = r"""# Requirements
+Clamp force $F_c = 18\,\mathrm{kN}$, costing $5 and $10.
+1. First
+2. Second
+Table: Materials
+| Material | Yield (MPa) |
+|---|---|
+| Al 6061 | 276 |
+$$ E = \frac{1}{2} m v^2 $$
+```chart
+{"type": "bar", "title": "Mass", "x": ["A", "B"], "series": {"kg": [1.2, 0.9]}}
+```
+![Caliper render]()
+![Missing photo](C:\nowhere\photo.png)
+"""
+def _doc_build():
+    out = docs.create_document("Unit Test Doc", content=_DOC, folder=str(_docdir), open_when_done=False)
+    assert out.startswith("Saved ") and "1 table" in out and "1 equation" in out and "1 chart" in out, out
+    # The photo's folder is outside the allowed ones: the path guard refuses
+    # it, and an empty slot takes its place, with the reason in the note.
+    assert "2 figure slots" in out and "left an empty figure slot instead" in out, out
+    return out[-110:]
+check("create_document: tables, equations, charts, figure slots", _doc_build)
+_docpath = _docdir / "Unit Test Doc.docx"
+def _doc_again():
+    out = docs.create_document("Unit Test Doc", content="Just text.", folder=str(_docdir),
+                               open_when_done=False)
+    assert "Unit Test Doc (2).docx" in out, out
+    return out[-60:]
+check("the same title again gets a new name; nothing is overwritten", _doc_again)
+def _doc_read():
+    text = docs.read_document(str(_docpath))
+    assert "Title: Unit Test Doc" in text and "# Requirements" in text, text[:300]
+    assert "| Al 6061 | 276 |" in text and "1. First" in text and "costing $5 and $10" in text, text
+    return text.splitlines()[2]
+check("read_document: headings, tables, numbered steps, money left alone", _doc_read)
+def _doc_add():
+    out = docs.add_to_document(str(_docpath), "## More\n$$ P = F v $$\n![Second]()")
+    text = docs.read_document(str(_docpath))
+    assert "(2)" in text and "Figure 4: Second" in text, text[-300:]
+    return out[:60]
+check("add_to_document: figure and equation numbers carry on", _doc_add)
+def _doc_blank_path():
+    out = docs.add_to_document(content="## Blank path\nGoes to the newest document.")
+    assert str(_docpath) in out, out
+    return out[:60]
+check("add_to_document, no path: the document worked on most recently", _doc_blank_path)
+def _doc_by_title():
+    out = docs.add_to_document(path="unit test doc", content="By title.")
+    assert str(_docpath) in out, out
+    return out[:60]
+check("add_to_document by title: matched against JARVIS's own documents", _doc_by_title)
+check("read_file hands .docx files to read_document", lambda: _assert(
+    "# Requirements" in sc.read_file(str(_docpath)), "read as raw zip"))
+check("documents refuse forbidden folders", lambda: _assert(
+    not docs.create_document("x", content="y", folder="~/.ssh").startswith("Saved"), "wrote in .ssh"))
+def _doc_brief():
+    started = []
+    saved = docs.background.run
+    docs.background.run = lambda label, work: started.append((label, work))
+    try:
+        out = docs.create_document("Caliper Implementation", brief="Generative design doc",
+                                   folder=str(_docdir))
+    finally:
+        docs.background.run = saved
+    target = _docdir / "Caliper Implementation.docx"
+    assert "background" in out and started[0][0] == "document 'Caliper Implementation'", (out, started)
+    assert str(target) in out, out              # the exact path, for follow-ups
+    docs._pending.pop(docs._key(target), None)  # never drafted here
+    docs._forget(target)
+    return out[:70]
+check("brief: drafting starts in the background, the reply comes at once", _doc_brief)
+class _FakeDraftLLM:
+    def __init__(self):
+        self.calls = []
+    def generate(self, contents, config, models=None):
+        self.calls.append((contents, config, models))
+        return (types.SimpleNamespace(text="```markdown\n# Overview\nA caliper.\n$$ F = p A $$\n```"),
+                "fake-strong-model")
+def _doc_draft():
+    llm = _FakeDraftLLM()
+    target = _docdir / "Drafted.docx"
+    spoken, note = docs._draft("Drafted", "brief text", target, False, False, llm=llm)
+    assert llm.calls[0][2] == cfg.get("assistant.reasoning_models"), llm.calls[0][2]
+    assert "Brief:\nbrief text" in llm.calls[0][0][0], llm.calls[0][0]
+    assert target.is_file() and "ready" in spoken, spoken
+    assert "1 equation" in note and "fake-strong-model" in note, note
+    assert "# Overview" in docs.read_document(str(target)), "the ``` wrapper wasn't dropped"
+    return spoken
+check("a draft: written by the reasoning models, built, announced", _doc_draft)
+def _doc_invented_chart():
+    text = ('```chart\n{"type": "bar", "title": "Mass", "series": {"kg": [2.1, 1.4]}}\n```\n'
+            '```chart\n{"type": "bar", "title": "Speeds", "series": {"km/h": [100, 60]}}\n```\n'
+            '| Part | Mass (kg) |\n|---|---|\n| A | 3.2 |\n| B | 2.7 |\n'
+            '```chart\n{"type": "bar", "title": "Table masses", "series": {"kg": [3.2, 2.7]}}\n```')
+    out, n = docs._keep_charts_with_data(text, "brake from 100 km/h, then from 60 km/h")
+    assert n == 1 and '"Mass"' not in out and "Insert figure" not in out, (n, out)
+    assert '"Speeds"' in out and '"Table masses"' in out, out   # brief numbers; its own table
+    return f"{n} invented chart left out, 2 kept"
+check("drafts: invented charts are left out; charts of the brief's or a table's numbers stay",
+      _doc_invented_chart)
+def _doc_slots_converted():
+    text = ("# Introduction\nx\n# Requirements\nx\n# Topology optimisation\nx\n# Validation\nx\n"
+            "![Von Mises stress distribution across the optimised caliper]()\n"
+            "![Photo of the physical prototype on the test rig]()\n"
+            "![Generative design workflow]()\n")
+    out, converted, removed = docs._slots_to_figures(text, "Brake caliper in Ti-6Al-4V")
+    blocks = [json.loads(b) for b in re.findall(r"```figure\n(.*?)\n```", out, re.S)]
+    assert converted == 2 and removed == 1 and "Photo" not in out, (converted, removed, out)
+    assert blocks[0]["kind"] == "stress" and blocks[0]["problem"] == "caliper", blocks[0]
+    assert blocks[0]["material"] == "Ti-6Al-4V", blocks[0]
+    assert blocks[1]["kind"] == "flowchart" and blocks[1]["steps"] == [
+        "Requirements", "Topology optimisation", "Validation"], blocks[1]
+    kept, c, r = docs._slots_to_figures(text, "Leave placeholders for my CAD screenshots")
+    assert kept == text and c == r == 0
+    return f"{converted} became figures, {removed} removed"
+check("drafts: empty figure slots become computed figures or are removed", _doc_slots_converted)
+def _doc_draft_note():
+    text = docs.read_document(str(_docdir / "Drafted.docx"))
+    assert "Draft written by" in text and "check all values" in text, text[:200]
+    return text.splitlines()[2]
+check("drafts carry a 'check all values' note under the title", _doc_draft_note)
+def _doc_section():
+    docs.create_document("Sections", content="# Alpha\nalpha text\n# Beta\nbeta text",
+                         folder=str(_docdir))
+    out = docs.add_to_document(content="## Alpha extra\nmore alpha", section="alpha")
+    wanted = ["# Alpha", "alpha text", "## Alpha extra", "more alpha", "# Beta", "beta text"]
+    order = [l for l in docs.read_document().splitlines() if l in wanted]
+    assert order == wanted, order
+    assert "at the end of its section 'Alpha'" in out, out
+    return out[-45:]
+check("add_to_document into a section: it goes at that section's end", _doc_section)
+def _doc_section_unknown():
+    out = docs.add_to_document(content="x", section="gamma rays")
+    assert "no section like 'gamma rays'" in out and "Alpha / Alpha extra / Beta" in out, out
+    return out[:80]
+check("an unknown section: nothing added, the real sections listed", _doc_section_unknown)
+def _doc_queue():
+    started = []
+    saved_run = docs.background.run
+    docs.background.run = lambda label, work: started.append(work)
+    try:
+        docs.create_document("Queued Doc", brief="A doc", folder=str(_docdir))
+    finally:
+        docs.background.run = saved_run
+    target = _docdir / "Queued Doc.docx"
+    queued = docs.add_to_document(content="## Cost\nCheap.", section="no such heading")
+    assert "queued" in queued and not target.exists(), queued   # no path: the draft
+    spoken, note = docs._draft("Queued Doc", "A doc", target, False, False, llm=_FakeDraftLLM())
+    text = docs.read_document(str(target))
+    assert "# Overview" in text and "## Cost" in text, text
+    assert "with the 1 addition you asked for" in spoken and "Additions asked for" in note, (spoken, note)
+    assert not docs._pending, docs._pending
+    return spoken
+check("an addition asked for while a draft is written goes in when it's saved", _doc_queue)
+class _BrokenLLM:
+    def generate(self, contents, config, models=None):
+        raise RuntimeError("writer crashed")
+def _doc_draft_fails():
+    target = _docdir / "Broken.docx"
+    docs._pending[docs._key(target)] = [("## x", "")]
+    docs._remember(target, "Broken")
+    try:
+        docs._draft("Broken", "b", target, False, False, llm=_BrokenLLM())
+        raise AssertionError("it should have failed")
+    except RuntimeError as e:
+        assert "writer crashed" in str(e) and "1 addition" in str(e), e
+    assert docs._key(target) not in docs._pending, docs._pending
+    assert all(d["path"] != str(target) for d in docs.recent_documents())
+    return "queue cleared, forgotten"
+check("a failed draft clears its queue and is forgotten", _doc_draft_fails)
+
+print("\n=== Phase 3: computed figures ===")
+import skills.figures as figs
+_figdir = _docdir / "figs"
+def _figures_all_kinds():
+    took = {}
+    for kind in figs.KINDS:
+        spec = ({"kind": "flowchart", "steps": ["Define", "Optimise", "Validate"], "loop_back": [3, 2]}
+                if kind == "flowchart" else {"kind": kind, "problem": "cantilever", "material": "Ti-6Al-4V"})
+        t = time.perf_counter()
+        png, caption = figs.render(spec, _figdir)
+        took[kind] = round(time.perf_counter() - t, 1)
+        assert png.is_file() and png.stat().st_size > 5000 and caption, (kind, caption)
+    return took
+check("figures: every kind renders (one optimisation, reused)", _figures_all_kinds)
+def _figures_physics():
+    s = figs._setup("cantilever", {})
+    run = figs.optimise(s)
+    vm = figs.von_mises(s, run)
+    T = figs.temperatures(s, run)
+    solid = run["x"] >= 0.5
+    assert abs(run["x"].mean() - s.volfrac) < 0.01, run["x"].mean()       # volume held
+    assert run["history"][-1][0] < run["history"][0][0] * 0.6, run["history"][::10]  # stiffer
+    assert vm[solid].max() > 0 and T[s.sink_nodes].max() == 0 and T.max() == 1.0
+    return f"volume {run['x'].mean():.2f}, peak {vm[solid].max():.0f} MPa, {run['iterations']} iterations"
+check("figures: the optimisation holds the volume, gets stiffer; stress and heat make sense",
+      _figures_physics)
+def _figures_lookup():
+    assert figs.material_key("Ti-6Al-4V (Grade 5)") == "ti64"
+    assert figs.material_key("we compare Al-Li 2099 against Ti-6Al-4V") == "alli"     # earliest
+    assert figs.material_key("") == "al6061"
+    assert figs.problem_from_text("lightweight brake caliper") == "caliper"
+    assert figs.kind_for_caption("Thermal gradient map of the struts") == "thermal"
+    assert figs.kind_for_caption("Design space (yellow), non-design regions (green)") == "design_space"
+    assert figs.kind_for_caption("Photo of the test rig") is None
+    got = figs._from_caption({"kind": "stress", "caption": "Von Mises stress at 35,000 N clamping "
+                              "force, 70% reduction in volume, Ti-6Al-4V"})
+    assert got["load_n"] == 35000 and abs(got["volume_fraction"] - 0.3) < 1e-9, got
+    assert figs.material_key(got["material"]) == "ti64", got
+    kept = figs._from_caption({"kind": "stress", "load_n": 9000, "caption": "at 35 kN"})
+    assert kept["load_n"] == 9000, kept                       # the spec's own value wins
+    assert figs._from_caption({"kind": "topology", "caption": "30% of the design space"})[
+        "volume_fraction"] == 0.3
+    try:
+        figs.render({"kind": "flowchart", "steps": ["only one"]}, _figdir)
+        raise AssertionError("one step drew a flowchart")
+    except ValueError:
+        pass
+    return "materials, problems, captions"
+check("figures: material, problem and caption lookups; bad specs refused", _figures_lookup)
+def _doc_figure_block():
+    out = docs.create_document("Figures", folder=str(_docdir), content=(
+        '# Results\n```figure\n{"kind": "stress", "problem": "cantilever", "caption": "Stress map"}\n```\n'
+        '```figure\n{"kind": "hologram"}\n```\n'))
+    text = docs.read_document()
+    assert "1 figure" in out and "left out" in out, out
+    assert "[picture]" in text and "Figure 1: Stress map" in text and "hologram" not in text, text
+    return out[-80:]
+check("a ```figure block becomes a captioned picture; a bad one is left out, not shown", _doc_figure_block)
+class _PlannerLLM:
+    def __init__(self, specs):
+        self.specs, self.calls = specs, 0
+    def generate(self, contents, config, models=None):
+        self.calls += 1
+        return types.SimpleNamespace(text=json.dumps(self.specs)), "fake-planner"
+def _doc_fill_slots():
+    docs.create_document("Slots", folder=str(_docdir), content=(
+        "# Analysis\nAs Figure 2 shows, the bracket is stiff.\n"
+        "![Von Mises stress in the bracket]()\n![Photo of the prototype]()\n"
+        '```chart\n{"type": "bar", "title": "Masses", "x": ["A", "B"], "series": {"kg": [1, 2]}}\n```\n'))
+    before = docs.read_document()
+    assert before.count("[empty figure slot") == 2, before
+    planner = _PlannerLLM([{"kind": "stress", "problem": "cantilever", "caption": "Von Mises stress, computed"},
+                           {"kind": "remove"}])
+    spoken, note = docs._fill_slots(Path(docs.recent_documents()[0]["path"]), llm=planner)
+    after = docs.read_document()
+    assert planner.calls == 1 and "[empty figure slot" not in after, after
+    assert "Figure 1: Von Mises stress, computed" in after and "Figure 2: Masses" in after, after
+    assert "Photo" not in after and "Figure 3" not in after, after                  # renumbered
+    assert "the 1 figure" in spoken and "1 slot" in spoken, spoken
+    return spoken
+check("fill_figure_slots: computed figures replace slots; unfillable ones go; renumbered", _doc_fill_slots)
+def _doc_remove_figure():
+    docs.create_document("Removal", folder=str(_docdir), content=(
+        "# Results\nFigure 3 shows the masses.\n" + "".join(
+            f'```chart\n{{"type": "bar", "title": "Chart {k}", "series": {{"v": [1, {k}]}}}}\n```\n'
+            for k in (1, 2, 3))))
+    out = docs.remove_figure(figure="2")
+    text = docs.read_document()
+    assert "Removed 1 figure" in out and "Chart 2" not in text, (out, text)
+    assert "Figure 1: Chart 1" in text and "Figure 2: Chart 3" in text, text
+    assert "Figure 2 shows the masses." in text, text            # the reference follows it
+    assert text.count("[picture]") == 2, text
+    assert docs.remove_figure(figure="heart mockup").startswith("No figure"), "removed something"
+    return out[:70]
+check("remove_figure: picture and caption go, the rest renumbered, references follow", _doc_remove_figure)
+def _doc_images_packed():
+    import zipfile
+    path = Path(docs.recent_documents()[0]["path"])          # Removal.docx: 2 pictures left
+    with zipfile.ZipFile(path) as z:
+        packed = [n for n in z.namelist() if n.startswith("word/media/")]
+    assert len(packed) == 2, packed                           # the removed chart's image went too
+    assert docs.read_document(str(path)).count("[picture]") == 2   # and the others still show
+    return f"{len(packed)} images packed for 2 pictures"
+check("a removed picture's image leaves the file; the ones shown stay", _doc_images_packed)
+def _doc_table_chart():
+    text = ("Table 2: Masses\n| Design | Mass (kg) | Cost |\n| Baseline | 2.80 | High |\n"
+            "| Generative Ti | 1.55 | Medium |\n| Target | < 1.2 | Low |\n")
+    spec = docs._chart_from_tables(text, "Mass Comparison (kg) (chart: add the real data)")
+    assert spec["x"] == ["Baseline", "Generative Ti"] and spec["series"] == {"Mass (kg)": [2.8, 1.55]}, spec
+    assert spec["caption"] == "Mass Comparison (kg)", spec                     # the bound < 1.2 skipped
+    assert docs._chart_from_tables(text, "Thermal map") is None
+    assert docs._tidy_caption("Figure 1: Figure 1: Stress map") == "Figure 1: Stress map"
+    assert docs._tidy_caption("Figure 3 - Stress (chart: add the real data)") == "Stress"
+    return "chart from the document's own table; captions tidied"
+check("a comparison slot is charted from the document's own table, never invented", _doc_table_chart)
+docs.open_file, docs._release_from_word, docs._docs_file = _doc_hooks
+def _find_skips():
+    root = _docdir / "find"
+    (root / "AppData" / "x").mkdir(parents=True)
+    (root / "docs").mkdir(parents=True)
+    (root / "AppData" / "x" / "target_one.txt").write_text("a")
+    (root / "docs" / "target_two.txt").write_text("b")
+    out = sc.find_files(str(root), "target")
+    assert "target_two" in out and "target_one" not in out, out
+    return out.splitlines()[0][-30:]
+check("find_files skips AppData and the like (a home-folder search took 15 s)", _find_skips)
+
+print("\n=== confirmations: 'yes for everything' ===")
+from core.consent import parse_yes_no, wants_no_more_questions
+def _consent():
+    cases = {"Yes for everything. Don't ask me every time.": (True, True),
+             "yes, and stop asking": (True, True),
+             "go ahead, you don't need to ask": (True, True),
+             "No, don't ask me again": (False, False),
+             "don't do it": (False, False),
+             "no": (False, False), "okay": (True, False), "yes": (True, False)}
+    got = {k: (parse_yes_no(k), wants_no_more_questions(k)) for k in cases}
+    assert got == cases, {k: v for k, v in got.items() if v != cases[k]}
+    return f"{len(cases)} answers read right"
+check("'yes for everything, don't ask me every time' is a yes (it was read as a no)", _consent)
+
+print("\n=== Phase 3: data science ===")
+import pandas as _pd
+import skills.data_science as ds
+_csv = _docdir / "sales.csv"
+_rng = np.random.default_rng(0)
+_n = 300
+_frame = _pd.DataFrame({"day": _pd.date_range("2025-01-01", periods=_n).strftime("%Y-%m-%d"),
+                        "id": [f"C{i}" for i in range(_n)], "city": _rng.choice(["Pune", "Delhi"], _n),
+                        "units": _rng.integers(1, 10, _n), "price": _rng.normal(100, 10, _n)})
+_frame["revenue"] = _frame["units"] * _frame["price"]
+_frame["churned"] = (_rng.random(_n) < 0.3).astype(int)
+_frame.to_csv(_csv, index=False)
+def _ds_inspect():
+    r = ds.inspect_data(str(_csv))
+    assert "300 rows, 7 columns" in r and "day (date)" in r and "city (text, 2 distinct)" in r, r
+    assert "units & revenue" in r, r            # strongest correlation reported
+    return r.splitlines()[0]
+check("inspect_data: shape, types, dates recognised, correlations", _ds_inspect)
+def _ds_chart():
+    r = ds.chart_data(str(_csv), y="revenue", x="City", kind="bar", show=False)
+    png = Path(r.split("Chart saved as ", 1)[1].split(".png", 1)[0] + ".png")
+    assert png.is_file() and "2 values" in r, r
+    png.unlink()
+    return r[-70:]
+check("chart_data: grouped bar chart saved (column name forgiving case)", _ds_chart)
+def _ds_regress():
+    r = ds.quick_model(str(_csv), target="revenue", features="units, price, city")
+    assert "regression" in r and "R squared" in r and "Columns that matter most: units" in r, r
+    return r.splitlines()[1]
+check("quick_model: regression with a baseline and what matters", _ds_regress)
+def _ds_classify():
+    r = ds.quick_model(str(_csv), target="churned")
+    assert "classification" in r and "accuracy" in r and "id (an ID" in r, r
+    return r.splitlines()[1]
+check("quick_model: classification, ID column left out", _ds_classify)
+check("data tools: an unknown column lists the real ones", lambda: _assert(
+    "Columns: day, id" in ds.chart_data(str(_csv), y="profit", show=False), "no column list"))
+check("data tools refuse forbidden paths", lambda: _assert(
+    "rows," not in ds.inspect_data("~/.ssh/known_hosts"), "read .ssh"))
+_shutil.rmtree(_docdir, ignore_errors=True)
+
+print("\n=== Phase 3: search and research papers (fake network) ===")
+import skills.web as web
+class _Resp:
+    def __init__(self, data=None, status=200, content=b""):
+        self.data, self.status_code, self.content = data, status, content
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+    def json(self):
+        return self.data
+class _FakeSession:
+    def __init__(self, routes):
+        self.routes, self.seen = routes, []
+    def _go(self, url, **kw):
+        self.seen.append((url, kw))
+        for key, resp in self.routes.items():
+            if key in url:
+                if isinstance(resp, Exception):
+                    raise resp
+                return resp
+        raise RuntimeError("no route")
+    def get(self, url, **kw):
+        return self._go(url, **kw)
+    def post(self, url, **kw):
+        return self._go(url, **kw)
+def _no_ddgs():
+    raise RuntimeError("ddgs offline")
+def _with_search(routes, keys, fn):
+    saved = web._session, web._ddgs
+    web._session, web._ddgs = _FakeSession(routes), _no_ddgs
+    web._cfg.secret = lambda k: keys.get(k, "")
+    try:
+        return fn(web._session)
+    finally:
+        web._session, web._ddgs = saved
+        web._cfg.__dict__.pop("secret", None)
+_TAVILY = {"api.tavily.com": _Resp({"results": [{"title": "T1", "content": "body", "url": "u1"}]})}
+_WIKI = {"wikipedia.org": _Resp({"query": {"search": [{"title": "Disc brake",
+                                                       "snippet": "<span>disc</span> brake"}]}})}
+def _search_keyed(sess):
+    out = web.web_search("brakes", 3)
+    assert out == "T1\nbody\nu1" and web.last_service == "tavily", out
+    assert len(sess.seen) == 1 and sess.seen[0][1]["headers"]["Authorization"] == "Bearer k", sess.seen
+    return out.replace("\n", " | ")
+check("search: a keyed service first", lambda: _with_search(_TAVILY, {"TAVILY_API_KEY": "k"}, _search_keyed))
+def _search_fallback(sess):
+    out = web.web_search("disc brake", 3)
+    assert out.endswith("Disc brake\ndisc brake\nhttps://en.wikipedia.org/wiki/Disc_brake"), out
+    assert out.startswith("[Only Wikipedia answered") and "nothing live" in out, out
+    assert [u for u, _ in sess.seen] == ["https://en.wikipedia.org/w/api.php"], sess.seen
+    return out.replace("\n", " | ")
+check("search: no keys -> keyed services skipped, ddgs fails, Wikipedia answers",
+      lambda: _with_search(_WIKI, {}, _search_fallback))
+def _search_nothing(sess):
+    out = web.web_search("x", 3)
+    assert out.startswith("Nothing found for 'x'") and "ddgs offline" in out and "TAVILY_API_KEY" in out, out
+    return out[:90]
+check("search: when everything fails it says why",
+      lambda: _with_search({"wikipedia.org": RuntimeError("down")}, {}, _search_nothing))
+def _news(sess):
+    web.get_news("AI", 2)
+    assert sess.seen[0][1]["json"]["topic"] == "news", sess.seen[0]
+    return "topic=news"
+check("news: asks the search service for news", lambda: _with_search(_TAVILY, {"TAVILY_API_KEY": "k"}, _news))
+_OPENALEX = {"api.openalex.org": _Resp({"results": [{
+    "title": "Agents", "publication_date": "2026-05-01",
+    "authorships": [{"author": {"display_name": "A. Author"}}],
+    "abstract_inverted_index": {"Tools": [0], "help": [1], "agents": [2]},
+    "primary_location": {"landing_page_url": "https://x", "source": {"display_name": "arXiv"}}}]})}
+def _papers(sess):
+    out = web.search_papers("agents", 1)
+    assert out == "Agents (2026-05-01), A. Author, arXiv\nTools help agents\nhttps://x", out
+    return out.replace("\n", " | ")
+check("papers: OpenAlex, abstract rebuilt from its word index", lambda: _with_search(_OPENALEX, {}, _papers))
+_ARXIV_XML = (b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Paper X</title>'
+              b'<published>2026-01-02T00:00:00Z</published><author><name>B</name></author>'
+              b'<summary>Sum</summary><id>http://arxiv.org/abs/1</id></entry></feed>')
+def _papers_fallback(sess):
+    out = web.search_papers("x", 1)
+    assert out.startswith("Paper X (2026-01-02), B, arXiv\nSum"), out
+    return out.replace("\n", " | ")
+check("papers: arXiv when OpenAlex fails", lambda: _with_search(
+    {"api.openalex.org": RuntimeError("down"), "arxiv.org": _Resp(content=_ARXIV_XML)}, {}, _papers_fallback))
+def _papers_bench(sess):
+    out = web.search_papers("x", 1)
+    assert out.startswith("No papers found") and web._arxiv_off_until > time.monotonic(), out
+    web._arxiv_off_until = 0.0
+    return out[:80]
+check("papers: arXiv refusing (403) is skipped for a while", lambda: _with_search(
+    {"api.openalex.org": RuntimeError("down"), "arxiv.org": _Resp(status=403)}, {}, _papers_bench))
+
+print("\n=== Phase 3: solve_carefully (fake stronger model) ===")
+import skills.reasoning as rsn
+from skills.registry import SpokenAnswer
+from core import gemini as _gemini
+class _P:
+    def __init__(self, text, thought=False):
+        self.text, self.thought = text, thought
+class _Chunk:
+    def __init__(self, *parts):
+        self.candidates = [types.SimpleNamespace(content=types.SimpleNamespace(parts=list(parts)))]
+class _FakeReasoner:
+    def __init__(self, chunks=(), error=None):
+        self.chunks, self.error, self.calls = list(chunks), error, []
+    def stream(self, contents, config, models=None):
+        self.calls.append((contents, config, models))
+        if self.error:
+            raise self.error
+        for c in self.chunks:
+            yield c, "fake-strong"
+class _ToolReg:
+    """What the brain hands a tool during a turn."""
+    def __init__(self, streaming=True, cancel_after=None):
+        self.cfg, self.heard, self.streaming, self.cancel_after = cfg, [], streaming, cancel_after
+    def speak(self, text):
+        if not self.streaming:
+            return False
+        self.heard.append(text)
+        return True
+    def cancelled(self):
+        return self.cancel_after is not None and len(self.heard) >= self.cancel_after
+def _solve_spoken():
+    r = _ToolReg()
+    llm = _FakeReasoner([_Chunk(_P("weighing it up", thought=True)),
+                         _Chunk(_P("There are **1,255** ways.")), _Chunk(_P(" Use $f(n)$."))])
+    out = rsn.solve_carefully(r, "tile a 2x10 board", llm=llm)
+    assert isinstance(out, SpokenAnswer) and out.spoken, out
+    assert out == "There are 1,255 ways. Use f(n).", out
+    assert "".join(r.heard) == out and llm.calls[0][2] == cfg.get("assistant.reasoning_models"), r.heard
+    return out
+check("solve_carefully: streamed to the voice, thoughts skipped, symbols removed", _solve_spoken)
+def _solve_text_mode():
+    out = rsn.solve_carefully(_ToolReg(streaming=False), "q", llm=_FakeReasoner([_Chunk(_P("Forty-two."))]))
+    assert isinstance(out, SpokenAnswer) and not out.spoken and out == "Forty-two.", out
+    return out
+check("solve_carefully: no stream (text mode) -> marked unspoken, the brain says it", _solve_text_mode)
+def _solve_written():
+    out = rsn.solve_carefully(_ToolReg(), "q", speak_answer=False,
+                              llm=_FakeReasoner([_Chunk(_P("$$x^2$$ worked."))]))
+    assert type(out) is str and "$$x^2$$" in out, out
+    return out
+check("solve_carefully: speak_answer false -> full working returned, not spoken", _solve_written)
+check("solve_carefully: all reasoning models busy -> the main model is told", lambda: _assert(
+    rsn.solve_carefully(_ToolReg(), "q", llm=_FakeReasoner(error=_gemini.AllModelsBusy(
+        [("m", RuntimeError("503"))]))).startswith("NOT SOLVED"), "no fallback note"))
+def _solve_cut():
+    r = _ToolReg(cancel_after=1)
+    out = rsn.solve_carefully(r, "q", llm=_FakeReasoner([_Chunk(_P("Part one.")), _Chunk(_P(" Part two."))]))
+    assert out == "Part one.", out
+    return out
+check("solve_carefully: stops when the user cuts in", _solve_cut)
+
+class _APIError(Exception):
+    def __init__(self, code, status):
+        super().__init__(f"{code} {status}")
+        self.code, self.status = code, status
+def _labels():
+    ssl_err = Exception("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+                        "self-signed certificate in certificate chain (_ssl.c:1032)")
+    got = [_gemini.error_label(ssl_err), _gemini.error_label(TimeoutError("The read operation timed out")),
+           _gemini.error_label(_APIError(503, "UNAVAILABLE"))]
+    assert got == ["certificate check failed", "timed out", "503 UNAVAILABLE"], got
+    return got
+check("error labels: a certificate failure isn't '[SSL' or 'busy'", _labels)
+
 print("\n=== brain wiring (no API call) ===")
 b = brain_mod.Brain(cfg, reg, mem, confirm_fn=lambda n, p: False)
+reg.add("_spoken_test", "Test tool whose answer was already spoken.",
+        {"type": "object", "properties": {}, "required": []},
+        lambda: SpokenAnswer("Heard it.", True))
+check("_run_tool keeps the spoken-answer marker", lambda: _assert(
+    isinstance(b._run_tool("_spoken_test", {}), SpokenAnswer), "marker lost"))
+check("no way to ask (no confirm_fn) means gated tools never run", lambda: _assert(
+    brain_mod.Brain(cfg, reg, mem)._run_tool(
+        "run_python", {"code": "print('ran')", "purpose": "test"}).startswith("NOT DONE"),
+    "run_python ran unasked"))
 sp = b.system_prompt()
 assert cfg.user_name in sp and "chai" in sp.lower(), "profile not injected"
 print(f"  PASS  system prompt built, {len(sp)} chars, memory injected")

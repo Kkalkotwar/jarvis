@@ -25,9 +25,25 @@ from pathlib import Path
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")  # no pygame banner
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+# Check secure connections against the operating system's certificates, not
+# Python's own list. This laptop's security software (Forcepoint One
+# Endpoint) inspects some connections with its own certificate, which
+# Windows trusts and Python's list doesn't, so now and then a request failed
+# "certificate verify failed: self-signed certificate in certificate chain"
+# (seen on the main Gemini model, 2 Dec 2026), and one such failure benched
+# it for five minutes. Verification is unchanged, only the list differs;
+# handshakes measured the same. Before any import that sets up a connection
+# (edge-tts builds its SSL context when it's imported).
+try:
+    import truststore
+    truststore.inject_into_ssl()
+    SYSTEM_CERTIFICATES = True
+except Exception:                       # not installed, or Python < 3.10
+    SYSTEM_CERTIFICATES = False
+
 from core.brain import Brain          # noqa: E402
 from core.config import Config        # noqa: E402
-from core.consent import describe_action, parse_yes_no  # noqa: E402
+from core.consent import describe_action, parse_yes_no, wants_no_more_questions  # noqa: E402
 from core.speech_stream import SentenceSplitter  # noqa: E402
 from core.memory import Memory        # noqa: E402
 from skills.registry import Registry  # noqa: E402
@@ -80,9 +96,16 @@ SIGN_OFFS = {"bye", "bye bye", "that's all", "thats all", "that is all", "that's
 _AROUND_SIGN_OFF = {"ok", "okay", "so", "alright", "well", "then", "thanks"}
 
 # Said the instant a reply has to wait for a tool (the tool, then another
-# model call: seconds of silence otherwise). Rendered once at start-up, so
-# they play with no delay. voice.acknowledge_tools: false turns them off.
-ACKS = ("One moment, {addr}.", "On it, {addr}.", "Just a second, {addr}.")
+# model call: seconds of silence otherwise). Rendered ahead of time, so they
+# play with no delay: English at start-up, Hindi or Marathi in the background
+# the first time replies are in it (an English "One moment" before a Hindi
+# answer is the language mixing users notice). voice.acknowledge_tools:
+# false turns them off.
+ACKS = {
+    "english": ("One moment, {addr}.", "On it, {addr}.", "Just a second, {addr}."),
+    "hindi": ("एक पल, {addr}।", "अभी करता हूँ, {addr}।", "बस एक सेकंड, {addr}।"),
+    "marathi": ("एक क्षण, {addr}.", "लगेच करतो, {addr}.", "एक सेकंद, {addr}."),
+}
 
 
 def _plain(text: str) -> str:
@@ -137,7 +160,8 @@ class Jarvis:
         self.speaker = None
         self.ears = None
         self.speech = None      # SpeechQueue: streamed replies, sentence by sentence
-        self._acks: list[tuple[str, Path]] = []   # (text, rendered file), see ACKS
+        self._acks: dict[str, list[tuple[str, Path]]] = {}   # language -> (text, file), ACKS
+        self._acks_started: set[str] = set()
         self._ack_count = 0
         self._first_line = True     # next spoken sentence starts a new "Jarvis:" line
         self._acked = False         # this turn opened with an acknowledgement
@@ -164,12 +188,16 @@ class Jarvis:
 
         self.brain = Brain(self.cfg, self.registry, self.memory,
                            confirm_fn=self.confirm)
+        if self.speaker:
+            # Devanagari is read in the voice of the language replies are in.
+            self.speaker.language_source = lambda: self.brain.language
         self.running = True
         # Held while a conversational turn is in progress (listening,
         # thinking, replying). Background announcers — reminders, finished
         # Claude jobs — take it too, so they wait for a gap instead of
         # talking over JARVIS or into the open microphone.
         self._turn_lock = threading.Lock()
+        self._approved: set[str] = set()    # "yes for everything" this session (confirm)
 
     # ------------------------------------------------------------------
     def say(self, text: str) -> None:
@@ -202,14 +230,28 @@ class Jarvis:
                 return
             time.sleep(0.05)
 
+    # Steps a "yes for everything" covers for the rest of the session.
+    # Deleting is never among them: it can't be undone.
+    BLANKET_OK = {"run_python": "running Python scripts", "run_shell": "terminal commands",
+                  "claude_edit_project": "letting Claude change project files"}
+
     def confirm(self, tool_name: str, args: dict) -> bool:
         """Asked before anything destructive. Says what will happen, and
         needs a clear yes. An unclear answer gets asked once more, then
-        counts as no, said out loud so a cancelled step is never a surprise."""
+        counts as no, said out loud so a cancelled step is never a surprise.
+        "Yes for everything" / "don't ask me every time" approves that kind
+        of step until JARVIS restarts (never deleting)."""
         action = describe_action(tool_name, args)
+        if tool_name in self._approved:
+            print(f"  [confirm] {action}: approved for this session")
+            return True
         if self.text_mode or not self.ears:
             print(f"\n  [confirm] {action}\n            {json.dumps(args)[:200]}")
-            return bool(parse_yes_no(input("  Proceed? (y/n): ")))
+            reply = input("  Proceed? (y/n): ")
+            answer = bool(parse_yes_no(reply))
+            if answer:
+                self._maybe_stop_asking(tool_name, reply)
+            return answer
         if self.speech:
             self.speech.wait_idle()     # let the streamed sentences finish first
         self._confirming.set()
@@ -221,11 +263,23 @@ class Jarvis:
                 print(f"  [you] {reply}")
                 answer = parse_yes_no(reply)
                 if answer is not None:
+                    if answer:
+                        self._maybe_stop_asking(tool_name, reply)
                     return answer
             self.say("I didn't catch a yes, so I'll leave it.")
             return False
         finally:
             self._confirming.clear()
+
+    def _maybe_stop_asking(self, tool_name: str, reply: str) -> None:
+        if not wants_no_more_questions(reply):
+            return
+        if tool_name in self.BLANKET_OK:
+            self._approved.add(tool_name)
+            self.say(f"Understood. I won't ask about {self.BLANKET_OK[tool_name]} again "
+                     f"until I restart.")
+        else:
+            self.say("I'll still ask each time before deleting anything.")
 
     def _interrupt_requested(self) -> bool:
         """Did the user try to cut in? A key in push mode, a voice otherwise."""
@@ -291,7 +345,8 @@ class Jarvis:
         """Subtitles: each sentence is printed the moment JARVIS starts
         saying it, so the text keeps pace with the voice instead of the
         whole reply appearing after it's been spoken."""
-        if self._answer_at is None and text not in {t for t, _ in self._acks}:
+        acks = {t for ready in self._acks.values() for t, _ in ready}
+        if self._answer_at is None and text not in acks:
             self._answer_at = time.perf_counter()
         name = self.cfg.assistant_name
         lead = f"  {name}: " if self._first_line else " " * (len(name) + 4)
@@ -299,19 +354,25 @@ class Jarvis:
         # One write (other threads print too; see the [tool] line in brain.py).
         print(f"{lead}{text}\n", end="", flush=True)
 
-    def _prepare_acks(self) -> None:
-        """Render the acknowledgements once, in the background at start-up."""
-        if not self.speech or not self.cfg.get("voice.acknowledge_tools", True):
+    def _prepare_acks(self, language: str = "english") -> None:
+        """Render one language's acknowledgements, once (a background thread)."""
+        if (not self.speech or not self.cfg.get("voice.acknowledge_tools", True)
+                or language in self._acks_started or language not in ACKS):
             return
+        self._acks_started.add(language)
+        addr = self.cfg.address_as
+        if language != "english":       # Devanagari: "Boss" is बॉस (PERSONA)
+            addr = str(self.cfg.get("user.address_as_devanagari", "")
+                       or ("बॉस" if addr.lower() == "boss" else ""))
         ready = []
-        for i, phrase in enumerate(ACKS):
-            text = phrase.format(addr=self.cfg.address_as)
-            base = Path(tempfile.gettempdir()) / f"jarvis_ack_{os.getpid()}_{i}"
+        for i, phrase in enumerate(ACKS[language]):
+            text = phrase.format(addr=addr) if addr else re.sub(r",\s*\{addr\}", "", phrase)
+            base = Path(tempfile.gettempdir()) / f"jarvis_ack_{os.getpid()}_{language}_{i}"
             try:
                 ready.append((text, self.speaker.render(text, base)))
             except Exception:
                 pass                    # no acknowledgements, nothing else lost
-        self._acks = ready
+        self._acks[language] = ready
 
     def _think_and_speak(self, text: str) -> str:
         """Phase 2: speak the reply sentence by sentence while it's still
@@ -338,10 +399,15 @@ class Jarvis:
             # A tool call before anything's been said means seconds of
             # silence (the tool, then another model call): fill it now.
             # Not before a confirmation question, which comes straight away.
-            if (self._acked or spoken or not self._acks
+            acks = self._acks.get(self.brain.language)
+            if not acks and self.brain.language not in self._acks_started:
+                # First tool call in this language: ready for the next one.
+                threading.Thread(target=self._prepare_acks, args=(self.brain.language,),
+                                 daemon=True, name="acks").start()
+            if (self._acked or spoken or not acks
                     or self.cfg.needs_confirmation(name)):
                 return
-            ack_text, path = self._acks[self._ack_count % len(self._acks)]
+            ack_text, path = acks[self._ack_count % len(acks)]
             self._ack_count += 1
             self._acked = self.speech.say(ack_text, audio=path, keep=True)
 
@@ -393,7 +459,8 @@ class Jarvis:
         first = self.speech.first_audio if self.speech else None
         parts = []
         if stopped is not None and heard_at is not None and started is not None:
-            bits = [f"heard you {heard_at - stopped:.1f}s"]
+            bits = [f"heard you {heard_at - stopped:.1f}s"
+                    + (" (waited: sounded unfinished)" if heard.get("held") else "")]
             if first is not None:
                 bits.append(f"first word {started + first - stopped:.1f}s")
             if self._acked and self._answer_at is not None:
@@ -459,6 +526,24 @@ class Jarvis:
             self.brain.add_note(f"Claude job #{job['id']} '{job['name']}' "
                                 f"failed: {job['result']}")
             self.say(f"{addr}, the {name} job didn't work out. {job['result']}")
+
+    def background_watcher(self) -> None:
+        """Background thread — announces work that finished after the turn
+        that started it (a document the stronger model drafted), between
+        turns, never over a reply."""
+        from core import background
+        while self.running:
+            try:
+                for item in background.pop_finished():
+                    with self._turn_lock:
+                        self.announce_background(item)
+            except Exception as e:
+                print(f"  [background] {e}")
+            time.sleep(2)
+
+    def announce_background(self, item: dict) -> None:
+        self.brain.add_note(item["note"])
+        self.say(f"{self.cfg.address_as}, {item['spoken']}")
 
     # ------------------------------------------------------------------
     def handle(self, text: str) -> str:
@@ -564,6 +649,7 @@ class Jarvis:
     def start(self) -> None:
         print(BANNER)
         threading.Thread(target=self.reminder_watcher, daemon=True).start()
+        threading.Thread(target=self.background_watcher, daemon=True).start()
         if "claude_code" in self.registry.loaded:
             threading.Thread(target=self.claude_job_watcher, daemon=True).start()
         try:
@@ -577,7 +663,7 @@ class Jarvis:
                 self.ears.close()
             if self.speaker:
                 self.speaker.close()
-            for _text, path in self._acks:
+            for _text, path in [item for ready in self._acks.values() for item in ready]:
                 try:
                     path.unlink(missing_ok=True)
                 except Exception:
@@ -598,8 +684,16 @@ def _check_gemini(cfg: Config) -> bool:
     from core import gemini
 
     llm = gemini.Gemini(cfg)
+    main_chain = cfg.models
+    reasoning_all = list(cfg.get("assistant.reasoning_models") or [])
+    reasoning_only = [m for m in reasoning_all if m not in main_chain]
+    models = main_chain + reasoning_only
+    # Each model with the thinking level JARVIS uses it with: the 3.7 and 3.8
+    # flash models reject "minimal" (400) but are only used at "low".
+    deep = str(cfg.get("assistant.reasoning_thinking", "low")).upper()
 
     def ping(model):
+        level = "MINIMAL" if model in main_chain else deep
         t0 = time.monotonic()
         try:
             llm.client.models.generate_content(
@@ -608,42 +702,111 @@ def _check_gemini(cfg: Config) -> bool:
                     automatic_function_calling=types.AutomaticFunctionCallingConfig(
                         disable=True),
                     thinking_config=types.ThinkingConfig(
-                        thinking_level=types.ThinkingLevel.MINIMAL)))
+                        thinking_level=getattr(types.ThinkingLevel, level,
+                                               types.ThinkingLevel.LOW))))
             return model, None, time.monotonic() - t0
         except Exception as e:
             return model, e, time.monotonic() - t0
 
-    models = cfg.models
     with ThreadPoolExecutor(max_workers=len(models)) as pool:
         results = list(pool.map(ping, models))
 
     for i, (model, err, secs) in enumerate(results):
-        role = "main" if i == 0 else "backup"
+        if model not in main_chain:
+            role = "hard problems and documents"
+        else:
+            role = "main" if i == 0 else "backup"
+            if model in reasoning_all:
+                role += "; also hard problems and documents"
         if err is None:
             print(f"    ok    {model:26s} answering in {secs:.1f}s ({role})")
             continue
         code = gemini.status_of(err)
+        label = gemini.error_label(err)
         if "api key" in str(err).lower() or code in (401, 403):
             print(f"    MISSING Google rejected GEMINI_API_KEY: {gemini.short_error(err)}")
             return False
         if code == 404:
             print(f"    note  {model:26s} isn't offered to your key any more. "
                   f"Swap it for another in config.yaml.")
+        elif "certificate" in label or "secure connection" in label:
+            print(f"    note  {model:26s} the connection failed ({label}), not the model: "
+                  f"security software inspecting it? See the truststore line above.")
+        elif code == 429:
+            print(f"    note  {model:26s} over its free-tier rate limit right now (429). "
+                  f"JARVIS skips it until it recovers.")
         elif gemini.is_transient(err):
-            print(f"    note  {model:26s} busy right now "
-                  f"({gemini.short_error(err).split(':')[0]}). "
+            print(f"    note  {model:26s} busy right now ({label}). "
                   f"JARVIS skips it until it recovers.")
         else:
             print(f"    note  {model:26s} {gemini.short_error(err)}")
 
-    if not any(err is None for _, err, _ in results):
+    answered = {m for m, err, _ in results if err is None}
+    if not answered & set(main_chain):
         print("    MISSING no Gemini model answered. Check the internet "
               "connection, or Google may be overloaded: try again in a few minutes.")
         return False
-    if len(models) == 1:
+    if reasoning_all and not answered & set(reasoning_all):
+        print("    note  none of assistant.reasoning_models answered right now: hard "
+              "problems and long documents will wait for them or fail over.")
+    if len(main_chain) == 1:
         print("    note  no assistant.fallback_models set: if this one model "
               "gets busy, JARVIS can't answer at all.")
     return True
+
+
+def _check_work_tools(cfg: Config) -> None:
+    """Documents, data science and search: the packages, Office's equation
+    converter, and which search service actually answers (live)."""
+    import time
+
+    if cfg.skill_enabled("documents"):
+        for mod, why in (("docx", "Word documents (python-docx)"),
+                         ("latex2mathml", "equations in documents")):
+            try:
+                __import__(mod)
+                print(f"    ok    {mod:18s} ({why})")
+            except Exception:
+                print(f"    MISSING {mod:16s} ({why})  ->  pip install -r requirements.txt")
+        try:
+            __import__("scipy")
+            print(f"    ok    {'scipy':18s} (computed figures: topology optimisation, stress, heat)")
+        except Exception:
+            print("    MISSING scipy            (computed figures)  ->  pip install -r requirements.txt")
+        from skills.documents import equation_converter
+        if equation_converter() is not None:
+            print("    ok    equations become editable Word equations (Office's converter found)")
+        else:
+            print("    note  Office's equation converter (MML2OMML.XSL) wasn't found: "
+                  "equations go into documents as pictures.")
+    if cfg.skill_enabled("data_science"):
+        for mod, why in (("pandas", "reading data"), ("openpyxl", "Excel files"),
+                         ("sklearn", "quick models"), ("matplotlib", "charts")):
+            try:
+                __import__(mod)
+                print(f"    ok    {mod:18s} ({why})")
+            except Exception:
+                print(f"    MISSING {mod:16s} ({why})  ->  pip install -r requirements.txt")
+    if cfg.skill_enabled("web"):
+        from skills import web
+        services = web.search_services()
+        keyed = [s for s in services if s in ("tavily", "brave", "serper")]
+        if not keyed:
+            print("    note  no search key: web search tries ddgs (from this network it "
+                  "mostly finds nothing, 4-10 s), then Wikipedia. A free key fixes it: "
+                  "TAVILY_API_KEY in .env (tavily.com).")
+        started = time.monotonic()
+        out = web.web_search("weather forecast", 2)
+        took = time.monotonic() - started
+        if out.startswith("Nothing found"):
+            print(f"    note  web search found nothing ({took:.1f}s): {out[:150]}")
+        else:
+            print(f"    ok    web search answered by {web.last_service} in {took:.1f}s")
+        started = time.monotonic()
+        out = web.search_papers("machine learning", 1)
+        took = time.monotonic() - started
+        print(f"    ok    research papers answering in {took:.1f}s" if not out.startswith("No papers")
+              else f"    note  research paper search failed: {out[:150]}")
 
 
 def _check_voice(cfg: Config) -> None:
@@ -678,6 +841,30 @@ def _check_voice(cfg: Config) -> None:
                   f"opens its own.")
         else:
             print(f"    ok    voice output: {speaker.last_route}")
+        if out.suffix != ".wav":
+            # Windows has no Hindi or Marathi voice to fall back on, so these
+            # are silent whenever Microsoft's don't answer.
+            for language, sample in (("hindi", "जी बॉस, मैं तैयार हूँ।"),
+                                     ("marathi", "होय बॉस, मी तयार आहे.")):
+                speaker.language_source = lambda lang=language: lang
+                first = speaker.voices[language]
+                t0 = time.perf_counter()
+                try:
+                    speaker.render(sample, base).unlink(missing_ok=True)
+                except Exception:
+                    speaker.last_route = None
+                secs = time.perf_counter() - t0
+                if speaker.last_route in ("live", "edge") and speaker.last_voice == first:
+                    print(f"    ok    {language.title()} voice: {first}, {secs:.1f}s")
+                elif speaker.last_route in ("live", "edge"):
+                    print(f"    note  {language.title()} voice {first} didn't answer; its "
+                          f"backup {speaker.last_voice} did ({secs:.1f}s), and stands in "
+                          f"for it until it answers again.")
+                else:
+                    print(f"    note  no Microsoft voice for {language.title()} answered just "
+                          f"now; replies in it will be on screen only (Windows has no voice "
+                          f"for it).")
+            speaker.language_source = None
     except Exception as e:
         print(f"    note  no voice available ({e}); replies will only be printed.")
     finally:
@@ -800,6 +987,12 @@ def preflight() -> None:
                 print("            macOS:   brew install portaudio")
                 print("            Linux:   sudo apt install portaudio19-dev")
 
+    if SYSTEM_CERTIFICATES:
+        print(f"    ok    {'truststore':18s} (secure connections use this computer's certificates)")
+    else:
+        print("    note  truststore isn't installed: if company security software inspects "
+              "connections, some will fail their certificate check. pip install truststore")
+
     print("\n  Checking configuration...")
     cfg = Config()
 
@@ -825,6 +1018,12 @@ def preflight() -> None:
     if cfg.skill_enabled("claude_code"):
         print("\n  Checking Claude Code (big builds, on your Claude plan)...")
         _check_claude_code(cfg)
+
+    print("\n  Checking work tools (documents, data, search)...")
+    try:
+        _check_work_tools(cfg)
+    except Exception as e:
+        print(f"    note  couldn't finish the work-tools check: {e}")
 
     print("\n  Checking audio devices...")
     try:
@@ -880,6 +1079,12 @@ def main() -> None:
                         float(j.cfg.get("claude_code.timeout_minutes", 20)) * 60 + 30)
                     for job in claude_code.pop_finished():
                         j.announce_job(job)
+            from core import background
+            if background.running():
+                print("  [background] waiting for the document to finish...")
+                background.wait(300)
+            for item in background.pop_finished():
+                j.announce_background(item)
         else:
             j.start()
         # Let the process exit — close the hidden placeholder and any

@@ -92,9 +92,10 @@ class Memory:
         self.conn.commit()
         return f"Removed {cur.rowcount} item(s)."
 
-    def profile_block(self, limit: int = 60) -> str:
-        """A compact digest injected into every system prompt."""
-        rows = self.recall(limit=limit)
+    def profile_block(self, limit: int = 60, skip=None) -> str:
+        """A compact digest injected into every system prompt. `skip(fact)`
+        leaves out facts something else decides (which language to speak)."""
+        rows = [r for r in self.recall(limit=limit) if not (skip and skip(r["fact"]))]
         if not rows:
             return "(nothing recorded yet)"
         grouped: dict[str, list[str]] = {}

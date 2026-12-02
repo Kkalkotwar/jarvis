@@ -6,6 +6,8 @@ user:
   name: "Kunal Kalkotwar"
   # How JARVIS addresses you. In the films it's "sir".
   address_as: "Boss"
+  # The same in Devanagari, for replies in Hindi or Marathi.
+  address_as_devanagari: "बॉस"
   timezone: "Asia/Kolkata"
   # Your city, e.g. "Mumbai, India". Used for "what's the weather" when you
   # don't name a place. Blank = detected from your internet connection,
@@ -37,9 +39,33 @@ assistant:
   # Image generation (generate_image). Needs billing enabled on your AI
   # Studio project — the free tier returns 429 quota errors for these.
   image_model: "gemini-3.1-flash-image"
-  max_tokens: 1600
+  # Longest single reply, in tokens (about 0.75 words each). Spoken replies
+  # stay short anyway (the persona asks for one or two sentences); the room
+  # is for a document's text written into a tool call. A cap costs no time.
+  max_tokens: 4096
+  # Hard problems (solve_carefully) and long documents go to these stronger
+  # models instead, in order, failing over like fallback_models. Measured
+  # 2 Dec 2026: gemini-3-flash-preview with "low" thinking got every test
+  # problem right, first words in 4.4 to 13.6 s; the main model answers in
+  # under a second but got the hardest one wrong. The pro models answer 429
+  # on the free tier: add one here (first) once billing is on.
+  reasoning_models:
+    - "gemini-3-flash-preview"
+    - "gemini-3.5-flash"
+    - "gemini-3.8-flash"
+    - "gemini-3.7-flash"
+    - "gemini-3.6-flash"
+  # low | medium | high. On the hardest test problem: 13.6 s, 33.7 s and
+  # 55.2 s to the first words, all right. Raise it only if answers go wrong.
+  reasoning_thinking: "low"
+  # Longest wait for one such answer (thinking included) before failing over.
+  reasoning_timeout_seconds: 90
   # How many past turns to keep in working memory.
   context_turns: 12
+  # The language replies start in: english | hindi | marathi. Say "speak in
+  # Hindi" (or Marathi, or English) to switch; it holds until you switch
+  # again or restart. Decided in code (core/language.py), not by the model.
+  reply_language: "english"
 
 voice:
   enabled: true
@@ -57,6 +83,15 @@ voice:
   # Devanagari and read by these voices; the English one can't read it.
   tts_voice_hindi: "hi-IN-MadhurNeural"
   tts_voice_marathi: "mr-IN-ManoharNeural"
+  # When a voice doesn't answer, the sentence goes straight to the next of
+  # these, and that voice rests for 5 minutes (longer if it keeps failing).
+  # 2 Dec 2026: Madhur failed 8 of 24 Hindi sentences (Microsoft closing the
+  # connection after ~3 s, whatever the speed and pitch); Brian (multilingual,
+  # male, reads Hindi and Marathi) and Swara (female) answered all 24.
+  tts_backup_voices:
+    english: ["en-GB-ThomasNeural"]
+    hindi: ["en-US-BrianMultilingualNeural", "hi-IN-SwaraNeural"]
+    marathi: ["en-US-BrianMultilingualNeural", "mr-IN-AarohiNeural"]
   # Keep one connection to Microsoft's voice open between sentences instead
   # of opening one per sentence. Measured here: 0.35-0.6 s a sentence,
   # against 0.9 s (recently used) to 3 s (idle a few seconds). false = the
@@ -103,22 +138,40 @@ voice:
     - "Gemini"
     - "generative design"
     - "brake caliper"
+    # 2 Dec 2026: "Hindi" was heard as "these herbs". On noisy, quiet and
+    # phone-quality test speech these cut base's word errors from 4.0% to
+    # 3.1% ("Maraji", "Muraki" -> "Marathi"), at no cost in time.
+    - "Hindi"
+    - "Marathi"
+    - "English"
 
-  # Stop recording after this many seconds of silence.
+  # A pause this long ends your request, once what you've said so far has
+  # been transcribed (about 1 to 1.5 s after you stop on this laptop) and
+  # sounds finished.
   silence_seconds: 1.0
+  # ...but if it sounds unfinished ("Can you do one thing?", "...add it to
+  # the...", a trailing "um", "Let's say ..."), JARVIS waits this long for
+  # you to go on. Finished requests don't wait any longer for it.
+  unfinished_silence_seconds: 3.0
   # Start transcribing after this much silence, while still waiting to be
   # sure you've finished (silence_seconds). If you carry on talking, that
   # attempt is dropped; if not, the text is ready about when the pause is
-  # confirmed. 0 = only transcribe after the pause.
+  # confirmed. It is also what tells a finished request from an unfinished
+  # one. 0 = only transcribe after the pause (and no longer wait).
   speculate_after_seconds: 0.25
-  # Longest single recording, however long you keep talking.
-  max_listen_seconds: 15
+  # Longest single request, however long you keep talking. Long spoken
+  # requirements with pauses to think run past 15 seconds.
+  max_listen_seconds: 60
   # After the wake word or ENTER, how long to wait for you to start talking.
   wait_for_speech_seconds: 5
   # Speech detection (Silero, runs locally): 0-1, how sure it must be that a
   # sound is a voice. Lower it if it misses quiet speech, raise it if
   # background noise keeps a recording going.
   vad_threshold: 0.5
+  # Once you're talking, this much is enough to count as still talking, so
+  # the quiet ends of words aren't taken for a pause. Silero's own rule is
+  # 0.15 below vad_threshold.
+  vad_keep_threshold: 0.35
 
 wake_word:
   # "openwakeword" = proper always-on wake word, fully local and free.
@@ -154,6 +207,26 @@ claude_code:
   # true  = it may also run shell commands (run tests, install packages).
   allow_shell: false
 
+documents:
+  # Where new Word documents go. Blank = your Documents folder.
+  folder: ""
+  # A4 or Letter.
+  page_size: "A4"
+  # Long documents are drafted in the background by assistant.reasoning_models.
+  # A rough length, given to the writer unless you ask for something else.
+  default_length: "about 1,500 to 2,500 words"
+  # Put "Draft written by Jarvis (model): check all values before use" under
+  # the title of drafted documents. A model wrote every number in them.
+  draft_note: true
+
+web:
+  # Search services, tried in order. tavily, brave and serper need a key in
+  # .env (TAVILY_API_KEY, BRAVE_API_KEY, SERPER_API_KEY) and are skipped
+  # without one. ddgs needs no key but scrapes result pages, and from this
+  # network it mostly finds nothing (4-10 s). wikipedia is the last resort:
+  # no key, about 1 s, encyclopaedia articles only.
+  search_order: ["tavily", "brave", "serper", "ddgs", "wikipedia"]
+
 safety:
   # JARVIS will ask out loud before doing anything on this list.
   confirm_before:
@@ -179,6 +252,9 @@ skills:
   knowledge: true
   reminders: true
   code: true
+  reasoning: true         # solve_carefully — hard maths/science, stronger model
+  documents: true         # Word documents: create, add to, read
+  data_science: true      # inspect, chart and model your CSV/Excel files
   visuals: true           # show_visual — 3D models, charts, generated UIs
   imagery: true           # generate_image — needs API billing enabled
   claude_code: true       # hand big builds to Claude Code (your Pro plan)

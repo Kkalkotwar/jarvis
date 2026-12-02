@@ -1,17 +1,24 @@
-"""The outside world: search, read pages, weather, news."""
+"""The outside world: search, research papers, read pages, weather, news."""
 
 from __future__ import annotations
 
 import json
+import re
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
 import requests
 
 from core.config import Config
-from skills.registry import integer, obj, s
+from skills.registry import boolean, integer, obj, s
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; JarvisAssistant/1.0)"}
+_cfg = Config()
+# One session, so each search service's connection stays open between
+# searches: through this network a fresh connection costs 0.5-2 s.
+_session = requests.Session()
+_session.headers.update(UA)
 
 # Weather comes from Open-Meteo (free, no key, run as a proper service), with
 # wttr.in as the backup. wttr.in alone was the source until it answered 500
@@ -45,19 +52,211 @@ def _ddgs():
         return DDGS
 
 
-def web_search(query: str, max_results: int = 6) -> str:
+# ---- search services, tried in web.search_order ---------------------------
+# Each returns a list of {title, body, url, date}, or None when it has no key
+# (skipped quietly). Measured 2 Dec 2026 from the office network: Tavily,
+# Brave and Serper all answer (a bad key came back in 1-2 s); ddgs found
+# nothing again; Wikipedia's API answered in ~1 s.
+def _tavily(query: str, n: int, news: bool):
+    key = _cfg.secret("TAVILY_API_KEY")
+    if not key:
+        return None
+    body = {"query": query, "max_results": n, "search_depth": "basic", "include_answer": False}
+    if news:
+        body.update(topic="news", days=7)
+    r = _session.post("https://api.tavily.com/search", json=body, timeout=12,
+                      headers={"Authorization": f"Bearer {key}"})
+    r.raise_for_status()
+    return [{"title": h.get("title", ""), "body": h.get("content", ""), "url": h.get("url", ""),
+             "date": h.get("published_date", "")} for h in r.json().get("results", [])]
+
+
+def _brave(query: str, n: int, news: bool):
+    key = _cfg.secret("BRAVE_API_KEY")
+    if not key:
+        return None
+    r = _session.get("https://api.search.brave.com/res/v1/" + ("news" if news else "web") + "/search",
+                     params={"q": query, "count": n}, timeout=12,
+                     headers={"X-Subscription-Token": key, "Accept": "application/json"})
+    r.raise_for_status()
+    d = r.json()
+    items = d.get("results", []) if news else d.get("web", {}).get("results", [])
+    return [{"title": h.get("title", ""), "body": h.get("description", ""), "url": h.get("url", ""),
+             "date": h.get("age", "")} for h in items]
+
+
+def _serper(query: str, n: int, news: bool):
+    key = _cfg.secret("SERPER_API_KEY")
+    if not key:
+        return None
+    r = _session.post("https://google.serper.dev/" + ("news" if news else "search"),
+                      json={"q": query, "num": n}, timeout=12, headers={"X-API-KEY": key})
+    r.raise_for_status()
+    d = r.json()
+    return [{"title": h.get("title", ""), "body": h.get("snippet", ""), "url": h.get("link", ""),
+             "date": h.get("date", "")} for h in d.get("news" if news else "organic", [])]
+
+
+def _ddg(query: str, n: int, news: bool):
+    DDGS = _ddgs()
     try:
-        DDGS = _ddgs()
-        with DDGS() as d:
-            hits = list(d.text(query, max_results=max_results))
-    except Exception as e:
-        return f"Search failed: {e}"
-    if not hits:
-        return f"Nothing found for '{query}'."
-    return "\n\n".join(
-        f"{h.get('title','')}\n{h.get('body','')}\n{h.get('href','')}"
-        for h in hits
-    )
+        client = DDGS(timeout=8)
+    except TypeError:                   # older versions take no timeout
+        client = DDGS()
+    with client as d:
+        hits = list(d.news(query, max_results=n) if news else d.text(query, max_results=n))
+    return [{"title": h.get("title", ""), "body": h.get("body", ""),
+             "url": h.get("href") or h.get("url", ""), "date": h.get("date", "")} for h in hits]
+
+
+def _wikipedia(query: str, n: int, news: bool):
+    if news:
+        return None                     # an encyclopaedia has no news
+    r = _session.get("https://en.wikipedia.org/w/api.php", timeout=10,
+                     params={"action": "query", "list": "search", "srsearch": query,
+                             "srlimit": n, "format": "json"})
+    r.raise_for_status()
+    return [{"title": h["title"], "body": re.sub(r"<[^>]+>", "", h.get("snippet", "")),
+             "url": "https://en.wikipedia.org/wiki/" + h["title"].replace(" ", "_"), "date": ""}
+            for h in r.json().get("query", {}).get("search", [])]
+
+
+_PROVIDERS = {"tavily": _tavily, "brave": _brave, "serper": _serper,
+              "ddgs": _ddg, "wikipedia": _wikipedia}
+DEFAULT_ORDER = ["tavily", "brave", "serper", "ddgs", "wikipedia"]
+last_service = ""           # which one answered the last search (--setup shows it)
+
+
+def search_services() -> list[str]:
+    """The services that will actually be tried, in order (for --setup)."""
+    keys = {"tavily": "TAVILY_API_KEY", "brave": "BRAVE_API_KEY", "serper": "SERPER_API_KEY"}
+    return [n for n in (_cfg.get("web.search_order") or DEFAULT_ORDER)
+            if n in _PROVIDERS and (n not in keys or _cfg.secret(keys[n]))]
+
+
+def _search(query: str, n: int, news: bool = False) -> str:
+    global last_service
+    problems = []
+    for name in _cfg.get("web.search_order") or DEFAULT_ORDER:
+        fn = _PROVIDERS.get(name)
+        if fn is None:
+            continue
+        try:
+            hits = fn(query, n, news)
+        except Exception as e:
+            problems.append(f"{name}: {str(e)[:100]}")
+            continue
+        if hits is None:
+            continue
+        if hits:
+            last_service = name
+            found = "\n\n".join(
+                f"{h['title']}" + (f" ({h['date']})" if h.get("date") else "")
+                + f"\n{h['body']}\n{h['url']}" for h in hits[:n])
+            if name == "wikipedia":
+                # Without this the model rephrased a share-price search four
+                # times (22 s), getting encyclopaedia articles every time.
+                found = ("[Only Wikipedia answered: general web search isn't working "
+                         "right now (no search key), so nothing live such as prices, "
+                         "scores or today's news. Searching again won't change that.]\n\n"
+                         + found)
+            return found
+        problems.append(f"{name}: nothing found")
+    return (f"Nothing found for '{query}'" + (f" ({'; '.join(problems)})" if problems else "")
+            + ". If this keeps happening, a search key in .env (TAVILY_API_KEY) fixes it.")
+
+
+def web_search(query: str, max_results: int = 6) -> str:
+    return _search(query, max_results)
+
+
+# ---- research papers --------------------------------------------------------
+# OpenAlex first: free, no key, ~1.5 s from here, and it covers arXiv's
+# preprints as well as journals and conferences (engineering research is
+# mostly the latter). arXiv's own API second: it answered once on 2 Dec 2026,
+# then returned 403 to everything from this network (it allows one request
+# every 3 s, and an office shares one address), so a refusal benches it.
+_arxiv_off_until = 0.0
+
+
+def _paper(title, date, authors, venue, abstract, link) -> str:
+    who = ", ".join(a for a in authors[:3] if a) + (" et al." if len(authors) > 3 else "")
+    abstract = " ".join((abstract or "").split())
+    return (f"{' '.join((title or '').split())} ({date or 'undated'})"
+            + (f", {who}" if who else "") + (f", {venue}" if venue else "")
+            + (f"\n{abstract[:500]}{'...' if len(abstract) > 500 else ''}" if abstract else "")
+            + f"\n{link}")
+
+
+def _openalex(query: str, n: int, newest: bool) -> list[str]:
+    from datetime import timedelta
+
+    params = {"search": query, "per-page": n,
+              "select": "id,title,publication_date,authorships,abstract_inverted_index,doi,primary_location"}
+    if newest:
+        # The most relevant from the last six months, then newest first.
+        # Sorting the whole match by date surfaced unrelated papers (the
+        # search matches loosely), and journals list issues months ahead,
+        # so without an end date "newest" meant 2027.
+        today = datetime.now()
+        params["filter"] = (f"from_publication_date:{today - timedelta(days=180):%Y-%m-%d},"
+                            f"to_publication_date:{today:%Y-%m-%d}")
+    r = _session.get("https://api.openalex.org/works", params=params, timeout=15)
+    r.raise_for_status()
+    works = r.json().get("results", [])
+    if newest:
+        works.sort(key=lambda w: w.get("publication_date") or "", reverse=True)
+    out = []
+    for w in works:
+        inverted = w.get("abstract_inverted_index") or {}
+        words = sorted((i, word) for word, places in inverted.items() for i in places)
+        loc = w.get("primary_location") or {}
+        out.append(_paper(w.get("title"), w.get("publication_date"),
+                          [(a.get("author") or {}).get("display_name", "")
+                           for a in w.get("authorships") or []],
+                          (loc.get("source") or {}).get("display_name", ""),
+                          " ".join(word for _, word in words),
+                          loc.get("landing_page_url") or w.get("doi") or w.get("id")))
+    return out
+
+
+def _arxiv(query: str, n: int, newest: bool) -> list[str]:
+    global _arxiv_off_until
+    import time as _time
+
+    if _time.monotonic() < _arxiv_off_until:
+        raise RuntimeError("refusing this network lately; skipped for now")
+    words = [w for w in query.split() if w]
+    r = _session.get("https://export.arxiv.org/api/query", timeout=15, params={
+        "search_query": " AND ".join(f"all:{w}" for w in words), "start": 0,
+        "max_results": n, "sortBy": "submittedDate" if newest else "relevance",
+        "sortOrder": "descending"})
+    if r.status_code in (403, 429, 503):
+        _arxiv_off_until = _time.monotonic() + 1800
+    r.raise_for_status()
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    return [_paper(e.findtext("a:title", "", ns), (e.findtext("a:published", "", ns) or "")[:10],
+                   [a.findtext("a:name", "", ns) for a in e.findall("a:author", ns)],
+                   "arXiv", e.findtext("a:summary", "", ns), e.findtext("a:id", "", ns))
+            for e in ET.fromstring(r.content).findall("a:entry", ns)]
+
+
+def search_papers(query: str, max_results: int = 5, newest_first: bool = False) -> str:
+    query = " ".join((query or "").split())
+    if not query:
+        return "Say what to search for."
+    n = max(1, min(int(max_results or 5), 15))
+    problems = []
+    for name, fn in (("OpenAlex", _openalex), ("arXiv", _arxiv)):
+        try:
+            found = fn(query, n, newest_first)
+        except Exception as e:
+            problems.append(f"{name}: {str(e)[:100]}")
+            continue
+        if found:
+            return "\n\n".join(found)
+        problems.append(f"{name}: nothing found")
+    return f"No papers found for '{query}' ({'; '.join(problems)})."
 
 
 def read_webpage(url: str, max_chars: int = 6000) -> str:
@@ -201,18 +400,10 @@ def _wttr(location: str) -> str:
 
 
 def get_news(topic: str = "top stories", max_results: int = 5) -> str:
-    try:
-        DDGS = _ddgs()
-        with DDGS() as d:
-            hits = list(d.news(topic, max_results=max_results))
-    except Exception:
+    out = _search((topic or "").strip() or "top stories", max_results, news=True)
+    if out.startswith("Nothing found"):
         return web_search(f"latest news {topic}", max_results)
-    if not hits:
-        return web_search(f"latest news {topic}", max_results)
-    return "\n\n".join(
-        f"{h.get('title','')} — {h.get('source','')}\n{h.get('body','')}"
-        for h in hits
-    )
+    return out
 
 
 def define_word(word: str) -> str:
@@ -244,11 +435,24 @@ def define_word(word: str) -> str:
 
 
 def register(reg) -> None:
-    reg.add("web_search", "Search the web. Use for anything current, factual or "
-            "outside your knowledge.",
+    reg.add("web_search", "Search the web for anything current (news, prices, "
+            "releases, recent events, live details) or that you don't reliably know. "
+            "Don't search for well-known facts you're sure of: answering directly is "
+            "seconds faster.",
             obj({"query": s("Search terms."),
                  "max_results": integer("How many results.")}, ["query"]),
             web_search)
+
+    reg.add("search_papers", "Search research papers (arXiv preprints, journals, "
+            "conferences): AI, machine learning, LLMs, agents, generative models, "
+            "engineering, physics, maths, statistics, computer science. Returns "
+            "titles, dates, authors, venue, abstracts and links. Use for 'latest "
+            "papers on X', 'research about Y', 'find the paper that...'.",
+            obj({"query": s("Topic keywords, e.g. the method or field."),
+                 "max_results": integer("How many papers (up to 15)."),
+                 "newest_first": boolean("Most recent first instead of most relevant.")},
+                ["query"]),
+            search_papers)
 
     reg.add("read_webpage", "Fetch a URL and return its readable text.",
             obj({"url": s("The page URL."),

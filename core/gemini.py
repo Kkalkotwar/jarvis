@@ -74,6 +74,24 @@ def short_error(exc: BaseException) -> str:
     return f"{head}: {msg[:140]}" if msg else head
 
 
+def error_label(exc: BaseException) -> str:
+    """A few words for logs and --setup: '503 UNAVAILABLE', 'timed out',
+    'certificate check failed'. Cutting short_error() at its first colon,
+    as before, turned an SSL error into '[SSL'."""
+    code = status_of(exc)
+    if code is not None:
+        return f"{code} {getattr(exc, 'status', '') or ''}".strip()
+    text = str(exc)
+    if "CERTIFICATE_VERIFY_FAILED" in text or "certificate verify failed" in text:
+        return "certificate check failed"
+    if "SSL" in text:
+        return "secure connection failed"
+    names = " ".join(c.__name__ for c in type(exc).__mro__).lower()
+    if "timeout" in names or "timed out" in text.lower():
+        return "timed out"
+    return type(exc).__name__
+
+
 class AllModelsBusy(RuntimeError):
     """Every model in the chain was busy, out of quota or timed out."""
 
@@ -154,12 +172,13 @@ class Gemini:
             self._last_used = time.monotonic()
 
     # ------------------------------------------------------------------
-    def models(self) -> list[str]:
+    def models(self, chain: list[str] | None = None) -> list[str]:
         """The order to try models in right now. Healthy ones keep their
         config order; benched ones go to the back (soonest-free first)
         rather than being dropped. If everything is benched, trying anyway
-        beats refusing outright."""
-        chain = self.cfg.models
+        beats refusing outright. `chain`: another list than the main one
+        (solve_carefully's stronger models); the bench is shared."""
+        chain = list(chain or self.cfg.models)
         now = time.monotonic()
         with self._lock:
             ready = [m for m in chain if self._bench.get(m, (0.0, 0))[0] <= now]
@@ -183,18 +202,19 @@ class Gemini:
             self._bench.pop(model, None)
 
     # ------------------------------------------------------------------
-    def generate(self, contents, config):
+    def generate(self, contents, config, models: list[str] | None = None):
         """Call generate_content, failing over between models.
 
         contents: a list, or a callable model -> list (the brain uses that
         to adjust replayed function calls for whichever model gets the turn).
+        models: the chain to use instead of the main one.
         Returns (response, model_that_answered). Raises AllModelsBusy if
         every model was busy, or the original error straight away when it's
         one a different model wouldn't fix (bad request, bad key)."""
         give_up = float(self.cfg.get("assistant.give_up_after_seconds", 40))
         start = time.monotonic()
         failures: list[tuple[str, BaseException]] = []
-        for model in self.models():
+        for model in self.models(models):
             if failures and time.monotonic() - start > give_up:
                 break
             try:
@@ -209,7 +229,7 @@ class Gemini:
                 wait = self._bench_model(model, e)
                 failures.append((model, e))
                 if self.verbose:
-                    print(f"   [model] {model}: {short_error(e).split(':')[0]}"
+                    print(f"   [model] {model}: {error_label(e)}"
                           f" - benched {wait / 60:.0f} min, trying the next model")
                 continue
             self._used()
@@ -217,7 +237,7 @@ class Gemini:
             return resp, model
         raise AllModelsBusy(failures)
 
-    def stream(self, contents, config):
+    def stream(self, contents, config, models: list[str] | None = None):
         """Like generate(), but yields (chunk, model) as the reply arrives.
 
         Failover happens only BEFORE the first chunk: a busy model fails
@@ -227,7 +247,7 @@ class Gemini:
         give_up = float(self.cfg.get("assistant.give_up_after_seconds", 40))
         start = time.monotonic()
         failures: list[tuple[str, BaseException]] = []
-        for model in self.models():
+        for model in self.models(models):
             if failures and time.monotonic() - start > give_up:
                 break
             try:
@@ -243,7 +263,7 @@ class Gemini:
                 wait = self._bench_model(model, e)
                 failures.append((model, e))
                 if self.verbose:
-                    print(f"   [model] {model}: {short_error(e).split(':')[0]}"
+                    print(f"   [model] {model}: {error_label(e)}"
                           f" - benched {wait / 60:.0f} min, trying the next model")
                 continue
             self._clear(model)
@@ -256,6 +276,21 @@ class Gemini:
                 self._used()
             return
         raise AllModelsBusy(failures)
+
+
+def long_request(seconds: float) -> types.HttpOptions:
+    """Per-request options for a call allowed to run past the usual
+    request_timeout_seconds (a hard problem's thinking, a long document).
+
+    The timeout alone isn't enough (google-genai 2.22, found 2 Dec 2026):
+    the SDK sends the deadline to Google as an X-Server-Timeout header, but
+    it writes that header into the client's own shared headers on the first
+    request and only fills it in when it's missing, so every later request
+    carried the client's 20 s and Google answered 504 DEADLINE_EXCEEDED at
+    20 s, whatever timeout the request asked for. Per-request headers do
+    override the client's, so the header is set here explicitly."""
+    return types.HttpOptions(timeout=int(seconds * 1000),
+                             headers={"X-Server-Timeout": str(int(seconds))})
 
 
 _shared: Gemini | None = None

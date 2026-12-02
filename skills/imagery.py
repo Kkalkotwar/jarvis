@@ -32,7 +32,8 @@ def generate_image(prompt: str, name: str = "", show: bool = True) -> str:
     a reference picture, a logo. Use when the user wants to SEE something
     imagined rather than a chart or 3D model (those are show_visual). The
     image is saved to data/images/ and, unless show is false, opened in a
-    window so they can look at it."""
+    window so they can look at it. Not for figures in Word documents: those
+    are computed (```figure blocks, fill_figure_slots)."""
     try:
         from google import genai
         from google.genai import types

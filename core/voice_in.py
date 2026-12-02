@@ -10,6 +10,11 @@ Two things keep the gap after you stop talking short:
   making sure you've finished (speculative transcription). If you carry on,
   the guess is thrown away; if you're done, the text is ready about when
   the pause is confirmed.
+
+And one thing keeps it from cutting you off: that guess's text decides
+whether the pause was the end. "Can you do one thing?" or "...with the..."
+gets a longer wait for the rest (sounds_unfinished); a finished request
+ends as soon as its text is ready, no later than before.
 """
 
 from __future__ import annotations
@@ -41,9 +46,11 @@ PREROLL_SECONDS = 0.5
 
 
 def collapse_repeats(text: str) -> str:
-    """Drop an immediate repeat of a sentence, or of a run of up to three:
-    Whisper's looping failure on unclear audio ("I'm going. I'm going.").
-    Real speech almost never repeats itself word for word like that."""
+    """Drop Whisper's looping failure on unclear audio: an immediate repeat
+    of a sentence or of a run of up to three ("I'm going. I'm going."), and
+    a word or short phrase over and over ("Okay, so, so, so, so, so, so, so,
+    so," in the 2 Dec voice log). Real speech almost never repeats itself
+    word for word like that."""
     out: list[str] = []
     for sentence in re.split(r"(?<=[.!?])\s+", text.strip()):
         out.append(sentence)
@@ -52,7 +59,109 @@ def collapse_repeats(text: str) -> str:
                     [s.lower() for s in out[-k:]] == [s.lower() for s in out[-2 * k:-k]]:
                 del out[-k:]
                 break
-    return " ".join(out)
+    return _collapse_word_loops(" ".join(out))
+
+
+def _collapse_word_loops(text: str) -> str:
+    """One word said four or more times in a row, or a phrase of two or
+    three words said three or more times, kept once ("no, no, no" stays)."""
+    tokens = text.split()
+    plain = [re.sub(r"[^\w']", "", t.lower()) for t in tokens]
+    kept: list[str] = []
+    i = 0
+    while i < len(tokens):
+        for k, need in ((1, 4), (2, 3), (3, 3)):
+            unit = plain[i:i + k]
+            if len(unit) < k or not all(unit):
+                continue
+            reps = 1
+            while plain[i + reps * k:i + (reps + 1) * k] == unit:
+                reps += 1
+            if reps >= need:
+                kept.extend(tokens[i + (reps - 1) * k:i + reps * k])   # the last one
+                i += reps * k
+                break
+        else:
+            kept.append(tokens[i])
+            i += 1
+    return " ".join(kept)
+
+
+# Whether a pause is the end of a request, read from the text Whisper wrote
+# at that pause. Measured on this laptop (base + speech hint): finished
+# requests always end in "." or "?", even "Yes." and "Okay."; speech cut off
+# mid-sentence came back as "...with the...", "...some figures for?",
+# "...because?", "...a document on UM.", "Can you do one thing?" or
+# "Let's say for the development of the Jarvis.". Speech that sounds finished
+# but isn't ("...cost end." for a trailing "and") can't be told apart.
+_FILLERS = {"um", "umm", "uh", "uhh", "uhm", "er", "erm", "hmm", "mm", "hm"}
+_ALWAYS_HANGING = {
+    "the", "a", "an", "my", "your", "our", "their", "its",      # a noun must follow
+    "and", "or", "but", "because", "nor", "plus", "although",   # a clause must follow
+    "whereas", "unless", "whether", "which", "whose",
+}
+# Fine at the end of a question that starts with a question word ("What is it
+# made of?", "What is this for?"), hanging otherwise ("Can you add some
+# figures for?").
+_PREPOSITIONS = {"of", "for", "to", "with", "without", "from", "into", "onto", "about",
+                 "at", "by", "than", "as", "via", "per", "including", "between",
+                 "regarding", "if"}
+_QUESTION_WORDS = {"what", "what's", "which", "who", "who's", "whom", "where", "where's",
+                   "when", "why", "how", "how's"}
+# "so" at the end hangs ("Okay so.") except after these ("I think so.").
+_SO_ENDS = {"think", "hope", "guess", "believe", "suppose", "expect", "say", "said",
+            "told", "do", "did", "not", "imagine", "fear", "seems", "so", "why"}
+# A lead-in: the request itself is still to come.
+_LEAD_IN = re.compile(
+    r"(\bone (more |last |small |quick )?thing"
+    r"|\b(a|one) (small |quick )?(favou?r|question|request|doubt)"
+    r"|\b(ask|tell|show) you (something|this)"
+    r"|\blisten( to me)?|\byou know what|\bhere'?s the thing"
+    r"|\b(the|my) (thing|question|problem|issue|idea|plan|requirement|point) is"
+    r"|\bwhat i (want|need|mean) is)"
+    r"( to you| for me| from you)?\W*$", re.I)
+# A setup sentence ("Let's say I'm building a model.") before the question.
+# Only a short one with no comma counts: "Let's say I give you a dataset,
+# chart it." or a long sentence that goes on to the request is finished.
+_SETUP = re.compile(r"^(let'?s say|let us say|say for example|suppose|supposing|imagine|"
+                    r"assume|assuming|for example|for instance)\b,?", re.I)
+_SETUP_WORDS = 15
+
+
+def sounds_unfinished(text: str) -> bool:
+    """True when text transcribed at a pause reads like the middle of a
+    request, so listening should wait longer for the rest: a trailing
+    "...", comma or dash; a dangling article, conjunction or preposition;
+    "um"; a lead-in ("Can you do one thing?", "I have a question."); or a
+    setup sentence ("Let's say ...") with no question after it."""
+    t = text.strip()
+    if not t:
+        return False
+    if t.endswith(("...", "…", ",", ";", ":", "-", "–", "—")):
+        return True
+    sentences = re.split(r"(?<=[.!?])\s+", t)
+    last = sentences[-1]
+    words = re.findall(r"[a-z0-9']+", last.lower())
+    if not words:
+        return False
+    if _LEAD_IN.search(last):
+        return True
+    setup = _SETUP.match(last)
+    if setup and last.endswith(".") and len(words) <= _SETUP_WORDS \
+            and "," not in last[setup.end():]:
+        return True
+    end = words[-1]
+    if end in _FILLERS:
+        return True
+    if len(words) == 1 and len(sentences) == 1:
+        return False                 # a one-word answer: "And?", "So?", "Which?"
+    if end in _ALWAYS_HANGING:
+        return True
+    if end in _PREPOSITIONS:
+        return words[0] not in _QUESTION_WORDS
+    if end == "so":
+        return len(words) < 2 or words[-2] not in _SO_ENDS
+    return False
 
 
 def echoes_prompt(text: str, prompt: str) -> bool:
@@ -109,25 +218,33 @@ class Endpointer:
     """Decides, one audio block at a time, when an utterance starts and ends.
     No audio I/O in here, so tests can feed it synthetic or recorded blocks.
 
+    - `is_speech(block)` gives a speech probability (Silero) or True/False.
+      A block is speech at `start_level` or above; once speech has started,
+      `keep_level` (lower, as in Silero's own rule) is enough, so the quiet
+      ends of words don't count as a pause.
     - Speech starts once `start_blocks` of the last 3 blocks are speech, so a
       single click (the Enter key in push mode) can't start it.
     - The ~0.3 s before the start is kept, so the first syllable isn't lost.
     - It ends after `silence_seconds` without speech (audio time, not wall
       clock), gives up if nobody speaks within `wait_seconds`, and stops
-      at `max_seconds` regardless.
+      at `max_seconds` regardless. The caller may stop it sooner (listen()
+      does at a pause once the words so far sound finished).
     - `quiet` (seconds since the last speech) and `last_speech` (which block
       that was) let the caller start transcribing at a pause, and tell
       whether anything was said since."""
 
     def __init__(self, is_speech, block_seconds: float, silence_seconds: float,
                  wait_seconds: float, max_seconds: float,
-                 start_blocks: int = 2, preroll_blocks: int = 5):
+                 start_blocks: int = 2, preroll_blocks: int = 5,
+                 start_level: float = 0.5, keep_level: float | None = None):
         self.is_speech = is_speech
         self.block_seconds = block_seconds
         self.silence_seconds = silence_seconds
         self.wait_seconds = wait_seconds
         self.max_seconds = max_seconds
         self.start_blocks = start_blocks
+        self.start_level = start_level
+        self.keep_level = start_level if keep_level is None else keep_level
         self._recent = deque(maxlen=3)
         self._preroll = deque(maxlen=preroll_blocks)
         self.chunks: list[np.ndarray] = []
@@ -143,7 +260,8 @@ class Endpointer:
 
     def feed(self, block: np.ndarray) -> bool:
         """Take one block; True means stop recording now."""
-        speech = bool(self.is_speech(block))
+        level = self.keep_level if self.started else self.start_level
+        speech = float(self.is_speech(block)) >= level
         self.elapsed += self.block_seconds
         if not self.started:
             self._preroll.append(block)
@@ -332,10 +450,12 @@ class Ears:
         self.keyword = cfg.get("wake_word.keyword", "hey_jarvis")
         self.sensitivity = float(cfg.get("wake_word.sensitivity", 0.6))
         self.silence_seconds = float(cfg.get("voice.silence_seconds", 1.0))
+        self.unfinished_silence = float(cfg.get("voice.unfinished_silence_seconds", 3.0))
         self.speculate_after = float(cfg.get("voice.speculate_after_seconds", 0.25))
-        self.max_listen = float(cfg.get("voice.max_listen_seconds", 15))
+        self.max_listen = float(cfg.get("voice.max_listen_seconds", 60))
         self.wait_for_speech = float(cfg.get("voice.wait_for_speech_seconds", 5))
         self.vad_threshold = float(cfg.get("voice.vad_threshold", 0.5))
+        self.vad_keep = float(cfg.get("voice.vad_keep_threshold", 0.35))
         self.language = cfg.get("voice.language", "en")
         self.beam_size = int(cfg.get("voice.beam_size", 5))
         self.threads = int(cfg.get("voice.whisper_threads", 0) or 0)
@@ -436,8 +556,9 @@ class Ears:
             print(f"[ears] calibration skipped ({e}); using default threshold.")
 
     def speech_test(self):
-        """The per-block 'is someone talking?' check used while recording:
-        Silero when it loads, otherwise loudness against the noise floor."""
+        """The per-block 'is someone talking?' score used while recording:
+        Silero's speech probability when it loads, otherwise True/False from
+        loudness against the noise floor. speech_levels() says what counts."""
         if self._vad is None and not self._vad_failed:
             try:
                 self._vad = SileroStream()
@@ -448,10 +569,18 @@ class Ears:
                       f"falling back to a loudness threshold.")
         if self._vad is not None:
             self._vad.reset()
-            vad, threshold = self._vad, self.vad_threshold
-            return lambda block: vad(block) >= threshold
+            return self._vad
         floor = self.noise_floor
         return lambda block: float(np.sqrt(np.mean(block ** 2))) > floor
+
+    def speech_levels(self) -> tuple[float, float]:
+        """(start, keep): the speech_test() score that starts a recording,
+        and the lower one that counts as still talking once it has started
+        (voice.vad_keep_threshold; Silero's own rule is 0.15 below the
+        start). The loudness fallback gives True/False, so 0.5 for both."""
+        if self._vad is None:
+            return 0.5, 0.5
+        return self.vad_threshold, min(self.vad_threshold, self.vad_keep)
 
     def speech_detected(self, duration: float = 0.15, factor: float = 1.6) -> bool:
         """Quick peek: is someone talking right now? Used to let the user
@@ -539,17 +668,31 @@ class Ears:
         """Record one utterance and return the text ('' if nothing was said).
 
         Transcription starts speculatively once you've been quiet for
-        voice.speculate_after_seconds, while the endpointer waits out
-        voice.silence_seconds to be sure you've finished. Talk again and that
-        guess is dropped (a new one starts at your next pause); stay quiet
-        and its text is used, ready about when the pause is confirmed
-        instead of a full transcription after it."""
+        voice.speculate_after_seconds. Talk again and that guess is dropped
+        (a new one starts at your next pause); stay quiet and its text is
+        used instead of a full transcription after the pause.
+
+        The guess also decides when you've finished. After
+        voice.silence_seconds of quiet, listening ends as soon as the guess
+        is ready, if it sounds finished. If it sounds unfinished
+        (sounds_unfinished: "...with the...", "Can you do one thing?", a
+        trailing "um"), listening waits up to
+        voice.unfinished_silence_seconds for you to go on. A finished
+        request waits no longer than before: its text was needed at that
+        point anyway. One recording lasts at most voice.max_listen_seconds."""
         self.last_timing = {}
         self.mic.start()
-        ep = Endpointer(self.speech_test(), self.mic.block / SAMPLE_RATE,
-                        self.silence_seconds, self.wait_for_speech, self.max_listen)
+        speculating = self.speculate_after > 0
+        patient = max(self.silence_seconds, self.unfinished_silence) if speculating \
+            else self.silence_seconds
+        test = self.speech_test()
+        start_level, keep_level = self.speech_levels()
+        ep = Endpointer(test, self.mic.block / SAMPLE_RATE, patient,
+                        self.wait_for_speech, self.max_listen,
+                        start_level=start_level, keep_level=keep_level)
         guess: _Guess | None = None
         speech_end = None
+        held = False       # the last pause ran long: what came before sounded unfinished
         # Wall-clock backstop in case the device stops delivering audio.
         deadline = time.perf_counter() + self.max_listen + 3
         with self.mic.listening(PREROLL_SECONDS) as blocks:
@@ -563,12 +706,21 @@ class Ears:
                 before, was_started = ep.last_speech, ep.started
                 stop = ep.feed(block)
                 if ep.last_speech != before:
-                    speech_end = at
+                    speech_end, held = at, False      # you went on: a new pause to judge
                 if ep.started and not was_started:
                     self._notify(self.on_speech)
                 if stop:
+                    if ep.started and ep.quiet < ep.silence_seconds:
+                        print(f"[ears] stopped at the {self.max_listen:.0f}-second limit "
+                              f"for one request (voice.max_listen_seconds)")
                     break
-                if (self.speculate_after > 0 and ep.started
+                if (ep.started and ep.quiet >= self.silence_seconds
+                        and guess is not None and guess.key == ep.last_speech
+                        and not guess.running):
+                    if not sounds_unfinished(guess.result(0) or ""):
+                        break
+                    held = True
+                if (speculating and ep.started
                         and ep.quiet >= self.speculate_after
                         and (guess is None or (guess.key != ep.last_speech
                                                and not guess.running))):
@@ -583,7 +735,8 @@ class Ears:
         if text is None:
             text = self.transcribe(audio)
         self.last_timing = {"speech_end": speech_end, "heard": time.perf_counter(),
-                            "guessed": guessed, "seconds": len(audio) / SAMPLE_RATE}
+                            "guessed": guessed, "held": held,
+                            "seconds": len(audio) / SAMPLE_RATE}
         return text
 
     @staticmethod

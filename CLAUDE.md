@@ -16,11 +16,20 @@ takes real actions on a real machine — opens apps, edits files, reads the
 screen, controls the house. Design decisions should keep favouring *doing*
 over *describing*.
 
-**Status:** v1 complete and tested. Voice loop, brain, memory and 41 tools all
-work. Heavy builds (detailed 3D scenes, apps, multi-file code) are handed off
-to Claude Code running on the user's Claude Pro plan — see
-`skills/claude_code.py`. Google and smart-home skills are written but ship disabled until the
-user does their one-time auth.
+**Status:** v1 complete and tested; Phase 2 (streamed voice replies) and
+Phase 3 (work tools: Word documents, hard problems on a stronger model, data
+science, research papers, keyed web search) done. Voice loop, brain, memory
+and 51 tools all work. Heavy builds (detailed 3D scenes, apps, multi-file
+code) are handed off to Claude Code running on the user's Claude Pro plan —
+see `skills/claude_code.py`. Google and smart-home skills are written but
+ship disabled until the user does their one-time auth.
+
+**Latency is the overriding constraint** (the user, 2 Dec 2026: "We will not
+do anything on the cost of high latency"). Every feature is designed for the
+shortest wait from the end of speech to the first word, and measured that
+way: speak results directly rather than via another model hop, run long
+work in the background and announce it, keep connections open, warm heavy
+imports after start-up, and check that new tools don't slow ordinary replies.
 
 ---
 
@@ -38,7 +47,7 @@ python jarvis.py --say "..."  # one-shot, useful for scripted testing
 The brain needs a free Gemini API key (aistudio.google.com → Get API key,
 no card needed) in `GEMINI_API_KEY`. The wake word (openWakeWord) runs
 fully locally, no key needed. `.env` is also used for optional extras
-(Home Assistant token, ElevenLabs).
+(a web search key such as `TAVILY_API_KEY`, Home Assistant token, ElevenLabs).
 
 **Develop in `--text` mode.** It skips the whole audio stack, so you get a
 two-second feedback loop instead of fighting microphones. Only switch to voice
@@ -60,9 +69,10 @@ mode when you're specifically changing voice code.
     └───┬────────┬───┘
         │        │ tool_use
         │   ┌────▼─────────┐
-        │   │ skills/*     │  41 tools, executed locally
-        │   └────┬─────────┘
-        │        │ tool_result (fed back, loop continues)
+        │   │ skills/*     │  51 tools, executed locally. Hard problems and
+        │   └────┬─────────┘  long documents go to assistant.reasoning_models
+        │        │ tool_result (fed back, loop continues), or a SpokenAnswer
+        │        │ (solve_carefully already said it: the turn ends there)
         │ final text
     ┌───▼────────────┐
     │ core/voice_out │  sentence by sentence: Microsoft's voice over one
@@ -73,6 +83,8 @@ mode when you're specifically changing voice code.
 
     core/memory.py — SQLite, read at every turn (injected into the system
                      prompt) and written by the remember/reminder tools
+    core/background.py — work that outlives its turn (a drafted document),
+                     announced by jarvis.py's background_watcher
 ```
 
 ### The files
@@ -80,16 +92,23 @@ mode when you're specifically changing voice code.
 | File | Responsibility |
 |---|---|
 | `jarvis.py` | Entry point. `main()` starts pywebview's event loop on the main thread first (a hidden placeholder window, then `webview.start(func=...)`) — all of JARVIS's real logic runs inside that `func` on a background thread pywebview manages, which is what lets `show_visual` create windows on demand without freezing anything. Also: the wake→listen→think→speak loop, the reminder watcher thread, `--setup` preflight (including Whisper's time per sentence), confirmation prompts, subtitles (`_show_spoken`), the cached "One moment" acknowledgements (`ACKS`), warm-ups when the user starts speaking and pauses (`_on_speech`, `_on_pause`, `_keep_voice_warm`), and the `[timing]` line counted from the end of speech. |
-| `core/brain.py` | `Brain.think(text, on_text=None)` — the agentic loop. Builds the system prompt, calls Gemini, dispatches tools, feeds results back, returns spoken-ready text. With `on_text` (voice mode) it streams: every piece the user should hear goes to `on_text` as it arrives, including JARVIS's own replies for errors and declined steps. `cancel()` stops a turn when the user cuts in; `timing` records first text, total and per-tool seconds (printed as `[timing]`). `PERSONA` at the top is the entire personality. |
+| `core/brain.py` | `Brain.think(text, on_text=None)` — the agentic loop. Builds the system prompt, calls Gemini, dispatches tools, feeds results back, returns spoken-ready text. With `on_text` (voice mode) it streams: every piece the user should hear goes to `on_text` as it arrives, including JARVIS's own replies for errors and declined steps. `cancel()` stops a turn when the user cuts in; `timing` records first text, total and per-tool seconds (printed as `[timing]`). Each turn hands tools `registry.speak` / `registry.cancelled`; a tool that returns a `SpokenAnswer` as the only call in its batch ends the turn (`_spoken_answer`), with no further model call. A reply that claims an action (`_CLAIMS`) in a turn with no tool call gets one quiet, unstreamed check (`CLAIM_CHECK`): the model acts, or its "OK" is dropped unspoken. `language` is the one reply language: `set_language_from()` switches it on a plain request before each turn (`core/language.py`), the brain registers a `set_reply_language` tool for switches only the model can infer, and the system prompt ends on `language.prompt_line()`; remembered facts about which language to speak are left out of the profile. `PERSONA` at the top is the entire personality. |
+| `core/background.py` | `run(label, work)` on a daemon thread; `work()` returns (what JARVIS says, what the brain is told). `pop_finished()` for `jarvis.py`'s `background_watcher`, which speaks between turns and calls `Brain.add_note()`; `wait()` for one-shot `--say`. |
 | `core/speech_stream.py` | `SentenceSplitter` — turns streamed text into speakable sentences (not at "Dr.", "3.5", "example.com"; line breaks cut at once). |
-| `core/voice_in.py` | `Ears` — wake word (openWakeWord), listening driven by streamed Silero VAD (`SileroStream` + the I/O-free `Endpointer`), Whisper transcription that starts speculatively at the first pause (`_Guess`), `on_speech`/`on_pause` hooks, `last_timing`. All of it reads one microphone stream kept open for the session (`Mic`: tags JARVIS's own voice as echo, gives a pre-roll). |
-| `core/voice_out.py` | `Speaker` — Microsoft's voice over the live connection (`core/live_voice.py`), else edge-tts's connection per sentence, or ElevenLabs; falls back to the system voice (Windows SAPI) when the online voice fails, and benches a live connection that keeps failing; played through pygame; `voice_for()` sends Devanagari sentences to the Hindi/Marathi voices; `open_connection()` / `warm_up()` keep the online voice fast; `last_route` says which way the last sentence was made. `SpeechQueue` — streamed replies: one thread renders sentence N+1 while another plays N; `on_start` (subtitles), pre-rendered clips (the "One moment" acknowledgements), `stop()` for interruptions. Both keep `is_speaking` set so the mic ignores JARVIS's own voice. |
+| `core/voice_in.py` | `Ears` — wake word (openWakeWord), listening driven by streamed Silero VAD (`SileroStream` + the I/O-free `Endpointer`), Whisper transcription that starts speculatively at the first pause (`_Guess`), whose text also decides whether the pause ends the request (`sounds_unfinished`), `on_speech`/`on_pause` hooks, `last_timing`. All of it reads one microphone stream kept open for the session (`Mic`: tags JARVIS's own voice as echo, gives a pre-roll). |
+| `core/voice_out.py` | `Speaker` — Microsoft's voice over the live connection (`core/live_voice.py`), else edge-tts's connection per sentence, or ElevenLabs; each sentence tries `voice_chain()`: its language's voice, then `voice.tts_backup_voices`, on the open connection first; a voice that fails hands the sentence straight to the next and rests (`_rest`, 5 min doubling); only when no voice answers is the connection or service blamed (`_nothing_made`), and then the system voice (Windows SAPI, English only here) takes over; played through pygame; `language_of()` reads Devanagari in the language the user chose (`language_source` = `Brain.language`), else by its words; `open_connection()` / `warm_up()` keep the online voice fast; `last_route` says which way the last sentence was made. `SpeechQueue` — streamed replies: one thread renders sentence N+1 while another plays N; `on_start` (subtitles), pre-rendered clips (the "One moment" acknowledgements), `stop()` for interruptions. Both keep `is_speaking` set so the mic ignores JARVIS's own voice. |
 | `core/live_voice.py` | `LiveVoice` — one websocket to Microsoft's voice kept open between sentences (0.35–0.6 s a sentence instead of 0.9–3 s), on its own event-loop thread; `synthesize()` from any thread, `open()` when a conversation starts, keep-alive every 15 s, closed after `voice.keep_connection_seconds` unused. Built from edge-tts's own URL, headers, token and SSML. |
 | `core/memory.py` | `Memory` — SQLite over three tables: `facts`, `conversations`, `reminders`. |
-| `core/consent.py` | Confirmations: `describe_action()` (what the question says, and what JARVIS says it won't do after a no) and `parse_yes_no()` (reading a spoken or typed answer). |
-| `core/gemini.py` | Every Gemini call goes through `shared(cfg).generate()`: hard per-request timeout, failover from `assistant.model` along `assistant.fallback_models` on busy/quota/timeout errors, and a bench that skips a busy model for a few minutes (doubling while it stays busy). Raises `AllModelsBusy` (with a `.spoken()` sentence) only when every model failed. `warm_up()` wakes the connection in the background after an idle gap (it goes cold, see Gotchas); requests never wait for it. One instance per process, shared by the brain and `look_at_screen`. |
+| `core/language.py` | Which language JARVIS replies in, decided in code: `requested(text, current)` recognises "speak in Hindi", "Hindi mein baat karo", "Yes, Hindi.", "stop speaking Hindi" (not translating, writing in Hindi or complaining); `prompt_line()` is the system prompt's last word; `is_language_preference()` spots remembered facts about it. |
+| `core/consent.py` | Confirmations: `describe_action()` (what the question says, and what JARVIS says it won't do after a no), `parse_yes_no()` (reading a spoken or typed answer) and `wants_no_more_questions()` ("yes for everything", "don't ask me every time": `Jarvis.confirm` then approves that kind of step for the session, never deleting). |
+| `core/gemini.py` | Every Gemini call goes through `shared(cfg).generate()`: hard per-request timeout, failover from `assistant.model` along `assistant.fallback_models` on busy/quota/timeout errors, and a bench that skips a busy model for a few minutes (doubling while it stays busy). Raises `AllModelsBusy` (with a `.spoken()` sentence) only when every model failed. `warm_up()` wakes the connection in the background after an idle gap (it goes cold, see Gotchas); requests never wait for it. `generate()` / `stream()` take `models=` for another chain (`assistant.reasoning_models`; the bench is shared), and `long_request(seconds)` gives a call a longer deadline that Google actually honours (see Gotchas). One instance per process, shared by the brain, `look_at_screen`, `solve_carefully` and document drafting. |
 | `core/config.py` | `Config` (dotted lookup over `config.yaml` + `.env`, plus `cfg.models`, the main-then-fallbacks chain) and `path_is_allowed()`, the filesystem guardrail. |
-| `skills/registry.py` | `Registry` — collects tools, emits JSON-Schema tool descriptions for Gemini's function-calling, loads skill modules listed in `SKILL_MODULES` and enabled in `config.yaml`. Plus the `obj`/`s`/`num`/`integer`/`boolean` schema helpers. |
+| `skills/registry.py` | `Registry` — collects tools, emits JSON-Schema tool descriptions for Gemini's function-calling, loads skill modules listed in `SKILL_MODULES` and enabled in `config.yaml`. Plus the `obj`/`s`/`num`/`integer`/`boolean`/`array` schema helpers, `SpokenAnswer` (a result the user already heard), and the per-turn `speak` / `cancelled` hooks the brain sets. |
+| `skills/reasoning.py` | `solve_carefully` — hard problems to `assistant.reasoning_models` at `reasoning_thinking` ("low"), streamed straight into the voice through `reg.speak`, returned as a `SpokenAnswer`. `speak_answer=false` returns the full working (LaTeX) for a next step such as a document; `check_with_code` adds Google's Python sandbox (~2 s). |
+| `skills/documents.py` | `create_document` (content: built at once; brief: drafted in the background by the reasoning models, `core/background.py`), `add_to_document`, `read_document`. A Markdown dialect (`FORMAT`) → python-docx: native Word equations (LaTeX → latex2mathml → Office's MML2OMML.XSL; pictures without Office), numbered equations, captioned tables and figures, charts (`chart_png`, also used by the data tools), figure slots, code, A4. Drafts get a "check all values" note, and charts whose numbers aren't in the brief become figure slots. "The document" is resolved by `_resolve()`: blank path = the newest entry in `data/documents.json` (every document JARVIS made or edited), a title or name matches those first; additions to a draft still being written are queued (`_pending`) and applied once it's saved; `section` inserts at the end of that section (`_section_end`); a file open in Word is closed there first (only with no unsaved changes) and reopened (`_release_from_word`), and read through Word when it's locked (`_read_via_word`). `fill_figure_slots` (background: the reasoning models plan a computed figure per empty slot, keyword fallback, charts only of the document's own numbers via `_chart_from_tables`) and `remove_figure` (renumbers captions and references; `_drop_unused_images`). Drafts: `_keep_charts_with_data` drops invented charts, `_slots_to_figures` turns empty slots into figures or removes them. |
+| `skills/figures.py` | Computed figures for documents (```figure blocks): a real 2D SIMP topology optimisation (`optimise`, presets caliper / bracket / cantilever / bridge / mbb, cached per problem) and from it `von_mises` (MPa for the load and thickness), `temperatures` (steady conduction, relative), convergence and an oblique 3D view (`_extruded`); the design-space schematic; flowcharts. `render(spec)`; `_from_caption` fills settings a caption states; `kind_for_caption` maps slot captions to kinds. Assumptions are printed on every figure. |
+| `skills/data_science.py` | `inspect_data`, `chart_data`, `quick_model` on CSV / Excel / JSON / Parquet. Tables cached by path and modification time; pandas / matplotlib / scikit-learn imported in a background thread 15 s after start-up. |
+| `skills/web.py` | Search through `web.search_order` (Tavily, Brave, Serper with keys; ddgs; Wikipedia) on one kept-open `requests.Session`; `search_papers` (OpenAlex, then arXiv); weather (Open-Meteo, then wttr.in); news; pages; definitions. |
 | `skills/claude_code.py` | Hands big jobs to Claude Code (`claude -p`) in background threads, on the user's Pro subscription. Each job gets a folder under `~/JarvisWorkspace`; job records and Claude session ids persist in `data/claude_jobs.json` so `refine_claude_job` can `--resume` a build days later. `jarvis.py`'s `claude_job_watcher` announces finished jobs, opens any `index.html` they built via `show_visual`, and queues a note into the brain with `Brain.add_note()`. |
 | `skills/*.py` | The tools themselves. Each module exposes `register(reg)`. |
 | `tests/` | Sandbox tests that stub the Gemini client. Run these after any change. |
@@ -192,7 +211,29 @@ Both stub the Gemini client, so they cost nothing and need no network. They
 cover: the path guard, memory persistence and dedupe, every tool handler,
 schema well-formedness, multi-hop tool chaining, tool results being fed back
 correctly, the confirmation gate blocking on "no", unknown tools, wrong
-arguments, API failure, and context trimming.
+arguments, API failure, and context trimming. Since Phase 3 also: documents
+built and read back (equations, numbering carried on, drafts from a fake
+writer, invented charts turned into slots), the data tools on a generated
+CSV, search and paper fallbacks over a fake network, background
+announcements, and `solve_carefully`'s spoken answers ending the turn
+(including interruption and text mode).
+
+For live checks the stubs can't cover, write a throwaway script outside the
+repo that drives the real `Brain` with `on_text` (as voice mode does), and
+open generated `.docx` files in Word over COM
+(`comtypes.client.CreateObject("Word.Application")`, `OMaths.Count`) to
+confirm Word accepts them and the equations are native.
+
+**A live Brain in a script touches the user's real machine.** Give it a
+`confirm_fn` that declines, and replace the handler of every tool the test
+doesn't exercise with a stub (allowlist the ones it does). Keep documents
+out of the user's folders (patch `documents._target`, guard
+`documents._append`, isolate `documents._docs_file`) and out of Word
+(`documents.open_file`, `documents._release_from_word`). On 2 Dec 2026 a
+replay guarded only the document tools: the model, refused, wrote Python to
+edit the user's real document, and with no `confirm_fn` it ran unasked. It
+was reverted, and `Brain._run_tool` now refuses gated tools when there's no
+`confirm_fn` at all.
 
 **Run both after any change.** If you add a tool, add a `check(...)` line for
 it in `test_skills.py`. If you change the loop, extend `test_loop.py`.
@@ -354,6 +395,27 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   ignored. One model instance serialises concurrent calls in CTranslate2,
   so a stale guess still running delays the final transcription by its
   remainder; that's why only one guess runs at a time.
+- **Long spoken requests were cut off** (2 Dec 2026 voice log), two ways:
+  the 15 s cap on one recording ("...stress distribution across the
+  optimized": the user pauses to think, so 28 words filled 15 s), and the
+  1 s pause rule ("Okay, but yeah...", "Let's say for the development of
+  the Jarvis."). A longer `silence_seconds` would slow every reply, so the
+  guess decides instead: after `silence_seconds`, `listen()` ends once the
+  current guess is ready if `sounds_unfinished()` says it's finished, else
+  waits up to `unfinished_silence_seconds` (3 s). Whisper base + hint here
+  ends finished requests in "." or "?" (even "Yes."); cut-off speech came
+  back as "with the...", "figures for?", "because?", "on UM.", "Can you do
+  one thing?". On the 199 saved requests it flagged 3, all real cut-offs.
+  Real speech fed in real time: finished requests heard 1.02-1.09 s after
+  the last word, before and after; 2.5 s pauses after a lead-in or
+  mid-sentence, and a 24 s request, now arrive whole. Cap now 60 s. Once
+  speech has started, Silero counts down to `vad_keep_threshold` (0.35, its
+  own rule), so quiet word endings aren't a pause. Test speech from SAPI
+  carries ~0.65 s of silence after each clip and 0.1 s before: trim it, or
+  a "1.8 s" pause is really 2.6 s. Not caught: a pause after a sentence that
+  sounds finished ("Write a document on brake calipers. [1.5 s] Include the
+  load cases."), and "and" heard as "end."; merging speech that carries on
+  after the cut belongs with interrupt-by-voice (Phase 4).
 - **The microphone stays open for the whole voice session** (`Mic`).
   Opening a stream cost 0.1 s, and 0.4 s the first time in a process, and
   the first words went missing ("What's your functionality?" arrived as
@@ -410,6 +472,56 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   voice (comtypes, no new dependency), or `say`/espeak elsewhere, and skips
   edge-tts for 10 minutes. `--setup` renders one word live, so this shows
   up there.
+- **Microsoft's voices fail one at a time, so each language has backups.**
+  On 2 Dec 2026 hi-IN-MadhurNeural failed 8 of 24 Hindi sentences (and 5 of
+  15 more in repeats), whatever the rate and pitch, over both routes:
+  Microsoft closes the connection, or sends no audio, after ~2.5-3 s. That
+  day the male Indian voices (Madhur, en-IN-Prabhat) failed often, the
+  female ones (Swara, Neerja) and Ryan never. Brian (multilingual) and Swara
+  answered all 24. The old code benched the whole online voice for 10
+  minutes after one such sentence; Windows here has English voices only
+  (SAPI sees David and Zira; Settings' OneCore voices aren't visible to
+  `SAPI.SpVoice`), so every Hindi reply after it was silent ("Bad WAV file
+  (no DATA chunk)": SAPI wrote an empty file) and the first word of one
+  reply came 13 s late. Now `render()` hands a failed sentence to the next
+  voice in `voice_chain()` on the same open connection (forced failure,
+  real service: 0.8 s in all, next sentences 0.2-0.3 s straight to Brian),
+  rests the voice that failed (5 min, doubling per failure in the session),
+  and blames the connection only when every voice fails on it. Don't retry
+  the same voice: each failure costs ~3 s. Hindi clarity, read back by
+  Whisper small: Madhur 11% characters wrong, Brian 12%, Swara 13%, William
+  16%. `_sapi_to_file` raises `NoSystemVoice` for Devanagari with no
+  Hindi/Marathi voice; `--setup` renders a Hindi and a Marathi sentence and
+  says which voice answered. Voice warnings print once a minute.
+- **The reply language is decided in code** (`core/language.py`). On 2 Dec
+  2026 "I told you, can we speak in Hindi?" got Marathi ("आतापासून आपण
+  हिंदीतच बोलूया", Marathi agreeing to speak Hindi): the remember tool had
+  saved "Kunal speaks Marathi and wants to converse in Marathi" from an
+  earlier "could you speak in Marathi?", it rode in every system prompt,
+  and the lite model was guessing the language from history. Now plain
+  requests switch `Brain.language` before the model is called, the prompt
+  ends on the one reply language (it holds while the user speaks English,
+  since Whisper turns Hindi speech into English anyway), such facts are
+  filtered out of the profile and the remember tool is told not to save
+  them, Devanagari is read in the chosen language's voice, and the "One
+  moment" acknowledgements have Hindi and Marathi versions (rendered the
+  first time that language is used). Replayed against the real model, the
+  session's turns all came back in the right language at ~1 s. A rule
+  example ("these herbs" for Hindi) was copied by the model, which then
+  announced "Hindi it is" while the code still said English: hence the
+  `set_reply_language` tool for switches only the model can infer, and no
+  examples in that rule.
+- **Whisper base on Indian-accented English** (Microsoft's en-IN voices as a
+  stand-in; the user's own audio isn't recorded): clean, 0.6% words wrong;
+  with noise, a quiet voice, a phone-quality band and fast speech, base 4.0%
+  (1.2 s), base with "Hindi, Marathi, English" in `voice.vocabulary` 3.1%
+  ("Maraji", "Muraki" became "Marathi"), small 1.2% (3.7 s). Whisper's own
+  confidence (avg_logprob) doesn't flag the wrong ones (most scored -0.07 to
+  -0.3, like right ones), so a second pass with small only when unsure gains
+  little: below -0.3 it ran on 11% of turns and errors went 4.0% to 2.5%.
+  Small for everything is the accuracy option, at +2.5 s every turn.
+  Whisper also loops on words ("Okay, so, so, so, so, so, so, so, so,"):
+  `collapse_repeats` keeps one (four or more of a word, three of a phrase).
 - **pycaw (2025 builds) changed `AudioUtilities.GetSpeakers()`** to return an
   `AudioDevice` wrapper: use `.EndpointVolume`, because `.Activate()` is gone.
   `set_volume()` handles both. Any COM use (pycaw, SAPI) calls
@@ -454,7 +566,16 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   sometimes "No results found"); DuckDuckGo, Brave, Mojeek, Yahoo and
   Wikipedia always come back empty. Gemini's Google Search grounding would
   avoid scraping, but this key's free tier returns `429` for it on every
-  model (plain requests work), so it needs billing.
+  model (plain requests work), so it needs billing. Since Phase 3, keyed
+  search APIs come first (`web.search_order`): Tavily, Brave and Serper all
+  answer from this network (a bad key came back in 1-2 s), then ddgs, then
+  Wikipedia's API (~1 s, no key) as the last resort. Without a key, live
+  questions (a share price, a cricket score) took 16-22 s: ddgs answers
+  slowly and patchily, and the model rephrased three or four times. So a
+  Wikipedia-only result now says it has nothing live, `PERSONA` allows one
+  rephrasing, and the `web_search` description says not to search for
+  well-known facts (that alone took "who wrote the Iron Man comics" from
+  4-35 s to 1.6 s). The key is the real fix.
 - **Reading per-process data costs ~4 s on this laptop** (likely the
   security software), while listing names takes 0.04 s. `system_status`
   only lists the busiest programs when asked (`processes=true`), and takes
@@ -493,13 +614,163 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
 - **Windows PowerShell 5.1 strips double quotes** from arguments passed to
   native executables, so `python -c "...'quoted'..."` arrives mangled. For
   scripted checks, write a `.py` file and run that instead.
+- **The company's security software inspects some TLS connections**
+  (Forcepoint One Endpoint; its root, "CN=localhost, OU=Forcepoint One
+  Endpoint", is in the Windows root store). Python's own list (certifi)
+  doesn't have that root, so now and then a request failed
+  "CERTIFICATE_VERIFY_FAILED: self-signed certificate in certificate chain"
+  (the main Gemini model in `--setup`, 2 Dec 2026), and since it counts as
+  a transport error the model got benched for five minutes. Usually the
+  certificates are the real ones (checked: Google, Microsoft, Let's
+  Encrypt...), which is why it's intermittent. `jarvis.py` calls
+  `truststore.inject_into_ssl()` before any other import, so verification
+  uses the Windows store: handshakes measured the same (74 vs 120 ms to
+  Gemini, 62 vs 56 ms to Microsoft's voice), and Gemini, the live voice and
+  requests all work. It must run before edge-tts is imported (edge-tts builds
+  its SSL context at import). ddgs uses its own TLS stack and isn't affected.
+  `gemini.error_label()` names these failures; cutting the error text at its
+  first colon had printed "busy right now ([SSL)".
+- **`--setup` must ping each model the way it's used.** The 3.7 and 3.8
+  flash models answer 400 "Thinking level MINIMAL is not supported", but are
+  only used at "low" (solve_carefully, drafts); a minimal-thinking ping made
+  them look broken. A model in both chains (`gemini-3-flash-preview`) counts
+  for both. Lite models at "low" thinking were wrong on two of three test
+  problems (tilings 1,537 and 2,387, it's 1,255; brake heat 114 kJ, it's
+  145 kJ), so they're not in `reasoning_models` even as a last resort.
+- **A per-request timeout doesn't reach Google by itself** (google-genai
+  2.22). The SDK sends the deadline as an `X-Server-Timeout` header, but
+  writes it into the client's shared headers on the first request and only
+  fills it in when it's missing, so every later request carried the
+  client's 20 s: a document draft with `HttpOptions(timeout=240000)` got
+  `504 DEADLINE_EXCEEDED` at 20 s on every model. Use
+  `gemini.long_request(seconds)`, which also sets the header (per-request
+  headers do override the client's).
+- **The everyday model is fast but not careful; the pro models need
+  billing.** On three test problems (2 Dec 2026, streamed, first words):
+  `gemini-3.5-flash-lite` at minimal thinking answered in 0.4 to 3 s but got
+  the hard one wrong (4,860 tilings; it's 1,255). `gemini-3-flash-preview`
+  was right on all three: low thinking 4.5 / 4.4 / 13.6 s, medium 4.2 / 5.3 /
+  33.7 s, high 5.6 / 11.7 / 55.2 s. So `solve_carefully` uses low, and the
+  fast model answers everyday maths itself (live: "15 percent of 240" never
+  went to the stronger model). `gemini-3.1-pro-preview` and
+  `gemini-pro-latest` answer 429 on the free tier. Built-in code execution
+  works on the free tier (+2 s), so it's opt-in per call (`check_with_code`).
+  The newest flash models (3.5 to 3.8) were often 503-busy that day, which is
+  why `reasoning_models` is a chain.
+- **The document writer invents chart data whatever it's told.** Asked twice
+  in its instructions never to, `gemini-3-flash-preview` still drew a
+  "weight comparison" from masses the brief never gave. So
+  `_keep_charts_with_data()` keeps a drafted chart only if every number it
+  plots is in the brief; the rest become figure slots captioned "add the
+  real data", and drafts carry a "check all values" line under the title
+  (`documents.draft_note`). Don't rely on the prompt alone for this.
+- **"The document" must be resolved in code, not left to the model.** In the
+  user's 2 Dec session, "add load cases to the document we just prepared"
+  first called `add_to_document` without a path (it failed), then searched
+  Documents for "Brake" and appended to a two-day-old file with a similar
+  name; an earlier addition landed in the right file only because the draft
+  had been saved seconds before. So documents JARVIS makes or edits are
+  recorded (`data/documents.json`), a blank path means the newest, names
+  match those first, and an addition to a draft in progress is queued. The
+  replay afterwards: create, add while drafting (queued, 2.5 s), add after
+  (same file, inserted at the end of its load-cases section), "a new
+  document" (a new file). Also seen in replays: the lite model said "I'm
+  having the document drafted" without calling any tool (so `PERSONA` now
+  forbids claiming an action without its tool call in the same reply), and,
+  refused by a test guard, it tried to edit the .docx with `run_python`
+  (the `add_to_document` description now rules that out).
+- **Document figures are computed, never improvised.** On 2 Dec 2026 a draft
+  was full of empty "[Insert figure]" slots (the writer was told to leave
+  them), and asked for images JARVIS tried `generate_image` (no quota on the
+  free tier) and then `run_python`, which drew a heart labelled "stress flow
+  mockup", then a stress plot of invented numbers, each inserted twice, the
+  slots still empty. Now `skills/figures.py` computes them (a real SIMP run,
+  its stress / heat / convergence / 3D views, the design space,
+  flowcharts), drafts contain no empty slots, `fill_figure_slots` and
+  `remove_figure` fix existing documents, and the tool descriptions forbid
+  `run_python` / `generate_image` for figures. Caliper run: 96x48 elements,
+  70 iterations, 5-8 s, holds the volume exactly, builds the bridge over the
+  disc gap; the other views reuse the run (~0.4 s).
+- **A figure must agree with its caption.** A drafted caption said "35,000 N
+  clamping force" and "70% reduction in volume" while its spec had neither,
+  so the figure showed the 15 kN default. `figures._from_caption` fills
+  missing settings from the caption, and the writer is told to put the
+  numbers in the spec. Planners also wrote "Figure 1:" into captions
+  ("Figure 1: Figure 1: ..."): `_tidy_caption` strips it.
+- **python-docx's `Part.drop_rel()` counts only `r:id` references**, and a
+  picture refers to its image with `r:embed`, so it would unlink images still
+  shown. `_drop_unused_images` counts every reference itself. Without it, a
+  removed picture's image stays packed in the file.
+- **Matplotlib's 3D voxels are slow:** 6-11 s for one extruded part (every
+  face a polygon). The 3D view is an oblique extrusion composed as an image
+  (`_extruded`): 1.3 s, smoother and clearer.
+- **A OneDrive document open in Word is locked even for reading**
+  (`PermissionError`, which python-docx reports as "Package not found").
+  `read_document` failed on it and the model went hunting with `find_files`
+  over the whole home folder (14.8 s) and three `run_python` scripts, a 77 s
+  turn. Now it reads through Word (`_read_via_word`), `find_files` skips
+  AppData and the like and stops after 3 s.
+- **"Yes for everything. Don't ask me every time." was read as a no** (the
+  "don't"), cancelling the step. `parse_yes_no` checks for such blanket
+  answers first, unless the reply starts with "no".
+- **Word locks a document it has open**, so writing to it fails. Before an
+  addition, `_release_from_word()` finds it in the running Word over COM
+  (`GetActiveObject`; a OneDrive file can show its web address as
+  `FullName`, so the name is compared too), closes it if `Saved` is true,
+  and the file is reopened after the change. With unsaved changes it's left
+  alone and the user is asked to save: closing would lose their edits.
+- **Word merges tables that touch,** so two equations in a row (each a
+  borderless three-cell row, the usual way to number equations) became one
+  table: `_equation()` adds an empty paragraph after each. python-docx's
+  "List Number" style keeps counting across separate lists in one document
+  (1, 2, 3, then 4, 5), so numbered steps are numbered by hand.
+- **Equations are native only with Office's own converter**
+  (`MML2OMML.XSL`, found under `Program Files\Microsoft Office\...\Office16`).
+  LaTeX → MathML is latex2mathml; MathML → Office Math is that stylesheet
+  through lxml. Without it they're matplotlib mathtext pictures. Checked by
+  opening the file in Word itself over COM (`Documents.Open`, `OMaths.Count`):
+  a drafted 10-page document had 31 native equations.
+- **This pandas stores text as its own string type, not `object`,** so a
+  `dtype == object` test never matched and date columns stayed text (a
+  362-label date chart took 3.1 s instead of 0.2 s). Test with
+  `is_object_dtype(s) or is_string_dtype(s)`.
+- **arXiv refuses the office network.** Its API answered once, then 403 to
+  every request (it allows one request every three seconds, and an office
+  shares one address). `search_papers` asks OpenAlex first (free, no key,
+  ~1.5 s, covers arXiv preprints plus journals and conferences) and benches
+  arXiv for 30 minutes after a refusal. For "newest first", OpenAlex sorted
+  by date surfaced unrelated papers (its search matches loosely) and dated
+  2027 (journals list issues ahead), so it's the most relevant from the last
+  180 days, then sorted by date.
+- **scikit-learn's first import costs ~3 s here** (the first model took
+  3.0 s, the next 0.5 s), python-docx plus the equation converter ~1.5 s,
+  matplotlib ~1 s. `documents` and `data_science` import them on background
+  threads 12 to 15 s after start-up, not during it (the voice and Whisper
+  load then).
 
 ---
 
 ## Where to take it next
 
-Roughly in order of value-per-effort. The first two are what would most make
-it feel like the films.
+The user chose the order on 2 Dec 2026: Phase 3 work tools (done), then
+Phase 4 interrupt by voice (section 2 below), Phase 5 the HUD (section 4),
+Phase 6 proactive alerts (section 3). Each phase gets one commit and push
+after the user has tested it.
+
+### Work tools — DONE (Phase 3, Dec 2026)
+For what the user does (documentation, maths and science, data science, AI
+work): `skills/documents.py`, `skills/reasoning.py`, `skills/data_science.py`,
+`search_papers` and keyed search in `skills/web.py`. Live on 2 Dec: a hard
+problem went to the stronger model and was right, first words in 12.9 s; a
+medium one in 5.3 s; "15 percent of 240" stayed on the fast model (2.0 s);
+a 1,600-word, 9-10 page implementation document was drafted in the
+background in about 20 s. With 49 tools instead of 41 the median time to the
+first text of an ordinary reply was unchanged (0.81 vs 0.82 s, then 0.85 vs
+0.96 s in a second run; alternating, same questions). A benchmark that
+fires requests back to back hits the free tier's per-minute limit (429 on
+the main model) and fails over; pace benchmarks a few seconds apart. Not done:
+reading PDFs (needs pypdf), diagrams in documents (would need a renderer),
+and Gemini's own search grounding (billing).
 
 ### 1. Streaming replies — DONE (Phase 2, Dec 2026)
 Voice mode streams: `Brain.think(text, on_text=...)` hands text to

@@ -10,6 +10,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -324,6 +325,12 @@ def list_files(folder: str, pattern: str = "*") -> str:
     return f"{len(items)} item(s) in {p}:\n" + "\n".join(lines)
 
 
+# Never worth walking: system and tool folders, huge and full of noise.
+_SKIP_DIRS = {"appdata", "node_modules", "__pycache__", "site-packages", "$recycle.bin",
+              "venv", ".venv", "windows", "program files", "program files (x86)"}
+FIND_SECONDS = 3.0     # a search of the whole home folder took 14.8 s (2 Dec 2026)
+
+
 def find_files(folder: str, name_contains: str, limit: int = 30) -> str:
     ok, why = path_is_allowed(_cfg, folder)
     if not ok:
@@ -331,13 +338,19 @@ def find_files(folder: str, name_contains: str, limit: int = 30) -> str:
     root = Path(folder).expanduser()
     needle = name_contains.lower()
     hits: list[str] = []
+    deadline = time.monotonic() + FIND_SECONDS
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        dirnames[:] = [d for d in dirnames
+                       if not d.startswith(".") and d.lower() not in _SKIP_DIRS]
         for fn in filenames:
             if needle in fn.lower():
                 hits.append(str(Path(dirpath) / fn))
                 if len(hits) >= limit:
                     return "\n".join(hits) + f"\n(stopped at {limit})"
+        if time.monotonic() > deadline:
+            found = "\n".join(hits) + "\n" if hits else ""
+            return (f"{found}(stopped after {FIND_SECONDS:g} s without searching everything "
+                    f"under {root}: name a smaller folder, such as Documents)")
     return "\n".join(hits) if hits else f"No files matching '{name_contains}'."
 
 
@@ -348,6 +361,9 @@ def read_file(path: str, max_chars: int = 6000) -> str:
     p = Path(path).expanduser()
     if not p.is_file():
         return f"{p} isn't a file."
+    if p.suffix.lower() == ".docx":         # a zip of XML: read as text it's noise
+        from skills.documents import read_document
+        return read_document(str(p), max_chars)
     try:
         text = p.read_text(encoding="utf-8", errors="replace")
     except Exception as e:

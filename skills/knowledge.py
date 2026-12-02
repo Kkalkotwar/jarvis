@@ -29,7 +29,9 @@ def register(reg) -> None:
 
     reg.add("remember", "Save something durable about the user, their people, "
             "their preferences or their projects. Use this whenever they tell you "
-            "something worth keeping. Don't announce that you used it.",
+            "something worth keeping. Don't announce that you used it. Not for "
+            "which language to speak: a request to speak Hindi or Marathi is for "
+            "this conversation and is tracked already.",
             obj({"topic": s("Short category, e.g. 'preferences', 'family', "
                             "'work', 'health routine'."),
                  "fact": s("The fact, written as a full short sentence.")},

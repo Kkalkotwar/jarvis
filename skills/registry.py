@@ -14,6 +14,9 @@ SKILL_MODULES = {
     "knowledge": "skills.knowledge",
     "reminders": "skills.reminders",
     "code": "skills.code",
+    "reasoning": "skills.reasoning",
+    "documents": "skills.documents",
+    "data_science": "skills.data_science",
     "visuals": "skills.visuals",
     "imagery": "skills.imagery",
     "claude_code": "skills.claude_code",
@@ -22,12 +25,33 @@ SKILL_MODULES = {
 }
 
 
+class SpokenAnswer(str):
+    """A tool result the user has already heard in full, streamed through
+    Registry.speak() as it was written (solve_carefully). When it's the only
+    call in its batch, the brain ends the turn with it instead of asking the
+    model to repeat it: one model round trip saved (~1-2 s here), and no
+    risk of the answer being said twice. `spoken` is False when there was
+    no stream to speak into (text mode), so the brain says it instead."""
+
+    spoken: bool = False
+
+    def __new__(cls, text: str, spoken: bool = False):
+        obj = super().__new__(cls, text)
+        obj.spoken = spoken
+        return obj
+
+
 class Registry:
     def __init__(self, cfg, memory):
         self.cfg = cfg
         self.memory = memory
         self._tools: dict[str, dict] = {}
         self.loaded: list[str] = []      # skill keys load_all() brought up
+        # Set by the brain for each turn. speak(text) goes straight into the
+        # reply being spoken and returns False when nothing is streaming;
+        # cancelled() turns True when the user cuts in.
+        self.speak = lambda _text: False
+        self.cancelled = lambda: False
 
     # ------------------------------------------------------------------
     def add(self, name: str, description: str, schema: dict, handler) -> None:
@@ -95,3 +119,7 @@ def integer(desc: str) -> dict:
 
 def boolean(desc: str) -> dict:
     return {"type": "boolean", "description": desc}
+
+
+def array(desc: str, items: dict | None = None) -> dict:
+    return {"type": "array", "description": desc, "items": items or {"type": "string"}}

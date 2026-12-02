@@ -474,6 +474,128 @@ assert warms == [main], warms
 del b.llm.client.models.get
 print("  PASS  warm_up runs in the background, once, and only after an idle gap")
 
+print("\n=== 22. Phase 3: an answer a tool already spoke ends the turn ===")
+b.reset(); CALLS.clear(); ATTEMPTS.clear(); FAIL.clear(); b.llm._bench.clear()
+strong = cfg.get("assistant.reasoning_models")[0]
+thought = FakePart(text="weighing it up"); thought.thought = True
+SCRIPT[:] = [Stream([call_part("solve_carefully", {"problem": "tile a 2x10 board"})]),
+             Stream([thought], [text_part("There are 1,255 ways.")], [text_part(" Use the recurrence.")])]
+out, pieces = streamed("how many tilings of a 2 by 10 board?")
+assert out == "There are 1,255 ways. Use the recurrence.", out
+assert "".join(pieces).strip() == out and pieces[-1] == "\n", pieces
+assert len(CALLS) == 2 and ATTEMPTS[-1] == strong, (len(CALLS), ATTEMPTS)
+assert b.messages[-1] == {"role": "model", "model": None, "function_calls": [], "text": out}, b.messages[-1]
+assert b.timing["first_text"] is not None
+print("  PASS  the stronger model's words go straight to the voice; no third model call")
+SCRIPT[:] = [Stream([text_part("Anything else, Boss?")])]
+streamed("thanks")
+roles = [c.role for c in CALLS[-1]["contents"]]
+assert roles[-5:] == ["user", "model", "user", "model", "user"], roles
+print("  PASS  the next turn's history is valid: the call, its response, the answer")
+
+CALLS.clear()
+SCRIPT[:] = [FakeResponse([call_part("solve_carefully", {"problem": "six times seven, carefully"})]),
+             Stream([text_part("Forty-two.")])]
+out = b.think("what's six times seven? check it")
+assert out == "Forty-two." and len(CALLS) == 2 and b.messages[-1]["text"] == "Forty-two.", (out, len(CALLS))
+print("  PASS  text mode: the answer is returned to be said, still no extra model call")
+
+CALLS.clear()
+SCRIPT[:] = [Stream([call_part("solve_carefully", {"problem": "p"}),
+                     call_part("calculate", {"expression": "2+2"})]),
+             Stream([text_part("Done carefully.")]),
+             Stream([text_part("And two plus two is four.")])]
+out, pieces = streamed("solve p and add two and two")
+assert len(CALLS) == 3 and "four" in out, (len(CALLS), out)
+print("  PASS  with another call in the same batch, the model still gets both results")
+
+def cut_in_tool(piece):
+    if "Part one" in piece:
+        b.cancel()
+SCRIPT[:] = [Stream([call_part("solve_carefully", {"problem": "long"})]),
+             Stream([text_part("Part one.")], [text_part(" Part two.")])]
+out = b.think("a long problem", on_text=cut_in_tool)
+assert out == "Part one." and "[the user interrupted here]" in b.messages[-1]["text"], (out, b.messages[-1])
+SCRIPT[:] = [Stream([text_part("Okay.")])]
+streamed("never mind")
+roles = [c.role for c in CALLS[-1]["contents"]][-3:]
+assert roles == ["user", "model", "user"], roles
+print("  PASS  cutting in while the stronger model speaks stops it; history stays valid")
+
+print("\n=== 23. a claimed action with no tool call gets one quiet chance to act ===")
+from core.brain import CLAIM_CHECK
+b.reset(); CALLS.clear(); ATTEMPTS.clear()
+SCRIPT[:] = [Stream([text_part("I'm on it, Boss. I'll have that noted.")]),
+             FakeResponse([call_part("remember", {"topic": "claims", "fact": "Claim check fact"})]),
+             Stream([text_part("Noted, Boss.")])]
+out, pieces = streamed("remember that the claim check works")
+assert mem.recall("Claim check fact"), "the tool never ran"
+assert "Noted, Boss." in "".join(pieces) and len(CALLS) == 3, (pieces, len(CALLS))
+# (the check's call is the non-streamed one: SCRIPT[1] is a plain response,
+# which a streamed call couldn't have consumed)
+print("  PASS  'I'm on it' with no tool call -> one quiet extra call -> the tool runs")
+
+SCRIPT[:] = [Stream([text_part("I've added that to the document earlier, Boss.")]),
+             FakeResponse([text_part("OK")])]
+CALLS.clear()
+out, pieces = streamed("did you add it?")
+assert out == "I've added that to the document earlier, Boss." and "OK" not in "".join(pieces), (out, pieces)
+assert b.messages[-1]["role"] == "model" and all(m.get("content") != CLAIM_CHECK for m in b.messages[-2:])
+SCRIPT[:] = [Stream([text_part("Fine.")])]
+streamed("thanks")
+roles = [c.role for c in CALLS[-1]["contents"]][-3:]
+assert roles == ["user", "model", "user"], roles
+print("  PASS  when nothing needed doing, its 'OK' is never spoken and the history stays valid")
+
+SCRIPT[:] = [Stream([text_part("Half past eight, Boss.")])]
+CALLS.clear()
+streamed("what's the time?")
+assert len(CALLS) == 1, len(CALLS)
+print("  PASS  an ordinary answer costs no extra call")
+
+print("\n=== 24. the reply language is decided in code (2 Dec voice log) ===")
+import json
+# A remembered "wants to converse in Marathi" made the model answer
+# "I told you, can we speak in Hindi?" in Marathi.
+mem.remember("languages", "Kunal speaks Marathi and wants to converse in Marathi.")
+b.reset(); b.language = "english"
+prompt = b.system_prompt()
+assert "converse in Marathi" not in prompt, "a remembered language preference reached the prompt"
+assert "Reply language: English" in prompt and prompt.rstrip().endswith("used."), prompt[-300:]
+print("  PASS  a remembered language preference stays out; the prompt ends on the reply language")
+SCRIPT[:] = [Stream([text_part("जी बॉस, अब से हिंदी में बात करेंगे।")])]
+CALLS.clear()
+streamed("I told you, can we speak in Hindi?")
+sent = CALLS[-1]["config"].system_instruction
+assert b.language == "hindi" and "Reply language: Hindi" in sent and "not Marathi" in sent, sent[-400:]
+SCRIPT[:] = [Stream([text_part("पुणे में छब्बीस डिग्री है, बॉस।")])]
+CALLS.clear()
+streamed("What's the weather?")       # spoken English, or Hindi Whisper translated
+assert b.language == "hindi" and "Reply language: Hindi" in CALLS[-1]["config"].system_instruction
+SCRIPT[:] = [Stream([text_part("Certainly, Boss.")])]
+streamed("Please speak in English from now on.")
+assert b.language == "english", b.language
+SCRIPT[:] = [Stream([text_part("Namaste is hello, Boss.")])]
+streamed("How do you say hello in Hindi?")
+assert b.language == "english", "a translation question switched the language"
+print("  PASS  'speak in Hindi' switches every later prompt to Hindi until English is asked "
+      "for; a translation question doesn't switch")
+# A switch the code can't see ("these herbs" for Hindi, then a yes): the
+# model calls set_reply_language, and the rest of the turn is told.
+SCRIPT[:] = [Stream([call_part("set_reply_language", {"language": "marathi"})]),
+             Stream([text_part("नक्कीच बॉस.")])]
+CALLS.clear()
+out, _p = streamed("Can we speak in Mara tea?")
+tool_reply = [m for m in b.messages if m["role"] == "tool"][-1]
+assert b.language == "marathi" and "Marathi" in json.dumps(tool_reply, ensure_ascii=False), tool_reply
+SCRIPT[:] = [Stream([text_part("सहा वाजले आहेत, बॉस.")])]
+CALLS.clear()
+streamed("What's the time?")
+assert "Reply language: Marathi" in CALLS[-1]["config"].system_instruction
+b.language = "english"
+print("  PASS  a switch only the model can infer goes through set_reply_language and holds")
+mem.forget("converse in Marathi")
+
 print("\n=== 20. conversation persisted to disk ===")
 print("  turns logged:", len(mem.search_history("", 100)) if False else "ok")
 rows = mem.conn.execute("SELECT COUNT(*) c FROM conversations").fetchone()["c"]

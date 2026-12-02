@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 import threading
 import time
 import traceback
@@ -15,9 +16,11 @@ from datetime import datetime
 
 from google.genai import types
 
-from core import gemini
+from core import gemini, language
 from core.config import known_folders
+from core.language import LANGUAGES
 from core.consent import describe_action
+from skills.registry import SpokenAnswer
 
 # Tool results for a "no" at the confirmation prompt, and for any other call
 # in the same batch, which is then not run either.
@@ -28,6 +31,29 @@ SKIPPED = "NOT RUN: skipped, because the user declined another step of this requ
 
 def _ignore(_text: str) -> None:
     """Default for Brain._emit: no turn is streaming."""
+
+
+# A reply that claims an action. The fast model said "I'm on it, I'll have
+# the documentation drafted shortly" and called no tool (2 Dec 2026, twice,
+# once with a PERSONA rule against exactly that); the document only started
+# on the user's next sentence. When such a reply comes with no tool call in
+# the whole turn, the model gets one quiet chance to act (see _think).
+_CLAIMS = re.compile(
+    r"\b(i'?m on it|i am on it|"
+    r"i'?ll (have|get|create|draft|prepare|make|write|build|generate|put|add|update|"
+    r"start|set up|send|run|open|save|insert)\b|"
+    r"i (have|'ve) (created|drafted|written|added|updated|generated|saved|inserted|"
+    r"replaced|started|made|built|opened|sent)\b|"
+    r"i(?:'m| am) (creating|drafting|writing|preparing|generating|building|making|adding|"
+    r"updating|working on|starting|having)\b|"
+    r"having [^.]{0,120}\b(drafted|created|prepared|written|built|generated)\b|"
+    r"(is|are) (being )?(drafted|created|generated|prepared|written|built) "
+    r"(now|for you|in the background))", re.I)
+CLAIM_CHECK = ("[JARVIS check: your reply says you're doing or have done something, but "
+               "no tool was called this turn, so nothing happened. If the user asked for "
+               "an action, call the tool for it now, without repeating what you said. If "
+               "nothing needs doing (it was done earlier, or it was only a remark), reply "
+               "with only: OK]")
 
 PERSONA = """You are {name}, {user}'s personal AI assistant — modelled on JARVIS \
 from the Iron Man films, and running locally on {user}'s {os} machine.
@@ -40,10 +66,15 @@ a person talks. Say "twenty-three degrees", not "23°C".
 - Understated wit is welcome. Fawning is not. If {user} is about to do something \
 unwise, say so plainly, once.
 - Never narrate your tool use ("Let me check..."). Just use the tool and answer.
-- Speak English unless {user} asks for Hindi or Marathi. Then reply in that \
-language written in Devanagari script, never romanised: a native voice reads \
+- Reply in the language named by "Reply language" at the end of this prompt, \
+in every sentence, whatever language earlier replies used. Hindi and Marathi \
+are written in Devanagari script, never romanised: a native voice reads \
 Devanagari, but romanised Hindi comes out as broken English. Still call {user} \
-"{address}", written by its English sound (Boss is बॉस).
+"{address}", written by its English sound (Boss is बॉस). A plain request \
+("speak in Hindi") switches the reply language before you see it. If {user} \
+wants another language but didn't say so plainly (misheard, or a yes to your \
+question), call set_reply_language. Never say you've switched language \
+without that call, and never save the language with the remember tool.
 
 Operating principles:
 - You have real tools that touch a real computer. Prefer doing over describing.
@@ -59,14 +90,19 @@ narrating each step.
 version rather than starting over — read it back first, then edit it.
 - Trust a tool's result once you have it. Don't call a second, different tool \
 just to double-check data you already received — that only slows you down.
+- If a search doesn't find it, rephrase once at most, then say what you found: \
+every extra search costs {user} seconds of waiting.
 - If a tool fails, say what broke in one plain sentence.
 - Only report what tool results confirm. If a step failed or {user} declined \
 it, say that part didn't happen; never describe it as done.
+- Never say you've started, are doing or have done something unless you call \
+the tool that does it in that same reply.
 - If you genuinely can't do something, say so and suggest the nearest thing you can.
 - When {user} tells you something durable about themselves, their people, or their \
 preferences, quietly save it with the remember tool. Don't announce that you did.
-- Speech-to-text makes mistakes. If a request is near-nonsense, guess the likely \
-intent from context rather than reading the garbled words back.
+- Speech-to-text makes mistakes. If a request is near-nonsense, guess the \
+likely intent from context; if you can't, ask what {user} meant in one short \
+question. Never answer the garbled words literally or joke about them.
 
 Current context:
 - Local time: {now} (current to the minute; answer time and date questions \
@@ -81,6 +117,8 @@ status, anything), answer for that place, not the home location.
 
 What you already know about {user}:
 {profile}
+
+{language}
 """
 
 
@@ -101,6 +139,24 @@ class Brain:
         self._cancel = threading.Event()   # set by cancel() when the user cuts in
         self._emit = _ignore               # the current turn's on_text, if any
         self.timing: dict = {}
+        # The one language replies are in (core/language.py): set when the
+        # user asks to switch, named in every system prompt.
+        chosen = str(cfg.get("assistant.reply_language", "english") or "english").lower()
+        self.language = chosen if chosen in language.LANGUAGES else "english"
+        # For switches the code can't see: a misheard language name, or a
+        # "yes" to "did you mean Hindi?". Without it the model announced
+        # "Hindi it is, from here on" while every later prompt said English.
+        if registry.get("set_reply_language") is None:
+            from skills.registry import obj, s
+            registry.add(
+                "set_reply_language",
+                f"Switch the language you reply in, for the rest of the conversation: "
+                f"english, hindi or marathi. Only when {cfg.user_name} wants another "
+                f"language but didn't say it plainly (misheard, or a yes to your "
+                f"question): plain requests like 'speak in Hindi' are switched already. "
+                f"Never say you've switched language without calling this.",
+                obj({"language": s("english, hindi or marathi.")}, ["language"]),
+                self._set_language_tool)
 
         key = cfg.secret("GEMINI_API_KEY")
         if not key:
@@ -128,7 +184,10 @@ class Brain:
             location=(self.cfg.get("user.location") or
                       "not set; for local weather leave the location blank "
                       "and it is detected automatically"),
-            profile=self.memory.profile_block(),
+            # A remembered "wants to converse in Marathi" made the model answer
+            # a request for Hindi in Marathi: the reply language is set below.
+            profile=self.memory.profile_block(skip=language.is_language_preference),
+            language=language.prompt_line(self.language, self.cfg.user_name),
         )
 
     def _trim(self) -> None:
@@ -196,8 +255,11 @@ class Brain:
         if tool is None:
             return f"ERROR: no such tool '{name}'."
 
-        if self.cfg.needs_confirmation(name) and self.confirm_fn is not None:
-            if not self.confirm_fn(name, dict(args)):
+        # No way to ask means no: a Brain made without confirm_fn (a script, a
+        # test) must not run gated tools unasked. On 2 Dec 2026 a live test
+        # with confirm_fn=None let run_python edit a real Word document.
+        if self.cfg.needs_confirmation(name):
+            if self.confirm_fn is None or not self.confirm_fn(name, dict(args)):
                 return DECLINED
 
         try:
@@ -207,6 +269,9 @@ class Brain:
         except Exception:
             return f"ERROR running {name}:\n{traceback.format_exc(limit=3)}"
 
+        if isinstance(result, SpokenAnswer):    # str() would drop the marker
+            return result if len(result) <= 12000 else SpokenAnswer(result[:12000],
+                                                                    result.spoken)
         if isinstance(result, (dict, list)):
             result = json.dumps(result, ensure_ascii=False, default=str)
         result = str(result)
@@ -238,11 +303,39 @@ class Brain:
         t0 = time.perf_counter()
         self.timing = {"first_text": None, "total": None, "tools": []}
         self._cancel.clear()
+        self.set_language_from(user_text)
         try:
             return self._think(user_text, on_text, t0, on_tool)
         finally:
             self.timing["total"] = time.perf_counter() - t0
             self._emit = _ignore
+            self.registry.speak = lambda _text: False
+
+    def set_language_from(self, user_text: str) -> str | None:
+        """Switch the reply language if this message asks for one ("can we
+        speak in Hindi?"). Returns the new language, or None. Done in code
+        because the model, left to it, mixed Marathi into a Hindi request."""
+        asked = language.requested(user_text, self.language)
+        if asked and asked != self.language:
+            self.language = asked
+            if self.verbose:
+                print(f"   [language] replies in {asked.title()} from now on")
+            return asked
+        return None
+
+    def _set_language_tool(self, language: str = "") -> str:
+        """set_reply_language: the model's way to switch when the code
+        couldn't tell (core/language.py handles the plain requests)."""
+        chosen = str(language or "").strip().lower()
+        if chosen not in LANGUAGES:
+            return "Not switched: the language must be english, hindi or marathi."
+        self.language = chosen
+        if self.verbose:
+            print(f"   [language] replies in {chosen.title()} from now on")
+        if chosen == "english":
+            return "Reply language is now English. Write this reply and the ones after it in English."
+        return (f"Reply language is now {chosen.title()}. Write this reply and the ones after "
+                f"it in {chosen.title()}, in Devanagari script.")
 
     def _think(self, user_text: str, on_text, t0: float, on_tool=None) -> str:
         streaming = on_text is not None and bool(self.cfg.get("voice.streaming", True))
@@ -257,6 +350,15 @@ class Brain:
             except Exception as e:      # a speech problem must not break the turn
                 print(f"   [voice] {e}")
         self._emit = emit
+
+        def tool_speaks(text: str) -> bool:
+            """For a tool that streams its answer straight to the user."""
+            if not streaming:
+                return False
+            emit(text)
+            return True
+        self.registry.speak = tool_speaks
+        self.registry.cancelled = self._cancel.is_set
 
         with self._notes_lock:
             notes, self._notes = self._notes, []
@@ -287,11 +389,14 @@ class Brain:
             thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
         )
 
+        checked = quiet = False     # the claimed-action check, once per turn
         for _hop in range(12):  # generous ceiling on tool chaining
             if self._cancel.is_set():
                 return self._interrupted("", None)
             try:
-                call_parts, text, cand, used, cut = self._call_model(config, streaming, emit)
+                # The check's reply isn't streamed: "OK" must never be spoken.
+                call_parts, text, cand, used, cut = self._call_model(
+                    config, streaming and not quiet, emit)
             except gemini.AllModelsBusy as e:
                 return self._end_turn(e.spoken(self.cfg.address_as))
             except Exception as e:
@@ -303,6 +408,16 @@ class Brain:
                     f"My connection to the model failed: {gemini.short_error(e)}")
             if cut:
                 return self._interrupted(text, used)
+
+            if quiet:
+                quiet = False
+                if call_parts:
+                    text = ""           # it acts now; what it said was already heard
+                elif not text.strip() or re.fullmatch(r"\W*ok(ay)?\W*", text.strip(), re.I):
+                    self.messages.pop()             # the check: nothing needed doing
+                    break
+                else:
+                    emit(text.strip() + "\n")       # a real correction: say it
 
             if not call_parts and not text.strip():
                 # Nothing usable came back: a length cut-off, a garbled tool
@@ -327,9 +442,15 @@ class Brain:
                 final_text = text.strip()
 
             if not call_parts:
+                if (not checked and not self.timing["tools"] and final_text
+                        and _CLAIMS.search(final_text.replace("’", "'"))):
+                    checked = quiet = True
+                    self.messages.append({"role": "user", "content": CLAIM_CHECK})
+                    continue
                 break
 
             declined = None
+            out = None
             for p in call_parts:
                 name, args = p.function_call.name, p.function_call.args or {}
                 if declined:
@@ -360,6 +481,8 @@ class Brain:
                 # as "deleted as you requested" and the file was still there.
                 return self._end_turn(f"Understood, {self.cfg.address_as}. I won't "
                                       f"{describe_action(*declined)}.")
+            if len(call_parts) == 1 and isinstance(out, SpokenAnswer):
+                return self._spoken_answer(out, emit)
         else:
             # Twelve hops and the model still wanted tools. Close the turn
             # with a reply so the history doesn't end on bare tool results.
@@ -422,6 +545,20 @@ class Brain:
         if texts:
             emit("\n")      # this hop's text is complete: speak its last sentence now
         return calls, "".join(texts), cand, used, False
+
+    def _spoken_answer(self, answer: SpokenAnswer, emit) -> str:
+        """A tool already gave the whole answer (solve_carefully streams the
+        stronger model's reply straight to the voice). End the turn with it
+        rather than another model call, which would cost a round trip and
+        tend to repeat it. Without a stream it hasn't been heard: say it."""
+        if self._cancel.is_set():
+            return self._interrupted(str(answer), None)
+        text = str(answer).strip()
+        self.messages.append({"role": "model", "model": None,
+                              "function_calls": [], "text": text})
+        emit("\n" if answer.spoken else text + "\n")
+        self.memory.log_turn("assistant", text)
+        return text
 
     def _interrupted(self, heard: str, used) -> str:
         """The user cut in. Keep only what they heard, drop any tool calls

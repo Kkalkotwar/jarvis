@@ -22,8 +22,23 @@ commands and Python.
 **Looks at your screen.** "Jarvis, what's this error?" — it takes a
 screenshot and actually reads it.
 
-**Knows the world.** Web search, reads web pages, weather, news, word
-definitions.
+**Knows the world.** Web search, research papers (journals, conferences and
+arXiv preprints), reads web pages, weather, news, word definitions. Web
+search is only dependable with a free search key (see step 4 of Setup).
+
+**Writes your documents.** "Write the implementation document for the brake
+caliper" gives you a real Word file: headings, tables, numbered equations
+you can edit in Word, and figures it actually computes. For engineering
+design, that means a real topology optimisation of the part and, from it,
+the von Mises stress map, a thermal map, the convergence history and a 3D
+view, plus the design space with its loads, workflow diagrams, and charts of
+the document's own numbers. Every figure states its assumptions, and none is
+made up. Long documents are drafted in the background by a stronger model
+(about twenty seconds to a minute): JARVIS answers at once, you carry on, and
+it tells you when the file is open. "Add a section on cost", "add more load
+cases to the load cases section", "the images are missing" (it fills any
+empty figure slots) and "remove figure 5" all work on the document you're
+working on.
 
 **Shows you things.** "Show me a rotating 3D cube" — it writes real HTML/JS
 (Three.js, Chart.js, whatever fits) and opens it in its own window, live.
@@ -43,9 +58,19 @@ edits the existing build rather than starting over. Builds live in
 reference images (needs billing enabled on your Gemini API project — the
 free tier has no quota for it).
 
-**Does real maths and data science.** Symbolic calculus, statistics, data
-analysis, plots, basic ML — via a real Python interpreter with sympy,
-scipy, pandas, matplotlib and scikit-learn on tap.
+**Thinks hard when it matters.** Everyday questions get the fast model and
+an answer in a second or two. A genuinely hard problem (a derivation, a
+probability puzzle, a multi-step engineering calculation) goes to a
+stronger model that thinks it through, and its answer is spoken to you as
+it's written: about five seconds for a typical one, fifteen for a very hard
+one, with "One moment" covering the wait.
+
+**Does data science on your files.** "What's in sales.csv?", "plot revenue
+by month", "can we predict churn from this?": it profiles a CSV or Excel
+file, draws charts (which can go straight into a document), and trains
+quick baseline models, reporting accuracy against a naive guess and which
+columns matter. All on your laptop. For anything else there's a real Python
+interpreter with sympy, scipy, pandas, matplotlib and scikit-learn.
 
 **Remembers you.** Anything you tell it about yourself, your people, your
 preferences and your projects gets saved to a local database and is there
@@ -57,7 +82,7 @@ even mid-conversation.
 **Optional, once you set them up:** Google Calendar and Gmail, and smart-home
 control over lights, fans, AC and TV.
 
-That's 41 tools it can chain together on its own. Ask for something that takes
+That's 51 tools it can chain together on its own. Ask for something that takes
 four steps and it'll just do the four steps.
 
 ---
@@ -120,6 +145,17 @@ already), open it in any text editor, and paste your key in:
 ```
 GEMINI_API_KEY=your-actual-key-here
 ```
+
+**Recommended: a web search key.** Without one, web search scrapes result
+pages, and from some networks (an office one, for instance) that finds
+nothing at all. A free key from [tavily.com](https://tavily.com) (no card)
+makes it reliable and fast, about a second a search:
+
+```
+TAVILY_API_KEY=your-tavily-key
+```
+
+Brave (`BRAVE_API_KEY`) and Serper (`SERPER_API_KEY`) keys work too.
 
 Never share this file. It's already in `.gitignore`.
 
@@ -285,20 +321,73 @@ Then: *"lights to thirty percent"*, *"turn the AC to twenty-four"*,
 microphone is your system default. Try `mode: push` to confirm everything else
 works.
 
-**It cuts you off mid-sentence.** Raise `voice: silence_seconds:` to 2.0.
+**It cuts you off mid-sentence.** It shouldn't any more after a sentence
+that sounds unfinished ("Can you do one thing?", "...add it to the...",
+"um"): it waits up to `voice: unfinished_silence_seconds:` (3 s) for the
+rest, and one request can run to `max_listen_seconds:` (60 s). If you pause
+for longer, raise the first. If it cuts in when you pause *after a finished
+sentence* to add details, raise `silence_seconds:` to 1.5, but every reply
+then starts about half a second later.
 
 **It stops listening while you're still talking, or says "didn't catch
 anything".** Run `--setup`: it should say `speech detection: Silero VAD`.
 If it does, lower `voice: vad_threshold:` to 0.35 so quieter speech counts,
 and check Windows is using the microphone you're speaking into.
 
-**It's silent, and prints "Microsoft's online voice failed".** Microsoft
-changed its voice service and edge-tts needs updating:
-`pip install -U edge-tts`. Until then JARVIS uses the Windows voice, so it
-sounds plainer but still talks.
+**It sounds robotic, and prints "Microsoft's online voice refused the
+request".** Microsoft changed its voice service and edge-tts needs
+updating: `pip install -U edge-tts`. Until then JARVIS uses the Windows
+voice, so it sounds plainer but still talks.
 
-**Web searches come back empty.** The search package is out of date:
-`pip install -U ddgs`.
+**Hindi or Marathi replies are on screen but not spoken.** Only Microsoft's
+online voices speak them (Windows' own voices here are English only). When
+one of them doesn't answer, JARVIS hands the sentence to a backup voice
+(`voice: tts_backup_voices:`) and prints which; only if every voice fails
+does a reply stay on screen. `--setup` checks both languages.
+
+**It answers in the wrong language.** Say plainly which one you want:
+"speak in Hindi", "Marathi please", "back to English". JARVIS keeps to it
+until you switch again or restart (`assistant: reply_language:` sets the
+starting one). If it misheard the language's name, it asks; answer "yes,
+Hindi".
+
+**It mishears you.** Speak after "● listening..." appears, close to the
+microphone. Names it should expect go in `voice: vocabulary:`. The larger
+speech model understands more but answers later: on noisy test speech
+`whisper_model: "small"` got 1.2% of words wrong against 3.1% for `"base"`,
+and adds about 2.5 s to every reply.
+
+**Web searches come back empty.** Without a search key JARVIS scrapes
+result pages, which some networks block. Add a free `TAVILY_API_KEY` to
+`.env` (step 4 of Setup). `--setup` shows which search service answered and
+how fast. Failing that, update the scraper: `pip install -U ddgs`.
+
+**A hard question takes ten seconds or more.** That's the stronger model
+thinking it through (`solve_carefully`): about five seconds for a typical
+problem, around fifteen for a very hard one. Everyday questions don't go
+there. If it's used for easy ones too, or its answers go wrong, see
+`assistant.reasoning_thinking` in `config.yaml`.
+
+**A drafted document says "Draft written by Jarvis: check all values".** A
+model wrote every number in it, so check them before you share it, then
+delete the line (or set `documents: draft_note: false`). A chart of numbers
+nobody gave is left out.
+
+**A document has empty "[Insert figure]" boxes, or a wrong picture.** Say
+"the images are missing": JARVIS computes a figure for each empty box in the
+background (under a minute) and reopens the document. "Remove figure 5"
+takes out a wrong one and renumbers the rest. The stress, thermal and
+topology figures come from a simplified 2D model of the part (its size,
+load, thickness and material are printed under each one), so they show the
+design principle, not a certified analysis.
+
+**It keeps asking before running Python.** Answer "yes, and don't ask me
+again" (or "yes for everything"): it stops asking about that kind of step
+until you restart it. It always asks before deleting anything.
+
+**Equations come out as pictures.** Editable Word equations need Office's
+own converter, found automatically where Office is installed. `--setup`
+says whether it found it.
 
 **It keeps waking on background noise.** Lower `sensitivity` to 0.4.
 
@@ -438,10 +527,10 @@ not casually.
 
 ## Where to take it next
 
-Things worth building once the basics feel good:
+Done so far: streaming replies (it starts talking as soon as its first
+sentence is written) and the work tools (documents, hard problems, data
+science, research and search). Next, in this order:
 
-- **Streaming replies** — speak each sentence as it's generated, so it starts
-  answering within half a second instead of two.
 - **Interrupt on speech** — talk over it and it stops, the way the real one does.
 - **A HUD** — a translucent always-on-top window with a waveform and the
   current transcript.

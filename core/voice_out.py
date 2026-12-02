@@ -24,7 +24,27 @@ from pathlib import Path
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")  # no banner in the console
 
-EDGE_RETRY_SECONDS = 600   # after edge-tts fails, use the system voice this long
+EDGE_RETRY_SECONDS = 600   # after Microsoft refuses edge-tts (403), system voice this long
+EDGE_BLIP_SECONDS = 120    # after a connection error or timeout, this long
+# Microsoft's voices fail one at a time. On 2 Dec 2026 the Hindi voice
+# (hi-IN-MadhurNeural) failed a third of sentences, whatever the speed and
+# pitch: no audio, or Microsoft closing the connection after ~3 s. Brian (a
+# multilingual voice that reads Hindi and Marathi) and Swara answered all 24
+# of the same sentences. Benching the whole online voice for that had left
+# every Hindi reply silent (Windows has no Hindi voice) and English robotic.
+# So each language has backup voices (voice.tts_backup_voices): a sentence
+# one voice can't make goes straight to the next, and the voice that failed
+# rests for VOICE_REST_SECONDS, doubling while it keeps failing.
+VOICE_REST_SECONDS = 300
+VOICE_REST_MAX = 3600
+DEFAULT_BACKUP_VOICES = {
+    "english": ["en-GB-ThomasNeural"],
+    "hindi": ["en-US-BrianMultilingualNeural", "hi-IN-SwaraNeural"],
+    "marathi": ["en-US-BrianMultilingualNeural", "mr-IN-AarohiNeural"],
+}
+# Sentences in a row that no voice could make before Microsoft's service
+# counts as down (it changed something), not one voice being busy.
+NO_AUDIO_MAX = 3
 # After the live connection (core/live_voice.py) fails this many sentences
 # in a row, go without it this long.
 LIVE_MAX_FAILURES = 3
@@ -43,13 +63,40 @@ EDGE_STAYS_WARM_SECONDS = 1.5
 
 # Hindi and Marathi share the Devanagari script; these common words tell
 # them apart (plus ळ, frequent in Marathi and almost absent from Hindi).
+# With no telling word ("नक्कीच बॉस." was read by the Hindi voice before
+# नक्कीच was listed), the sentence's end decides: Hindi ends with the danda,
+# Gemini's Marathi with a full stop; then the previous sentence's language.
 _DEVANAGARI = re.compile(r"[ऀ-ॿ]")
-_MARATHI_WORDS = {"आहे", "आहेत", "नाही", "मी", "मला", "तुम्ही", "तुम्हाला", "तुमच्या",
-                  "आणि", "करू", "सांगा", "होय", "काय", "कसे", "आम्ही", "आपण",
-                  "झाले", "केले", "आता", "मध्ये", "आहोत", "नको"}
+_MARATHI_WORDS = {"आहे", "आहेत", "आहात", "आहोत", "आहेस", "नाही", "मी", "मला", "तुम्ही",
+                  "तुम्हाला", "तुमच्या", "तुमचा", "तुमची", "तुमचे", "आणि", "करू", "सांगा",
+                  "होय", "काय", "कसे", "कसा", "कशी", "आम्ही", "आपण", "आपल्याला", "आपला",
+                  "आपली", "आपले", "आपल्या", "माझा", "माझी", "माझे", "माझ्या", "झाले",
+                  "केले", "आता", "आतापासून", "मध्ये", "नको", "नक्कीच", "नक्की", "मदत",
+                  "बोलूया", "बोला", "बोलत", "मराठीत", "करतो", "करते", "सांगतो", "काही",
+                  "खूप", "पाहिजे", "शकतो", "शकते", "चला", "होईल", "हवी", "हवे"}
 _HINDI_WORDS = {"है", "हैं", "नहीं", "मैं", "मुझे", "आप", "आपको", "आपकी", "आपके",
                 "और", "क्या", "कैसे", "हम", "हूँ", "हूं", "था", "थी", "गया", "किया",
-                "अब", "का", "की", "के", "में", "से", "को"}
+                "अब", "का", "की", "के", "में", "से", "को", "हाँ", "हां", "जी", "भी",
+                "लिए", "सकता", "सकती", "सकते", "रहा", "रही", "रहे", "बताइए", "करूँगा",
+                "करूंगा", "मदद", "हिंदी"}
+
+
+class NoSystemVoice(RuntimeError):
+    """The computer's own voice can't read this text (no voice installed
+    for its language)."""
+
+
+def _no_audio(exc: Exception) -> bool:
+    """Microsoft answered but sent no audio: edge-tts's NoAudioReceived, or
+    the live connection's 'Microsoft sent no audio'."""
+    return type(exc).__name__ == "NoAudioReceived" or "no audio" in str(exc).lower()
+
+
+def _voice_trouble(exc: Exception) -> bool:
+    """A failure of the voice asked for rather than of the service: no
+    audio, or Microsoft closing the connection on that request (what the
+    failing Hindi voice did). Another voice may well answer."""
+    return _no_audio(exc) or "closed the voice connection" in str(exc).lower()
 
 
 class Speaker:
@@ -59,9 +106,20 @@ class Speaker:
         # Devanagari sentences (Hindi or Marathi on request) go to these: the
         # English voice can't read that script at all.
         self.voices = {
+            "english": self.voice,
             "hindi": cfg.get("voice.tts_voice_hindi", "hi-IN-MadhurNeural"),
             "marathi": cfg.get("voice.tts_voice_marathi", "mr-IN-ManoharNeural"),
         }
+        backups = cfg.get("voice.tts_backup_voices", None)
+        if not isinstance(backups, dict):
+            backups = DEFAULT_BACKUP_VOICES
+        self.backups = {lang: [str(v) for v in (backups.get(lang) or []) if v]
+                        for lang in self.voices}
+        # The language replies are in (Brain.language), once jarvis.py
+        # connects it: Devanagari is then read in that language's voice.
+        self.language_source = None
+        self._resting: dict[str, float] = {}   # voice -> not tried first until then
+        self._strikes: dict[str, int] = {}     # voice -> failures this session
         self.rate = cfg.get("voice.tts_rate", "+0%")
         self.pitch = cfg.get("voice.tts_pitch", "+0Hz")
         self.enabled = bool(cfg.get("voice.enabled", True))
@@ -76,10 +134,14 @@ class Speaker:
         self._mixer_ready = False
         self._lock = threading.Lock()
         self._edge_down_until = 0.0   # skip edge-tts until then (it just failed)
+        self._no_audio = 0            # sentences in a row no voice could make
+        self._last_indic = None       # language of the last Devanagari sentence
+        self._warned: dict[str, float] = {}   # voice warning -> when last printed
         self._proc = None             # a running macOS/Linux system-voice process
         self._last_edge = 0.0         # when edge-tts last finished a render
         self._warming = False
         self.last_route = None        # how the last sentence was made (--setup shows it)
+        self.last_voice = None        # and which Microsoft voice made it
 
         # One connection to Microsoft kept open between sentences: 0.35 to
         # 0.6 s a sentence instead of 0.9 to 3 s (see core/live_voice.py).
@@ -110,16 +172,52 @@ class Speaker:
         return self._mixer_ready
 
     # ------------------------------------------------------------------
-    def voice_for(self, text: str) -> str:
-        """The voice for one sentence: the configured English voice, unless
-        the sentence is in Devanagari, which goes to the Hindi or Marathi
-        voice (whichever language its words look like)."""
+    def language_of(self, text: str) -> str:
+        """english, hindi or marathi: how one sentence is to be spoken.
+        Devanagari follows the language the user chose (Brain.language, via
+        language_source). Otherwise its words decide; with no telling word,
+        a danda means Hindi, then the previous Devanagari sentence's
+        language carries on, then a full stop means Marathi."""
         if not _DEVANAGARI.search(text or ""):
-            return self.voice
-        words = set(re.findall(r"[ऀ-ॿ]+", text))
-        marathi = len(words & _MARATHI_WORDS) + text.count("ळ")
-        hindi = len(words & _HINDI_WORDS)
-        return (self.voices["marathi"] if marathi > hindi else self.voices["hindi"]) or self.voice
+            return "english"
+        chosen = None
+        if callable(self.language_source):
+            try:
+                chosen = self.language_source()
+            except Exception:
+                chosen = None
+        if chosen in ("hindi", "marathi"):
+            lang = chosen
+        else:
+            words = set(re.findall(r"[ऀ-ॿ]+", text))
+            marathi = len(words & _MARATHI_WORDS) + text.count("ळ")
+            hindi = len(words & _HINDI_WORDS)
+            end = text.rstrip()[-1:]
+            if marathi != hindi:
+                lang = "marathi" if marathi > hindi else "hindi"
+            elif end == "।":
+                lang = "hindi"
+            elif self._last_indic:
+                lang = self._last_indic
+            else:
+                lang = "marathi" if end == "." else "hindi"
+        self._last_indic = lang
+        return lang
+
+    def voice_for(self, text: str) -> str:
+        """The first-choice voice for one sentence."""
+        return self.voices.get(self.language_of(text)) or self.voice
+
+    def voice_chain(self, text: str) -> list[str]:
+        """The voices to try for one sentence, in order: its language's own,
+        then that language's backups. A voice resting after a failure goes
+        to the back, still there as a last resort."""
+        lang = self.language_of(text)
+        chain = list(dict.fromkeys(
+            v for v in [self.voices.get(lang) or self.voice, *self.backups.get(lang, [])] if v))
+        now = time.time()
+        ready = [v for v in chain if self._resting.get(v, 0.0) <= now]
+        return ready + [v for v in chain if v not in ready]
 
     async def _edge_to_file(self, text: str, out_path: Path, voice: str | None = None) -> None:
         import edge_tts
@@ -156,13 +254,24 @@ class Speaker:
 
     @staticmethod
     def _sapi_to_file(text: str, out_path: Path) -> None:
-        """Windows' built-in voice, rendered to a WAV file (no network)."""
+        """Windows' built-in voice, rendered to a WAV file (no network).
+        Devanagari needs a Hindi or Marathi voice; without one (this laptop
+        has only English ones) it raises NoSystemVoice rather than writing
+        an empty file, which pygame rejects as 'Bad WAV file'."""
         import comtypes
         import comtypes.client
 
         comtypes.CoInitialize()      # COM must be initialised on each thread
         try:
             voice = comtypes.client.CreateObject("SAPI.SpVoice")
+            if _DEVANAGARI.search(text):
+                for lcid in ("439", "44E"):       # Hindi, Marathi
+                    found = voice.GetVoices(f"Language={lcid}")
+                    if found.Count:
+                        voice.Voice = found.Item(0)
+                        break
+                else:
+                    raise NoSystemVoice("Windows has no Hindi or Marathi voice to fall back on")
             stream = comtypes.client.CreateObject("SAPI.SpFileStream")
             fmt = comtypes.client.CreateObject("SAPI.SpAudioFormat")
             fmt.Type = 22            # SAFT22kHz16BitMono
@@ -173,46 +282,137 @@ class Speaker:
             stream.Close()
         finally:
             comtypes.CoUninitialize()
+        if out_path.stat().st_size <= 64:   # a WAV header and nothing else
+            raise NoSystemVoice("the Windows voice made no audio for that")
 
     def render(self, text: str, base: Path) -> Path:
         """Turn text into an audio file next to `base` (no extension) and
-        return its path. Tries ElevenLabs (if set up), then Microsoft's voice
-        (over the live connection, else a connection of its own), then the
-        Windows voice. Raises if none of them work."""
+        return its path. Tries ElevenLabs (if set up), then Microsoft's
+        voices (over the live connection, else a connection of its own),
+        then the Windows voice. Raises if none of them work.
+
+        Microsoft's voices are tried in voice_chain() order. One that sends
+        no audio, or has Microsoft close the connection, hands the sentence
+        straight to the next (no retry of a voice that just failed: each
+        failure costs ~3 s) and rests (_rest). Only when no voice answers
+        does the connection or the whole service get blamed: a refusal (403,
+        edge-tts needs upgrading) benches it for EDGE_RETRY_SECONDS, an
+        outage for EDGE_BLIP_SECONDS, NO_AUDIO_MAX silent sentences in a row
+        for EDGE_RETRY_SECONDS."""
         if self.eleven_key and self.eleven_voice:
             out = base.with_suffix(".mp3")
             if self._elevenlabs_to_file(text, out):
                 self.last_route = "elevenlabs"
                 return out
         if time.time() >= self._edge_down_until:
+            from core.live_voice import TooLong
+
             out = base.with_suffix(".mp3")
-            voice = self.voice_for(text)
+            chain = self.voice_chain(text)
+            failed: list[tuple[str, Exception]] = []
             if self._live_ready():
-                try:
-                    out.write_bytes(self.live.synthesize(text, voice, self.rate, self.pitch))
-                    self._live_failures = 0
-                    self._last_edge = time.time()
-                    self.last_route = "live"
+                too_long = False
+                for voice in chain:
+                    try:
+                        audio = self.live.synthesize(text, voice, self.rate, self.pitch)
+                    except TooLong:
+                        too_long = True             # edge-tts splits long text itself
+                        break
+                    except Exception as e:
+                        failed.append((voice, e))
+                        if _voice_trouble(e):
+                            continue                # that voice; the next may answer
+                        break                       # the connection itself: hung, refused
+                    out.write_bytes(audio)
+                    self._made_it(voice, failed, "live")
                     return out
+                if failed and not too_long:
+                    self._live_failed(failed[-1][1])
+            # One connection per sentence: the voices the open connection
+            # didn't get to, or, when it failed them all, the first choice.
+            tried = {v for v, _e in failed}
+            for voice in [v for v in chain if v not in tried] or chain[:1]:
+                try:
+                    asyncio.run(self._edge_to_file(text, out, voice))
                 except Exception as e:
-                    self._live_failed(e)
-            try:
-                asyncio.run(self._edge_to_file(text, out, voice))
-                self._last_edge = time.time()
-                self.last_route = "edge"
+                    failed.append((voice, e))
+                    if _voice_trouble(e):
+                        continue
+                    break                           # refused or unreachable: no voice will do
+                self._made_it(voice, failed, "edge")
                 return out
-            except Exception as e:
-                self._edge_down_until = time.time() + EDGE_RETRY_SECONDS
-                print(f"[voice] Microsoft's online voice failed ({str(e)[:90]}). "
-                      f"Using this computer's voice for the next "
-                      f"{EDGE_RETRY_SECONDS // 60} minutes. If this keeps "
-                      f"happening, run: pip install -U edge-tts")
+            self._nothing_made(failed)
         if os.name == "nt":
             out = base.with_suffix(".wav")
-            self._sapi_to_file(text, out)
+            try:
+                self._sapi_to_file(text, out)
+            except NoSystemVoice as e:
+                out.unlink(missing_ok=True)
+                raise NoSystemVoice(f"Microsoft's voices didn't answer, and {e}; "
+                                    f"the reply is on screen") from e
             self.last_route = "system"
             return out
         raise RuntimeError("the online voice is unavailable")
+
+    def _made_it(self, voice: str, failed: list, route: str) -> None:
+        """`voice` made the sentence over `route`; the voices that failed
+        before it, on a connection that works, rest."""
+        for other, exc in failed:
+            if other != voice and _voice_trouble(exc):
+                self._rest(other, exc, voice)
+        # Its strikes stay: a voice failing a third of the time (Madhur, 2 Dec)
+        # would otherwise cost a ~3 s stall every few minutes, forever.
+        self._resting.pop(voice, None)
+        if route == "live":
+            self._live_failures = 0
+        self._no_audio = 0
+        self._last_edge = time.time()
+        self.last_route = route
+        self.last_voice = voice
+
+    def _rest(self, voice: str, exc: Exception, instead: str) -> None:
+        """Try `voice` last for a while: VOICE_REST_SECONDS, doubling with
+        each failure this session, up to VOICE_REST_MAX."""
+        strikes = self._strikes.get(voice, 0) + 1
+        self._strikes[voice] = strikes
+        seconds = min(VOICE_REST_MAX, VOICE_REST_SECONDS * 2 ** (strikes - 1))
+        self._resting[voice] = time.time() + seconds
+        why = "sent no audio" if _no_audio(exc) else "dropped the connection"
+        self.warn(f"Microsoft's voice {voice} {why}; using {instead} instead for "
+                  f"{max(1, seconds // 60)} minutes.", key=f"rest:{voice}")
+
+    def _nothing_made(self, failed: list) -> None:
+        """No Microsoft voice could make the sentence. Decide whether the
+        next sentence should try Microsoft again."""
+        if failed and all(_voice_trouble(e) for _v, e in failed):
+            self._no_audio += 1
+            if self._no_audio < NO_AUDIO_MAX:
+                self.warn("Microsoft's voices sent no audio for that sentence; trying "
+                          "again on the next one.", key="no-audio")
+                return
+            self._no_audio = 0
+            wait, why = EDGE_RETRY_SECONDS, "sent no audio for several sentences in a row"
+        elif any("403" in str(e) for _v, e in failed):
+            exc = next(e for _v, e in failed if "403" in str(e))
+            wait, why = EDGE_RETRY_SECONDS, f"refused the request ({str(exc)[:60]})"
+        else:
+            exc = failed[-1][1] if failed else "no voice to try"
+            wait, why = EDGE_BLIP_SECONDS, f"didn't answer ({str(exc)[:60]})"
+        self._edge_down_until = time.time() + wait
+        print(f"[voice] Microsoft's online voice {why}. Using this computer's voice "
+              f"for the next {max(1, wait // 60)} minutes"
+              + (". If this keeps happening, run: pip install -U edge-tts"
+                 if wait == EDGE_RETRY_SECONDS else "."))
+
+    def warn(self, message: str, key: str | None = None) -> None:
+        """Print a voice problem once a minute at most: every sentence of a
+        reply failing the same way would otherwise print it each time."""
+        key = key or message
+        now = time.time()
+        if now - self._warned.get(key, 0.0) < 60:
+            return
+        self._warned[key] = now
+        print(f"[voice] {message}")
 
     def _live_ready(self) -> bool:
         return self.live is not None and time.time() >= self._live_off_until
@@ -314,7 +514,7 @@ class Speaker:
                     audio = self.render(text, base)
                 except Exception as e:
                     if not self._say_with_system_voice(text):
-                        print(f"[voice] couldn't speak that ({e}).")
+                        self.warn(f"couldn't speak that ({e}).", key="couldn't speak")
                     return
 
                 self.is_speaking.set()
@@ -425,6 +625,13 @@ class SpeechQueue:
             self._generation += 1
         self.speaker.stop()
 
+    def _warn(self, message: str) -> None:
+        warn = getattr(self.speaker, "warn", None)
+        if callable(warn):
+            warn(message, key="couldn't speak")
+        else:
+            print(f"[voice] {message}")
+
     def _finished_one(self) -> None:
         with self._lock:
             self._pending = max(0, self._pending - 1)
@@ -438,19 +645,20 @@ class SpeechQueue:
             if generation != self._generation:
                 self._finished_one()
                 continue
+            error = None
             if audio is None:
                 self._count += 1
                 base = Path(tempfile.gettempdir()) / f"jarvis_tts_{os.getpid()}_{self._count}"
                 keep = False
                 try:
                     audio = self.speaker.render(text, base)
-                except Exception:
-                    audio = None       # the play loop tries the system voice instead
-            self._audio.put((generation, audio, text, keep))
+                except Exception as e:
+                    audio, error = None, e   # the play loop tries the system voice instead
+            self._audio.put((generation, audio, text, keep, error))
 
     def _play_loop(self) -> None:
         while True:
-            generation, audio, text, keep = self._audio.get()
+            generation, audio, text, keep, error = self._audio.get()
             try:
                 if generation == self._generation:
                     if self.first_audio is None and self.turn_started is not None:
@@ -465,9 +673,9 @@ class SpeechQueue:
                         if audio is not None:
                             self.speaker.play_file(audio)
                         elif not self.speaker._say_with_system_voice(text):
-                            print("[voice] couldn't speak that sentence.")
+                            self._warn(f"couldn't speak that ({error or 'no voice'}).")
             except Exception as e:
-                print(f"[voice] couldn't speak that ({e}).")
+                self._warn(f"couldn't speak that ({e}).")
             finally:
                 if audio is not None and not keep:
                     try:

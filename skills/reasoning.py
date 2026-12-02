@@ -1,0 +1,122 @@
+"""Hard problems go to a stronger model that thinks before it answers.
+
+The everyday model (assistant.model) runs with minimal thinking, for speed.
+It's right on everyday maths, but it counted the ways to tile a 2x10 board
+with dominoes and L-trominoes as 4,860 (the answer is 1,255), where
+gemini-3-flash-preview with "low" thinking was right. Measured 2 Dec 2026,
+streamed, seconds to its first words (every answer right):
+
+                 easy (probability)   medium (brake heat)   hard (tiling)
+    low                4.5                  4.4                 13.6
+    medium             4.2                  5.3                 33.7
+    high               5.6                 11.7                 55.2
+
+Hence "low" (assistant.reasoning_thinking). The pro models answer 429 on
+the free tier (they need billing); add one to assistant.reasoning_models
+once it's enabled.
+
+Latency: the answer is streamed straight into the voice through
+Registry.speak() as it's written, and returned as a SpokenAnswer, so the
+brain ends the turn there instead of passing it back through the everyday
+model (one round trip, ~1-2 s, saved, and nothing said twice).
+"""
+
+from __future__ import annotations
+
+from google.genai import types
+
+from core import gemini
+from skills.registry import SpokenAnswer, boolean, obj, s
+
+SPEECH = ("You solve hard problems for {name}, a voice assistant talking to {user}. "
+          "Work it out carefully, then answer for SPEECH: the result first, in one "
+          "sentence, then the key steps in two to five short sentences. Plain words "
+          "only: no markdown, no LaTeX, no lists, no symbols a voice can't read; say "
+          "'x squared', 'pi over four', 'the square root of two'. Give units and "
+          "sensible rounding. Never mention code, tools or checking your work.")
+WRITTEN = ("You solve hard problems for {name}, an AI assistant. Work it out carefully, "
+           "then give the full worked solution: the result first, then every step, with "
+           "equations in LaTeX between $...$ (inline) or $$...$$ (on their own line), "
+           "and units throughout. It will be written into a document or used for a "
+           "further step, not read aloud.")
+
+# Stray markdown or LaTeX would be read out symbol by symbol. Removed per
+# character, so it works on streamed pieces that split a "**" in two.
+_UNSPEAKABLE = str.maketrans("", "", "*`#$\\")
+
+
+def solve_carefully(reg, problem: str, speak_answer: bool = True,
+                    check_with_code: bool = False, llm=None) -> str:
+    cfg = reg.cfg
+    llm = llm or gemini.shared(cfg)
+    chain = list(cfg.get("assistant.reasoning_models") or []) or cfg.models
+    level = str(cfg.get("assistant.reasoning_thinking", "low")).upper()
+    timeout = float(cfg.get("assistant.reasoning_timeout_seconds", 90))
+    config = types.GenerateContentConfig(
+        system_instruction=(SPEECH if speak_answer else WRITTEN).format(
+            name=cfg.assistant_name, user=cfg.user_name),
+        thinking_config=types.ThinkingConfig(
+            thinking_level=(getattr(types.ThinkingLevel, level, None)
+                            or getattr(types.ThinkingLevel, "LOW", None))),
+        tools=([types.Tool(code_execution=types.ToolCodeExecution())]
+               if check_with_code else None),
+        # Without it the SDK prints an "automatic function calling" warning
+        # into the console on every call.
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        max_output_tokens=int(cfg.get("assistant.reasoning_max_tokens", 8192)),
+        # Thinking on a hard problem can outlast the everyday 20 s deadline.
+        http_options=gemini.long_request(timeout),
+    )
+    pieces: list[str] = []
+    spoken = False
+    try:
+        for chunk, _model in llm.stream(contents=[problem], config=config, models=chain):
+            cand = chunk.candidates[0] if chunk.candidates else None
+            content = getattr(cand, "content", None)
+            for p in (getattr(content, "parts", None) or []) if content else []:
+                if not p.text or getattr(p, "thought", False):
+                    continue        # thoughts, code it ran, the code's output
+                text = p.text.translate(_UNSPEAKABLE) if speak_answer else p.text
+                pieces.append(text)
+                if speak_answer and reg.speak(text):
+                    spoken = True
+            if reg.cancelled():
+                break               # the user cut in: keep what they heard
+    except gemini.AllModelsBusy:
+        return ("NOT SOLVED: every reasoning model is busy right now. Answer from "
+                "your own knowledge if you can, and say it hasn't been checked.")
+    except Exception as e:
+        if not pieces:
+            return f"Couldn't reach the reasoning model: {gemini.short_error(e)}"
+        pieces.append(" (The connection dropped before the end.)")
+    answer = "".join(pieces).strip()
+    if not answer:
+        return "The reasoning model sent back no answer. Answer it yourself if you can."
+    return SpokenAnswer(answer, spoken) if speak_answer else answer
+
+
+def register(reg) -> None:
+    reg.add("solve_carefully",
+            "Hand a HARD problem to a stronger model that reasons step by step "
+            "before answering: multi-step maths (algebra, calculus, combinatorics, "
+            "probability, proofs), physics, chemistry, biology and engineering "
+            "calculations, statistics, logic puzzles, algorithms, design trade-offs "
+            "with numbers. Use it when a wrong answer would matter and the question "
+            "needs more than recall or a single formula. Not for simple arithmetic "
+            "(calculate), unit conversions, definitions or facts: answer those "
+            "yourself, it's faster. Takes about 5 to 15 seconds. With speak_answer "
+            "its answer is spoken to the user directly and ends your reply.",
+            obj({"problem": s("The complete problem: every number, unit and "
+                              "condition the user gave, plus any context from "
+                              "the conversation it depends on."),
+                 "speak_answer": boolean("true (default): the user hears the answer "
+                                         "now, spoken directly. false: you get the "
+                                         "full worked solution back for a next step, "
+                                         "such as writing it into a document."),
+                 "check_with_code": boolean("true only for heavy number crunching "
+                                            "(long arithmetic, statistics on a list of "
+                                            "numbers, iterations): it verifies with "
+                                            "Python, about two seconds slower.")},
+                ["problem"]),
+            lambda problem, speak_answer=True, check_with_code=False:
+                solve_carefully(reg, problem, speak_answer, check_with_code))

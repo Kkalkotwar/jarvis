@@ -130,6 +130,14 @@ class Speaker:
         # True while audio is playing — the microphone checks this so
         # JARVIS never transcribes its own voice.
         self.is_speaking = threading.Event()
+        # Interrupt by voice (core/echo.py): Ears sets `echo` to its
+        # EchoGuard, which is told what plays and when. _gain is JARVIS's own
+        # playback volume, lowered while it checks it heard the user (pygame
+        # resets it at every load, so it's applied each time).
+        self.echo = None
+        self._gain = 1.0
+        self._paused = threading.Event()
+        self._decoded: dict = {}      # path -> samples, for clips played again (acks)
 
         self._mixer_ready = False
         self._lock = threading.Lock()
@@ -531,16 +539,88 @@ class Speaker:
 
     def play_file(self, audio: Path) -> None:
         """Play one rendered file, blocking until it ends or stop() cuts it
-        off. The caller holds self._lock and manages is_speaking."""
+        off; pause() holds it here until resume() or stop(). The caller holds
+        self._lock and manages is_speaking."""
         import pygame
 
         pygame.mixer.music.load(str(audio))
+        pygame.mixer.music.set_volume(self._gain)       # a load resets it to full
+        t_call = time.perf_counter()
+        if self.echo is not None:
+            self.echo.clip_pending(t_call)              # no decisions till it knows what
         pygame.mixer.music.play()
-        while pygame.mixer.music.get_busy():
+        self._tell_echo(audio, t_call)
+        # get_busy() is False while paused (pygame 2), hence the flag
+        while pygame.mixer.music.get_busy() or self._paused.is_set():
             pygame.time.Clock().tick(30)
         pygame.mixer.music.unload()
+        if self.echo is not None:
+            self.echo.clip_ended(time.perf_counter())
+
+    def _tell_echo(self, audio: Path, t_call: float) -> None:
+        """Tell the echo guard what just started playing. Decoding at 16 kHz
+        takes 13-19 ms here, after play(), so it never delays the voice;
+        its echo reaches the mic ~85 ms after play()."""
+        if self.echo is None:
+            return
+        try:
+            key = (str(audio), audio.stat().st_mtime)
+            samples = self._decoded.get(key)
+            if samples is None:
+                from faster_whisper.audio import decode_audio
+
+                samples = decode_audio(str(audio), sampling_rate=16000)
+                if len(self._decoded) > 16:
+                    self._decoded.clear()
+                self._decoded[key] = samples
+            from core.echo import system_gain
+
+            self.echo.clip_started(samples, t_call, system_gain())
+        except Exception:
+            self.echo.clip_unknown(t_call)
+
+    def duck(self, gain: float) -> None:
+        """JARVIS's own volume: lowered (0.25) while it checks it heard the
+        user talk over it, back to 1.0 after."""
+        self._gain = float(gain)
+        try:
+            import pygame
+
+            pygame.mixer.music.set_volume(self._gain)
+        except Exception:
+            pass
+        if self.echo is not None:
+            self.echo.set_gain(self._gain, time.perf_counter())
+
+    def pause(self) -> None:
+        """Hold the sentence playing now (the user is talking over it)."""
+        self._paused.set()                 # first: play_file must not take it as the end
+        try:
+            import pygame
+
+            pygame.mixer.music.pause()
+        except Exception:
+            pass
+        if self.echo is not None:
+            self.echo.paused(time.perf_counter())
+
+    def resume(self) -> None:
+        """Carry on where pause() stopped, at full volume."""
+        if not self._paused.is_set():
+            return
+        self.duck(1.0)
+        try:
+            import pygame
+
+            pygame.mixer.music.unpause()
+        except Exception:
+            pass
+        if self.echo is not None:
+            self.echo.resumed(time.perf_counter())
+        self._paused.clear()
 
     def stop(self) -> None:
+        self._paused.clear()
         try:
             import pygame
 
@@ -554,6 +634,10 @@ class Speaker:
             except Exception:
                 pass
         self.is_speaking.clear()
+        if self.echo is not None:
+            self.echo.stopped(time.perf_counter())
+        if self._gain != 1.0:
+            self.duck(1.0)
 
 
 class SpeechQueue:
@@ -566,9 +650,11 @@ class SpeechQueue:
     ahead of playback.
 
     stop() drops everything queued and cuts off the current sentence (for
-    interrupting). Speaker.is_speaking stays set from the first queued
-    sentence until the last one finishes, gaps included, so the wake word
-    never hears JARVIS between sentences.
+    interrupting). pause() holds the reply where it is while JARVIS listens
+    to the user cutting in; resume() carries on if that was nothing.
+    Speaker.is_speaking stays set from the first queued sentence until the
+    last one finishes, gaps included, so the wake word never hears JARVIS
+    between sentences.
 
     on_start, if set, is called with each sentence's text the moment it
     starts playing: jarvis.py prints it there, so the text on screen keeps
@@ -585,6 +671,8 @@ class SpeechQueue:
         self._pending = 0
         self._idle = threading.Event()
         self._idle.set()
+        self._go = threading.Event()   # cleared while paused
+        self._go.set()
         self._count = 0
         self.turn_started: float | None = None   # perf_counter() at start_turn()
         self.first_audio: float | None = None    # start_turn() -> first sentence playing
@@ -624,6 +712,25 @@ class SpeechQueue:
         with self._lock:
             self._generation += 1
         self.speaker.stop()
+        self._go.set()
+
+    def pause(self) -> None:
+        """Hold the reply: the sentence playing now pauses and the next one
+        waits, until resume() or stop()."""
+        self._go.clear()
+        pause = getattr(self.speaker, "pause", None)
+        if callable(pause):
+            pause()
+
+    def resume(self) -> None:
+        resume = getattr(self.speaker, "resume", None)
+        if callable(resume):
+            resume()
+        self._go.set()
+
+    @property
+    def paused(self) -> bool:
+        return not self._go.is_set()
 
     def _warn(self, message: str) -> None:
         warn = getattr(self.speaker, "warn", None)
@@ -659,6 +766,7 @@ class SpeechQueue:
     def _play_loop(self) -> None:
         while True:
             generation, audio, text, keep, error = self._audio.get()
+            self._go.wait()                # paused: the user may be cutting in
             try:
                 if generation == self._generation:
                     if self.first_audio is None and self.turn_started is not None:

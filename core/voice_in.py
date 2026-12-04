@@ -164,6 +164,96 @@ def sounds_unfinished(text: str) -> bool:
     return False
 
 
+def _plain_words(text: str) -> list[str]:
+    return re.sub(r"[^\w\s']", " ", (text or "").lower()).split()
+
+
+def own_words(heard: str, said: str) -> bool:
+    """True when what Whisper heard after an interruption is mostly JARVIS's
+    own voice: a run of `said`, what it was saying around then. A false
+    alarm then (a noise, nothing), and the reply carries on. One or two
+    words ("Stop.") always count as the user's."""
+    h, s = _plain_words(heard), _plain_words(said)
+    if len(h) < 3 or not s:
+        return False
+    import difflib
+
+    m = difflib.SequenceMatcher(a=h, b=s, autojunk=False)
+    return sum(b.size for b in m.get_matching_blocks()) >= 0.7 * len(h)
+
+
+def strip_own_words(heard: str, said: str) -> str:
+    """Drop a leading run of JARVIS's own words (two or more, as said) that
+    Whisper caught under the start of an interruption: "the same stiffness.
+    No, I meant the bracket." -> "No, I meant the bracket."."""
+    tokens = (heard or "").split()
+    plain = [re.sub(r"[^\w']", "", t.lower()) for t in tokens]
+    said_text = " " + " ".join(_plain_words(said)) + " "
+    for k in range(len(tokens) - 1, 1, -1):
+        run = " ".join(p for p in plain[:k] if p)
+        if run and f" {run} " in said_text:
+            return " ".join(tokens[k:]).strip()
+    return (heard or "").strip()
+
+
+# Said over JARVIS to make it stop, not a request for the model: it just
+# stops and listens again. "Let's stop." (the 4 Dec live test) went to the
+# model as a request, hence the lead-ins.
+_STOP_REQUEST = re.compile(
+    r"^(?:(?:okay|ok|jarvis|please|hey|oh|no|yes|yeah|right|let'?s|let us|just|so|"
+    r"(?:can|could|will|would) you|you can)\b[\s,.!]*)*"
+    r"(?:stop(?: it| talking| there| now| that)?|wait(?: a (?:second|sec|minute|moment))?|hold on|"
+    r"hang on|one (?:second|sec|moment|minute)|(?:that'?s )?enough|(?:be )?quiet|shut up|"
+    r"pause|never ?mind|cancel(?: that| it)?|okay|ok|thanks|thank you|got it|alright|"
+    r"all right|fine)\b"
+    r"(?:[\s,.!]*\b(?:jarvis|please|now|thanks|thank you|okay|ok|stop|enough|for now))*"
+    r"[\s.,!?]*$",
+    re.I)
+_FILLER_WORDS = {"um", "umm", "uh", "uhh", "uhm", "hmm", "mm", "mhm", "hm", "ah", "er", "erm", "oh"}
+
+
+def is_stop_request(text: str) -> bool:
+    """"Stop.", "Okay, okay.", "Wait, Jarvis.", "That's enough, thanks.",
+    "Let's stop.", "Can you stop?"."""
+    return bool(_STOP_REQUEST.match((text or "").strip()))
+
+
+# What the word check (a short voiced sound over JARVIS that Silero didn't
+# confirm) accepts: a stop word near the start, including how Whisper base
+# misheard the user's own over JARVIS's voice on 4 Dec ("Stop." as "Strobe."
+# and "Stroke", "Hold on." as "Hold up."; leftovers of JARVIS's words may
+# follow: "Hold on, we'll take it."). Acknowledgements ("Thank you.", "Okay.")
+# don't count: Whisper writes those for coughs and knocks.
+_STOP_WORD = re.compile(
+    r"^(?:(?:okay|ok|jarvis|please|hey|oh|no|just|let'?s|so)\b[\s,.!]*){0,2}"
+    r"(?:stop\w*|stob|stoop|strobe|stroke|wait\w*|weight|hold on|hold up|hold it|hang on|"
+    r"(?:that'?s )?enough|(?:be )?quiet|shut up|pause|cancel|no)\b", re.I)
+
+
+def is_stop_word(text: str) -> bool:
+    """True when a word check's text starts with a stop word: "Stop.",
+    "Strobe.", "No, no.", "Hold on, we'll take it.", "Jarvis, wait."."""
+    return bool(_STOP_WORD.match((text or "").strip()))
+
+
+# Said aside, not to stop anything: before JARVIS has said a word, "Thank
+# you." is no interruption (and it's also what Whisper makes of a cough).
+_ASIDE = re.compile(r"^(?:(?:okay|ok|oh|yes|yeah|right|jarvis)\b[\s,.!]*)*"
+                    r"(?:okay|ok|thanks|thank you|thanks for watching|got it|alright|"
+                    r"all right|fine|yes|yeah|sure|you|bye)\b(?:[\s,.!]*\b(?:jarvis|so much))*"
+                    r"[\s.,!?]*$", re.I)
+
+
+def is_aside(text: str) -> bool:
+    """"Thank you.", "Okay.", "Got it, Jarvis.": acknowledgement, not a request."""
+    return bool(_ASIDE.match((text or "").strip()))
+
+
+def is_filler(text: str) -> bool:
+    words = _plain_words(text)
+    return bool(words) and all(w in _FILLER_WORDS for w in words)
+
+
 def echoes_prompt(text: str, prompt: str) -> bool:
     """Whisper sometimes 'hears' its own prompt (the speech hint and
     vocabulary) in a cough or a burst of noise. True when the text is
@@ -252,6 +342,8 @@ class Endpointer:
         self.elapsed = 0.0
         self.last_speech = -1        # index in chunks of the latest speech block
         self._quiet = 0.0
+        self.confirmed = True        # see prime()
+        self._confirm_left = 0.0
 
     @property
     def quiet(self) -> float:
@@ -260,9 +352,19 @@ class Endpointer:
 
     def feed(self, block: np.ndarray) -> bool:
         """Take one block; True means stop recording now."""
-        level = self.keep_level if self.started else self.start_level
+        level = self.keep_level if self.started and self.confirmed else self.start_level
         speech = float(self.is_speech(block)) >= level
         self.elapsed += self.block_seconds
+        if not self.confirmed:
+            # primed by an interruption: real speech must follow soon
+            self._recent.append(speech)
+            if sum(self._recent) >= self.start_blocks:
+                self.confirmed = True
+            else:
+                self._confirm_left -= self.block_seconds
+                if self._confirm_left <= 0:
+                    self.chunks.append(block)
+                    return True
         if not self.started:
             self._preroll.append(block)
             self._recent.append(speech)
@@ -282,6 +384,25 @@ class Endpointer:
             if self._quiet >= self.silence_seconds:
                 return True
         return self.elapsed >= self.max_seconds
+
+    def prime(self, audio: np.ndarray, block: int, confirm_seconds: float | None = None) -> None:
+        """Start already recording, with `audio` as speech up to its end: an
+        interruption EchoGuard caught while the user was mid-word. With
+        `confirm_seconds`, speech (at start_level, as for any start) must
+        follow within that long or recording stops there with `confirmed`
+        False: a noise taken for a voice, or a short word already over. On
+        4 Dec, typing after a false alarm kept one going for 11 s."""
+        audio = np.asarray(audio, dtype="float32").ravel()
+        self.chunks.extend(audio[i:i + block] for i in range(0, len(audio), block))
+        if self.chunks:
+            self.started = True
+            self.last_speech = len(self.chunks) - 1
+            self._quiet = 0.0
+            self.elapsed += len(audio) / block * self.block_seconds
+            if confirm_seconds is not None:
+                self.confirmed = False
+                self._confirm_left = confirm_seconds
+                self._recent.clear()
 
     def audio(self) -> np.ndarray | None:
         if not self.started or not self.chunks:
@@ -350,14 +471,20 @@ class Mic:
                 q.put(item)
 
     @contextmanager
-    def listening(self, preroll: float = 0.0):
+    def listening(self, preroll: float = 0.0, since: float | None = None):
         """A queue of (time, block, echo) from now on, starting with up to
         `preroll` seconds recorded just before, though never anything from
-        before JARVIS last stopped talking."""
+        before JARVIS last stopped talking. With `since`, it starts with every
+        block that arrived after that time instead, echo or not: the user
+        cutting in (what they said over JARVIS's voice is wanted)."""
         q: queue.Queue = queue.Queue()
         with self._lock:
             n = int(round(preroll * SAMPLE_RATE / self.block))
-            if n > 0:
+            if since is not None:
+                for item in self._history:
+                    if item[0] > since:
+                        q.put(item)
+            elif n > 0:
                 recent = list(self._history)[-n:]
                 start = 0
                 for i in range(len(recent) - 1, -1, -1):
@@ -480,6 +607,28 @@ class Ears:
         self._vad: SileroStream | None = None
         self._vad_failed = False
         self.noise_floor = 0.006  # updated by calibrate()
+        self._closing = threading.Event()
+
+        # Interrupt by voice (core/echo.py): told what JARVIS plays (by the
+        # Speaker) and fed every mic block (prepare()), it tells the user's
+        # voice from JARVIS's own coming back through the speakers.
+        # word_accept decides what a word check (a short voiced sound Silero
+        # didn't confirm) must say to stop JARVIS; jarvis.py widens it to
+        # yes/no while it asks a question.
+        self.word_accept = is_stop_word
+        self.cut_in_confirm = float(cfg.get("voice.cut_in_confirm_seconds", 0.7))
+        self.guard = None
+        if cfg.get("voice.barge_in", True):
+            try:
+                from core.echo import EchoGuard
+
+                self.guard = EchoGuard(margin_db=float(cfg.get("voice.barge_in_margin_db", 12)),
+                                       state_file=cfg.data_dir / "echo.json")
+                if speaker is not None:
+                    speaker.echo = self.guard
+            except Exception as e:
+                print(f"[ears] interrupt by voice unavailable ({e}).")
+                self.guard = None
 
     # ------------------------------------------------------------------
     # Setup
@@ -505,6 +654,7 @@ class Ears:
         self.mic.start()
         self.speech_test()
         self.calibrate()
+        self._start_guard()
         model = self.load_whisper()
 
         def warm() -> None:
@@ -517,6 +667,90 @@ class Ears:
                 pass
 
         threading.Thread(target=warm, daemon=True, name="whisper-warmup").start()
+
+    def _start_guard(self) -> None:
+        """Feed the echo guard every mic block for the rest of the session:
+        it keeps learning the room and JARVIS's own voice between turns and
+        acts only while jarvis.py has it armed. Silero runs for it on the
+        masked signal (JARVIS's echo taken out), and short voiced sounds get
+        a word check here (_check_word). About 1.5 ms of work per 64 ms block
+        on this laptop, on its own thread."""
+        if self.guard is None:
+            return
+        try:
+            self.guard.speech_prob = SileroStream()   # its own state, beside listen()'s
+        except Exception:
+            self.guard.speech_prob = None
+        self.guard.on_check = self._check_word
+        from core.echo import system_gain
+
+        system_gain()                  # starts the volume reader: ready by the greeting
+
+        def run() -> None:
+            failed = False
+            with self.mic.listening() as blocks:
+                while not self._closing.is_set():
+                    try:
+                        at, block, _echo = blocks.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    try:
+                        self.guard.feed(at, block)
+                    except Exception as e:
+                        if not failed:
+                            print(f"[ears] interrupt by voice stopped working ({e}).")
+                        failed = True
+
+        threading.Thread(target=run, daemon=True, name="echo-guard").start()
+
+    def _check_word(self, audio: np.ndarray) -> None:
+        """The guard heard a short voiced sound over JARVIS that Silero
+        didn't call speech: a cough, or a quick "Stop." (Silero scored the
+        user's own at 0.00). Whisper decides, on a thread of its own, while
+        JARVIS carries on; the guard barges in only for what word_accept
+        takes (a stop word) when Whisper is sure it heard words at all."""
+        guard = self.guard
+
+        def run() -> None:
+            text, sure = "", False
+            try:
+                text, sure = self.transcribe_word(audio)
+            except Exception:
+                pass
+            accepted = False
+            if text and sure:
+                try:
+                    accepted = bool(self.word_accept(text))
+                except Exception:
+                    accepted = False
+            if guard is not None:
+                guard.word_checked(text, accepted)
+
+        threading.Thread(target=run, daemon=True, name="word-check").start()
+
+    def transcribe_word(self, audio: np.ndarray) -> tuple[str, bool]:
+        """A word check: (text, sure). No speech filter (Silero drops short
+        words), no prompt or vocabulary (with a prompt of stop words, Whisper
+        wrote "That's enough." for coughs and knocks), no random retries
+        (temperature 0: same answer every time, and quicker). `sure`: Whisper
+        thinks it heard speech and is confident in the words. On the 4 Dec
+        recording the user's commands scored no-speech 0.14-0.28, average
+        log-probability -0.6 to -1.1; noises 0.34-0.56 and -1.15 to -1.6."""
+        model = self.load_whisper()
+        segments, _info = model.transcribe(
+            np.asarray(audio, dtype="float32"),
+            language=self.language,
+            beam_size=self.beam_size,
+            temperature=0.0,
+            vad_filter=False,
+            without_timestamps=True,
+            condition_on_previous_text=False,
+        )
+        segments = list(segments)
+        text = collapse_repeats(" ".join(s.text.strip() for s in segments).strip())
+        sure = bool(segments) and all(s.no_speech_prob <= 0.45 and s.avg_logprob >= -1.2
+                                      for s in segments)
+        return text, sure
 
     def _load_wake_model(self):
         if self._oww_model is not None:
@@ -552,6 +786,8 @@ class Ears:
             rms = [float(np.sqrt(np.mean(b ** 2))) for b in blocks]
             self.noise_floor = float(min(max(0.004, np.median(rms) * 3.0), 0.03))
             print(f"[ears] noise floor set to {self.noise_floor:.4f}")
+            if self.guard is not None:
+                self.guard.learn_noise(blocks)
         except Exception as e:
             print(f"[ears] calibration skipped ({e}); using default threshold.")
 
@@ -664,8 +900,15 @@ class Ears:
             return ""
         return text
 
-    def listen(self) -> str:
+    def listen(self, lead_in: np.ndarray | None = None, since: float | None = None) -> str:
         """Record one utterance and return the text ('' if nothing was said).
+
+        With `lead_in` (the user cut in: EchoGuard.capture()'s audio from
+        just before they started) the recording is already under way: it
+        starts with that audio and carries on with every block after
+        `since`, JARVIS's echo tags ignored, since JARVIS has gone quiet.
+        Speech must follow within voice.cut_in_confirm_seconds or it stops
+        there; last_timing["confirmed"] says which (Endpointer.prime).
 
         Transcription starts speculatively once you've been quiet for
         voice.speculate_after_seconds. Talk again and that guess is dropped
@@ -693,15 +936,21 @@ class Ears:
         guess: _Guess | None = None
         speech_end = None
         held = False       # the last pause ran long: what came before sounded unfinished
+        cut_in = lead_in is not None and len(lead_in) > 0
+        if cut_in:
+            ep.prime(lead_in, self.mic.block, confirm_seconds=self.cut_in_confirm)
+            speech_end = time.perf_counter()
+            self._notify(self.on_speech)
         # Wall-clock backstop in case the device stops delivering audio.
         deadline = time.perf_counter() + self.max_listen + 3
-        with self.mic.listening(PREROLL_SECONDS) as blocks:
+        source = self.mic.listening(since=since) if cut_in else self.mic.listening(PREROLL_SECONDS)
+        with source as blocks:
             while time.perf_counter() < deadline:
                 try:
                     at, block, echo = blocks.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                if echo:
+                if echo and not cut_in:
                     continue
                 before, was_started = ep.last_speech, ep.started
                 stop = ep.feed(block)
@@ -729,6 +978,7 @@ class Ears:
 
         audio = ep.audio()
         if audio is None or len(audio) < SAMPLE_RATE * 0.3:
+            self.last_timing = {"confirmed": ep.confirmed}
             return ""
         text = guess.result() if guess is not None and guess.key == ep.last_speech else None
         guessed = text is not None
@@ -736,7 +986,7 @@ class Ears:
             text = self.transcribe(audio)
         self.last_timing = {"speech_end": speech_end, "heard": time.perf_counter(),
                             "guessed": guessed, "held": held,
-                            "seconds": len(audio) / SAMPLE_RATE}
+                            "seconds": len(audio) / SAMPLE_RATE, "confirmed": ep.confirmed}
         return text
 
     @staticmethod
@@ -748,5 +998,8 @@ class Ears:
                 pass            # a warm-up problem must never stop listening
 
     def close(self):
+        self._closing.set()
+        if self.guard is not None:
+            self.guard.save()           # this session's echo, a head start for the next
         self.mic.close()
         self._oww_model = None

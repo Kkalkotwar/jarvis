@@ -918,6 +918,549 @@ check("run_python/run_shell require purpose", lambda: _expect(
     all("purpose" in reg.get(t)["input_schema"]["required"] for t in ("run_python", "run_shell")),
     True))
 
+print("\n=== interrupt by voice: the user over JARVIS's own voice (Phase 4) ===")
+from core.echo import EchoGuard
+def _voice(seconds, f0, seed, level_db=-20.0):
+    """Speech-like test audio: a harmonic tone with a wandering pitch, each
+    0.2 s syllable its own vowel (three formants: what makes two real voices
+    differ band by band at any moment), with pauses between words."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * 16000)
+    t = np.arange(n) / 16000
+    pitch = f0 * (1 + 0.1 * np.sin(2 * np.pi * 0.6 * t + seed))
+    phase = 2 * np.pi * np.cumsum(pitch) / 16000
+    syl = (t / 0.2).astype(int)
+    F = rng.uniform([300, 900, 2400], [850, 2300, 3400], size=(syl.max() + 1, 3))
+    x = np.zeros(n)
+    for k in range(1, 40):
+        fk = k * pitch
+        w = sum(1.0 / (1 + ((fk - F[syl, j]) / (80 + 40 * j)) ** 2) for j in range(3))
+        x += w / np.sqrt(k) * np.sin(k * phase)
+    x = x * (np.sin(2 * np.pi * 2.5 * t + seed) > -0.2) * np.repeat(rng.random(n // 4000 + 1) > 0.2,
+                                                                    4000)[:n]
+    x /= np.sqrt(np.mean(x ** 2)) + 1e-12
+    return (x * 10 ** (level_db / 20)).astype("float32")
+_IR = np.zeros(400)
+_IR[0] = 1.0
+_IR[1:] = np.random.default_rng(7).normal(0, 0.05, 399) * np.exp(-np.arange(399) / 80)
+def _echo_of(played, gain_db=-15.0):
+    """What the laptop's mic makes of JARVIS's voice: shaped by the chassis
+    and the room, quieter, and distorted by the small speakers."""
+    y = np.convolve(played, _IR)[:len(played)] * 10 ** (gain_db / 20)
+    return (np.tanh(4 * y) / 4).astype("float32")
+def _guard_session(clips, extra=None, probs=None, seconds=None, delay=0.085):
+    """EchoGuard over a scripted session, fed block by block like the mic.
+    clips: [(t_play, samples, system_gain)] played through the speakers
+    (heard at the mic `delay` later); extra: [(t, audio)] other sounds (the
+    user); probs: [(t0, t1, p)] Silero's verdict between those times.
+    Ducking lowers the speakers for real, `delay` after on_duck."""
+    T0 = 100.0
+    total = seconds or max(t + len(s) / 16000 for t, s, _g in clips) + 1.5
+    n = int(total * 16000)
+    played = np.zeros(n, dtype="float32")
+    for t, s, gain in clips:
+        a = int((t + delay) * 16000)
+        played[a:a + len(s)] += s[:max(0, n - a)] * gain
+    loud, ducked = _echo_of(played), _echo_of(played * 0.25)
+    noise = np.random.default_rng(3).normal(0, 10 ** (-55 / 20), n).astype("float32")
+    other = np.zeros(n, dtype="float32")
+    for t, s in (extra or []):
+        a = int(t * 16000)
+        other[a:a + len(s)] += s[:max(0, n - a)]
+    duck_from = []                              # (sample index, ducked?)
+    events = []
+    clock = {"t": T0}
+    g = EchoGuard(speech_prob=lambda b: next((p for a, z, p in (probs or [])
+                                               if a <= clock["t"] - T0 < z), 0.0))
+    g.learn_noise([noise[:16000]])
+    def mark(kind, ducked_now=None):
+        events.append((kind, round(clock["t"] - T0, 3)))
+        if ducked_now is not None:
+            duck_from.append((int((clock["t"] - T0 + delay) * 16000), ducked_now))
+    g.on_duck = lambda: mark("duck", True)
+    g.on_unduck = lambda: mark("unduck", False)
+    g.on_barge = lambda: mark("barge")
+    g.arm()
+    pending = sorted(clips, key=lambda c: c[0])
+    for i in range(n // 1024):
+        clock["t"] = T0 + (i + 1) * 1024 / 16000
+        while pending and pending[0][0] + T0 <= clock["t"]:
+            t, s, gain = pending.pop(0)
+            g.clip_started(s, T0 + t, gain)
+        a, b = i * 1024, (i + 1) * 1024
+        echo_part = loud[a:b].copy()
+        for at, is_ducked in duck_from:
+            if at < b and is_ducked:
+                k = max(0, at - a)
+                echo_part[k:] = ducked[a + k:b]
+            elif at < b:
+                k = max(0, at - a)
+                echo_part[k:] = loud[a + k:b]
+        g.feed(clock["t"], echo_part + noise[a:b] + other[a:b])
+        if events and events[-1][0] == "barge":
+            break
+    return events, g
+_JARVIS = [(1.0, _voice(10, 110, 1), 1.0), (11.5, _voice(8, 105, 2), 1.0)]
+def _guard_alone():
+    events, g = _guard_session(_JARVIS)
+    assert not events, events
+    assert g.calibrated, g._seen
+    return (f"18 s of JARVIS talking, cold start: no duck, no barge-in "
+            f"(learned its echo from {g._seen} frames, delay {g.delay / 16:.0f} ms)")
+check("echo guard: JARVIS's own voice never counts as the user", _guard_alone)
+_USER_PROBS = [(15.0, 17.5, 0.9)]      # Silero on the masked signal: the user is speech
+def _guard_user():
+    events, _g = _guard_session(_JARVIS, extra=[(15.0, _voice(2.5, 210, 9, -30))],
+                                probs=_USER_PROBS)
+    kinds = [k for k, _t in events]
+    assert kinds[:1] == ["duck"] and kinds[-1:] == ["barge"], events
+    took = events[-1][1] - 15.0
+    assert 0 < took < 0.6, events
+    return f"user at their real level over JARVIS: ducked, then barged in {took * 1000:.0f} ms in"
+check("echo guard: the user talking over JARVIS is heard", _guard_user)
+def _guard_fooled_silero():
+    events, _g = _guard_session(_JARVIS, probs=[(0.0, 30.0, 0.95)])
+    assert not events, events
+    return "Silero calling everything speech: JARVIS's own voice still never over its bound"
+check("echo guard: JARVIS's voice doesn't count even if Silero says speech", _guard_fooled_silero)
+def _guard_click():
+    burst = np.random.default_rng(5).normal(0, 0.1, 240).astype("float32")     # 15 ms
+    events, _g = _guard_session(_JARVIS, extra=[(15.0, burst), (16.0, burst)])
+    assert "barge" not in [k for k, _t in events], events
+    return f"two clicks over JARVIS: {events or 'nothing'}, no barge-in"
+check("echo guard: a click is not an interruption", _guard_click)
+def _knock(seed, level=0.4):
+    """A knock on the table or the laptop: a click and two ringing modes."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(0.08 * 16000)) / 16000
+    x = rng.normal(0, 1, len(t)) * np.exp(-t / 0.002)
+    for f, tau in ((rng.uniform(150, 260), 0.012), (rng.uniform(700, 1400), 0.006)):
+        x += 2 * np.sin(2 * np.pi * f * t) * np.exp(-t / tau)
+    return (x / np.abs(x).max() * level).astype("float32")
+def _typing(seconds, seed):
+    """Key clicks, 8 a second, loud at the mic (the keyboard is under it)."""
+    rng = np.random.default_rng(seed)
+    out = np.zeros(int(seconds * 16000), dtype="float32")
+    for k in range(int(seconds * 8)):
+        a = int((k / 8 + rng.uniform(0, 0.04)) * 16000)
+        click = rng.normal(0, 0.25, 80) * np.exp(-np.arange(80) / 15)
+        out[a:a + 80] += click[:max(0, len(out) - a)].astype("float32")
+    return out
+def _guard_noises():
+    extra = [(14.0, _typing(2.0, 3))] + [(16.5 + 0.35 * k, _knock(k)) for k in range(6)]
+    events, _g = _guard_session(_JARVIS, extra=extra)
+    assert not events, events
+    return "2 s of typing and six knocks over JARVIS (Silero rejecting them): not even a duck"
+check("echo guard: typing and knocks over JARVIS do nothing", _guard_noises)
+def _cough(seed, seconds=0.35, level_db=-20.0):
+    """A cough: an explosive burst of breath noise, no steady pitch."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * 16000)
+    t = np.arange(n) / 16000
+    x = np.convolve(rng.normal(0, 1, n), np.ones(3) / 3, "same")
+    x *= np.minimum(t / 0.008, 1) * np.exp(-t / 0.12)
+    x /= np.sqrt(np.mean(x ** 2)) + 1e-12
+    return (x * 10 ** (level_db / 20)).astype("float32")
+def _guard_cough():
+    # The measured failure: a loud cough lets JARVIS's voice under it through
+    # the mask, and Silero calls that speech. Voicing still says no.
+    events, _g = _guard_session(_JARVIS, extra=[(15.0, _cough(1)), (16.2, _cough(2))],
+                                probs=[(15.0, 15.4, 0.9), (16.2, 16.6, 0.9)])
+    assert "barge" not in [k for k, _t in events], events
+    return f"two coughs over JARVIS, Silero fooled: {events or 'nothing'}, no barge-in"
+check("echo guard: a cough doesn't stop JARVIS even when Silero is fooled", _guard_cough)
+def _guard_word_check():
+    """A quick voiced word Silero doesn't confirm: a word check, no duck;
+    a stop word barges in with it, anything else changes nothing."""
+    word = _voice(0.45, 190, 11, -28)
+    outcomes = []
+    for text, accepted in (("Stop.", True), ("Ugh.", False)):
+        asked = []
+        g = EchoGuard(speech_prob=lambda b: 0.0)
+        g.on_check = lambda audio: asked.append(len(audio))
+        events, g = _guard_session_with(g, _JARVIS, extra=[(15.0, word)], stop_at=16.5)
+        assert asked and asked[0] > 0.3 * 16000, (asked, events)
+        assert "duck" not in [k for k, _t in events] and g.stage == "checking", (events, g.stage)
+        g.word_checked(text, accepted)
+        outcomes.append((g.stage, g.heard, g.barged.is_set()))
+    assert outcomes == [("barged", "Stop.", True), ("idle", None, False)], outcomes
+    return "short voiced word: Whisper asked (no duck); 'Stop.' barges in, 'Ugh.' is dropped"
+def _guard_session_with(g, clips, extra=None, stop_at=None, delay=0.085):
+    """_guard_session for a guard set up by the caller (callbacks kept)."""
+    T0 = 100.0
+    total = stop_at or max(t + len(s) / 16000 for t, s, _g in clips) + 1.5
+    n = int(total * 16000)
+    played = np.zeros(n, dtype="float32")
+    for t, s, gain in clips:
+        a = int((t + delay) * 16000)
+        played[a:a + len(s)] += s[:max(0, n - a)] * gain
+    loud = _echo_of(played)
+    noise = np.random.default_rng(3).normal(0, 10 ** (-55 / 20), n).astype("float32")
+    other = np.zeros(n, dtype="float32")
+    for t, s in (extra or []):
+        a = int(t * 16000)
+        other[a:a + len(s)] += s[:max(0, n - a)]
+    events = []
+    g.learn_noise([noise[:16000]])
+    g.on_duck = lambda: events.append(("duck", 0))
+    g.on_barge = lambda: events.append(("barge", 0))
+    g.arm()
+    pending = sorted(clips, key=lambda c: c[0])
+    for i in range(n // 1024):
+        t = T0 + (i + 1) * 1024 / 16000
+        while pending and pending[0][0] + T0 <= t:
+            tp, s, gain = pending.pop(0)
+            g.clip_started(s, T0 + tp, gain)
+        a, b = i * 1024, (i + 1) * 1024
+        g.feed(t, loud[a:b] + noise[a:b] + other[a:b])
+    return events, g
+check("echo guard: a quick word gets a Whisper check, not a duck", _guard_word_check)
+def _guard_masked_capture():
+    _events, g = _guard_session_with(EchoGuard(), _JARVIS, stop_at=15.0)   # mid-sentence
+    audio, _since = g.capture()
+    raw = g._hist[-len(audio):]
+    db = 10 * np.log10(np.mean(audio[:-600] ** 2) / np.mean(raw[:-600] ** 2))
+    assert db < -10, db
+    return f"what's captured has JARVIS's echo masked out: {db:.0f} dB against the mic"
+check("echo guard: the captured audio leaves JARVIS's voice out", _guard_masked_capture)
+def _guard_volume():
+    louder = [_JARVIS[0], (11.5, _JARVIS[1][1], 10 ** (8 / 20))]   # volume up 8 dB
+    events, _g = _guard_session(louder)
+    assert not events, events
+    return "volume turned up 8 dB between sentences (reported): still no false alarm"
+check("echo guard: follows the Windows volume", _guard_volume)
+def _guard_quiet():
+    burst = np.random.default_rng(6).normal(0, 0.05, 1600).astype("float32")  # 0.1 s
+    voice = _voice(1.5, 200, 4, -30)
+    events, _g = _guard_session([], extra=[(2.0, burst), (4.0, voice)], seconds=7.0,
+                                probs=[(4.0, 5.6, 0.9)])
+    assert [k for k, _t in events] == ["barge"] and 4.0 < events[0][1] < 4.4, events
+    return f"nothing playing: a noise Silero rejects is ignored, speech barges in at {events[0][1]:.2f}s"
+check("echo guard: while JARVIS thinks, only speech counts", _guard_quiet)
+def _guard_capture():
+    voice = _voice(2.5, 210, 9, -30)
+    began = 15.0 + int(np.argmax(np.abs(voice) > 1e-4)) / 16000      # its first sound
+    events, g = _guard_session(_JARVIS, extra=[(15.0, voice)], probs=_USER_PROBS)
+    audio, since = g.capture()
+    lead = len(audio) / 16000 - (events[-1][1] - began)
+    # its first 50 ms syllable is lost under JARVIS's voice (nothing to
+    # detect), so the pre-roll is what keeps it: the capture must include it
+    assert -0.005 < lead < 0.7 and since > 0, (lead, since)
+    return (f"captured from {max(lead, 0):.2f}s before the user's first sound (a syllable too "
+            f"quiet to detect under JARVIS's voice), up to the latest block")
+check("echo guard: the interruption is captured from its start", _guard_capture)
+def _guard_pause_resume():
+    g = EchoGuard()
+    g.feed(10.0, np.zeros(1024, dtype="float32"))
+    clip = np.arange(1, 16001, dtype="float32")
+    g.clip_started(clip, 10.0)
+    start = g.index_at(10.0) + g.delay
+    g.paused(10.5)
+    after_pause = g.reference(start + 8000 + 400, 1600)
+    g.resumed(11.0)
+    back = g.index_at(11.0) + g.delay
+    rest = g.reference(back, 4)
+    assert not after_pause.any() and 7990 <= rest[0] <= 8010, (after_pause.max(), rest)
+    return "paused: JARVIS's echo stops in the reference; resumed: the rest of the sentence comes back"
+check("echo guard: pause and resume move the reference with them", _guard_pause_resume)
+def _guard_saved():
+    path = Path(tempfile.gettempdir()) / "jarvis_test_echo.json"
+    path.unlink(missing_ok=True)
+    _events, g = _guard_session(_JARVIS[:1])
+    g.state_file = path
+    g.save()
+    again = EchoGuard(state_file=path)
+    path.unlink(missing_ok=True)
+    assert np.allclose(10 * np.log10(again.kappa), 10 * np.log10(g.kappa), atol=0.01), again.kappa
+    return "learned echo saved, and loaded by the next session as its starting point"
+check("echo guard: what it learned carries over to the next session", _guard_saved)
+from core.voice_in import own_words, strip_own_words, is_stop_request, is_filler
+_said = "The bracket was topology optimised, which saved about thirty percent of its mass."
+for heard, want in (("which saved about thirty percent of its mass.", True),
+                    ("Saved about thirty percent of its.", True),
+                    ("No, I meant the caliper bracket.", False), ("Stop.", False),
+                    ("What about the load cases?", False)):
+    check(f"own words heard back: {heard!r} -> {want}",
+          lambda h=heard, w=want: _expect(own_words(h, _said), w))
+check("JARVIS's words under the start of an interruption are dropped", lambda: _expect(
+    strip_own_words("its mass. No, I meant the caliper.", _said), "No, I meant the caliper."))
+check("an interruption with none of JARVIS's words is kept whole", lambda: _expect(
+    strip_own_words("No, I meant the caliper.", _said), "No, I meant the caliper."))
+for said, want in (("Stop.", True), ("Okay, okay.", True), ("Wait, Jarvis.", True),
+                   ("That's enough, thanks.", True), ("Shut up.", True), ("Hold on.", True),
+                   ("Let's stop.", True), ("Can you stop?", True), ("Just stop.", True),
+                   ("Please stop it.", True),
+                   ("Wait, what about the load cases?", False), ("Stop the timer.", False),
+                   ("Let's stop the timer.", False), ("Okay, now add a chart.", False)):
+    check(f"stop request: {said!r} -> {want}",
+          lambda s=said, w=want: _expect(is_stop_request(s), w))
+from core.voice_in import is_stop_word
+# What Whisper base wrote for the user's commands, and for their coughs,
+# knocks and taps, on the 4 Dec recording (the word check's input).
+for said, want in (("Stop.", True), ("Strobe.", True), ("Stroke", True), ("Wait.", True),
+                   ("Hold up.", True), ("Hold on, we'll take it.", True), ("No, no.", True),
+                   ("Jarvis, stop.", True), ("No, that's enough.", True),
+                   ("Thank you.", False), ("Okay.", False), ("Ugh.", False), ("Ha ha!", False),
+                   ("You know...", False), ("I don't know.", False), ("Penalty.", False),
+                   ("Let's go, sir!", False), ("", False)):
+    check(f"word check accepts {said!r} -> {want}",
+          lambda s=said, w=want: _expect(is_stop_word(s), w))
+def _cut_in_unconfirmed():
+    from core.voice_in import Endpointer
+    def run(levels):
+        ep = Endpointer(lambda b: float(np.abs(b).max()), 0.064, 1.0, 5.0, 60.0,
+                        start_level=0.5, keep_level=0.35)
+        ep.prime(np.full(4096, 0.9, dtype="float32"), 1024, confirm_seconds=0.7)
+        for k, level in enumerate(levels):
+            if ep.feed(np.full(1024, level, dtype="float32")):
+                return k + 1, ep.confirmed
+        return None, ep.confirmed
+    noise = run([0.4] * 40)          # Silero's keep level, not its start level: typing
+    speech = run([0.9] * 10 + [0.0] * 30)
+    assert noise == (11, False) and speech[1] is True and speech[0] > 20, (noise, speech)
+    return ("primed by a cut-in: nothing more said -> stops after 0.7 s, unconfirmed; the user "
+            "carrying on -> confirmed, listened to the end")
+check("listening after a cut-in stops quickly if nobody carries on", _cut_in_unconfirmed)
+def _push_keys():
+    if sys.platform != "win32":
+        return "skipped (not Windows)"
+    class _Keys:
+        def __init__(self, keys): self.keys = list(keys)
+        def kbhit(self): return bool(self.keys)
+        def getwch(self): return self.keys.pop(0)
+    saved = jv.msvcrt
+    try:
+        out = []
+        for keys in ("hello", "\xe0H", "\r", "abc ", "\x1b"):
+            jv.msvcrt = _Keys(keys)
+            out.append(jv._key_pressed())
+    finally:
+        jv.msvcrt = saved
+    assert out == [False, False, True, True, True], out
+    return "typing letters or an arrow key: no; ENTER, Space or Esc: interrupts"
+check("push mode: only ENTER, Space or Esc interrupt, not typing", _push_keys)
+check("fillers aren't requests", lambda: _expect((is_filler("Um."), is_filler("Hmm, okay.")),
+                                                 (True, False)))
+def _listen_from_interruption():
+    flag, hold = _Flag(), {}
+    mic = Mic(flag, stream_factory=lambda cb: hold.setdefault("cb", cb))
+    ears = Ears(cfg, speaker=flag, mic=mic)
+    ears.silence_seconds, ears.speculate_after, ears.unfinished_silence = 1.0, 0.25, 2.5
+    ears.speech_test = lambda: (lambda b: float(np.abs(b).max()) > 0.1)
+    ears.transcribe = lambda audio: f"{sum(1 for i in range(0, len(audio), 1024) if np.abs(audio[i:i + 1024]).max() > 0.1)} speech blocks"
+    mic.start()
+    flag.is_speaking.set()                     # JARVIS still talking (on hold any moment)
+    for _ in range(3):
+        hold["cb"](_blk(0.5), 1024, None, None)
+    since = mic._history[-1][0]
+    lead_in = np.concatenate([np.full(1024, 0.5, dtype="float32")] * 4)   # what EchoGuard caught
+    hold["cb"](_blk(0.5), 1024, None, None)    # after `since`, still tagged as JARVIS's echo
+    flag.is_speaking.clear()
+    def feed():
+        time.sleep(0.05)
+        for level in [0.5] * 5 + [0.0] * 30:
+            hold["cb"](_blk(level), 1024, None, None)
+            time.sleep(0.003)
+    _th.Thread(target=feed, daemon=True).start()
+    text = ears.listen(lead_in=lead_in, since=since)
+    assert text == "10 speech blocks", text
+    return "the caught start, the echo-tagged block after it and the rest: nothing lost or doubled"
+check("listening starts from an interruption, without a gap", _listen_from_interruption)
+class _PausableSpeaker(_FakeSpeaker):
+    def __init__(self):
+        super().__init__()
+        self.held = _th.Event()
+    def pause(self): self.log.append(("pause",)); self.held.set()
+    def resume(self): self.log.append(("resume",)); self.held.clear()
+def _queue_pause_resume():
+    spk = _PausableSpeaker(); q = SpeechQueue(spk)
+    q.say("One."); q.say("Two."); q.say("Three.")
+    time.sleep(0.02)
+    q.pause()
+    time.sleep(0.35)
+    played_while_held = [e[1] for e in spk.log if e[0] == "play"]
+    q.resume()
+    assert q.wait_idle(5)
+    plays = [e[1] for e in spk.log if e[0] == "play"]
+    assert len(played_while_held) <= 1 and plays == ["One.", "Two.", "Three."], spk.log
+    return f"held after {played_while_held}, then carried on in order"
+check("speech queue: a reply on hold carries on when resumed", _queue_pause_resume)
+def _after_interruption():
+    class _Brain:
+        def __init__(self, tools=(), retract="Write a document on brake calipers."):
+            self.timing, self._retract, self.retracted = {"tools": list(tools)}, retract, 0
+        def retract_last_turn(self):
+            self.retracted += 1
+            return self._retract
+    def run(heard, answered=False, tools=()):
+        j = jv.Jarvis.__new__(jv.Jarvis)
+        j.brain, j._answer_at = _Brain(tools), (1.0 if answered else None)
+        handled = []
+        j.handle = lambda text: handled.append(text) or "continue"
+        out = j._after_interruption("Write a document on brake calipers.", heard)
+        return out, handled, j.brain.retracted
+    out, handled, _r = run("Stop.")
+    assert out == "continue" and handled == [], handled
+    _o, handled, _r = run("Include the load cases.")
+    assert handled == ["Write a document on brake calipers. Include the load cases."], handled
+    _o, handled, _r = run("Include the load cases.", answered=True)
+    assert handled == ["Include the load cases."], handled
+    _o, handled, retracted = run("Include the load cases.", tools=[("create_document", 1.2)])
+    assert handled == ["Include the load cases."] and retracted == 0, (handled, retracted)
+    return ("'stop' just stops; carrying on before anything happened joins the request; "
+            "after an answer or a tool it's a new request")
+check("after an interruption: stop, carry on, or a new request", _after_interruption)
+class _TurnSpeaker:
+    """Plays each sentence as 1.2 s of test voice (no sound): tells the echo
+    guard, and honours duck / pause / resume / stop like the real Speaker."""
+    enabled = True
+    def __init__(self):
+        self.is_speaking, self._lock, self.log = _th.Event(), _th.Lock(), []
+        self.echo, self._held, self._stop = None, _th.Event(), _th.Event()
+    def _ensure_mixer(self): return True
+    def render(self, text, base):
+        p = Path(str(base) + ".txt")
+        p.write_text(text, encoding="utf-8")
+        return p
+    def play_file(self, path):
+        text = path.read_text(encoding="utf-8")
+        self._stop.clear()
+        self.log.append(("play", text))
+        if self.echo is not None:
+            self.echo.clip_started(_voice(1.2, 110, len(text), -20), time.perf_counter())
+        left = 1.2
+        while (left > 0 or self._held.is_set()) and not self._stop.is_set():
+            time.sleep(0.01)
+            if not self._held.is_set():
+                left -= 0.01
+    def _say_with_system_voice(self, text): return False
+    def duck(self, gain): self.log.append(("duck", gain))
+    def pause(self): self.log.append(("pause",)); self._held.set()
+    def resume(self): self.log.append(("resume",)); self._held.clear()
+    def stop(self): self.log.append(("stop",)); self._stop.set(); self._held.clear(); self.is_speaking.clear()
+class _TalkyBrain:
+    language = "english"
+    def __init__(self, sentences, think_delay=0.0):
+        self.sentences, self._cancel, self.timing = sentences, _th.Event(), {"tools": []}
+        self.think_delay = think_delay
+    @property
+    def cancelled(self): return self._cancel.is_set()
+    def cancel(self): self._cancel.set()
+    def think(self, text, on_text=None, on_tool=None):
+        self._cancel.clear()
+        end = time.perf_counter() + self.think_delay          # the model's first words
+        while time.perf_counter() < end and not self._cancel.is_set():
+            time.sleep(0.01)
+        for s in self.sentences:
+            if self._cancel.is_set():
+                return ""
+            on_text(s + " ")
+            time.sleep(0.1)
+        on_text("\n")
+        return " ".join(self.sentences)
+def _voice_turn(user_at=None, heard="Include the load cases.", force_barge_at=None,
+                think_delay=0.0, word_heard=None):
+    """A real turn loop (Jarvis._think_and_speak) with the real EchoGuard and
+    SpeechQueue; fake speaker, mic (room noise plus the user from user_at),
+    model and Whisper. Runs in real time, a few seconds."""
+    spk, flag_hold = _TurnSpeaker(), {}
+    mic = Mic(spk, stream_factory=lambda cb: flag_hold.setdefault("cb", cb))
+    ears = Ears(cfg, speaker=spk, mic=mic)
+    ears.guard.state_file = None
+    ears.silence_seconds, ears.speculate_after, ears.unfinished_silence = 0.6, 0.0, 0.6
+    ears.speech_test = lambda: (lambda b: float(np.sqrt(np.mean(np.square(b)))) > 0.01)
+    calls = []
+    ears.transcribe = lambda audio: calls.append(len(audio)) or heard
+    mic.start()
+    started, stop_feed = time.perf_counter(), _th.Event()
+    user = _voice(2.0, 210, 9, -28)
+    rng = np.random.default_rng(2)
+    def feed():
+        i = 0
+        while not stop_feed.is_set():
+            i += 1
+            target = started + i * 1024 / 16000
+            time.sleep(max(0.0, target - time.perf_counter()))
+            block = rng.normal(0, 10 ** (-55 / 20), 1024).astype("float32")
+            if user_at is not None:
+                k = int((target - started - user_at) * 16000) - 1024
+                if -1024 < k < len(user):
+                    seg = user[max(0, k):k + 1024]
+                    block[1024 - len(seg) if k < 0 else 0:][:len(seg)] += seg
+            flag_hold["cb"](block[:, None], 1024, None, None)
+    _th.Thread(target=feed, daemon=True).start()
+    ears._start_guard()
+    ears.guard.speech_prob = None
+    ears.guard.learn_noise([rng.normal(0, 10 ** (-55 / 20), 16000)])
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    j.cfg, j.speaker, j.ears, j.guard = cfg, spk, ears, ears.guard
+    j.speech = SpeechQueue(spk)
+    j.speech.on_start = j._show_spoken
+    j.brain = _TalkyBrain(["The caliper is a clamp.", "It presses the pads onto the disc.",
+                           "The bracket holds it.", "Aluminium keeps it light.",
+                           "That is the outline."], think_delay)
+    j._acks, j._acks_started, j._ack_count = {}, set(), 0
+    j._first_line, j._acked, j._answer_at, j._turn_heard = True, False, None, {}
+    j._voice_in_use, j._keeping_warm, j._confirming = _th.Event(), False, _th.Event()
+    j._interruption = j._lead_in = None
+    j.guard.on_duck = lambda: spk.duck(0.25)
+    j.guard.on_unduck = lambda: spk.duck(1.0)
+    j.guard.on_barge = j._on_barge
+    if force_barge_at is not None:
+        def barge():                    # a false alarm, forced; or a word check's verdict
+            if word_heard:
+                j.guard.heard = word_heard
+            j.guard._barge()
+        _th.Timer(force_barge_at, barge).start()
+    try:
+        j._think_and_speak("Explain the brake caliper.")
+    finally:
+        stop_feed.set()
+        ears._closing.set()
+    plays = [e[1] for e in spk.log if e[0] == "play"]
+    return j, spk, plays, calls
+def _turn_cut_in():
+    j, spk, plays, calls = _voice_turn(user_at=1.6)
+    kinds = [e[0] for e in spk.log]
+    assert j._interruption == "Include the load cases." and j.brain.cancelled, j._interruption
+    assert "duck" in kinds and "pause" in kinds and kinds[-1] == "stop", spk.log
+    assert len(plays) < 5 and calls and not j.guard.armed, (plays, calls)
+    return (f"talked over sentence {len(plays)}: ducked, held, heard "
+            f"{j._interruption!r}, reply cancelled, guard disarmed")
+check("voice turn: talking over JARVIS stops the reply and hears you", _turn_cut_in)
+def _turn_false_alarm():
+    j, spk, plays, calls = _voice_turn(heard="", force_barge_at=1.5)
+    kinds = [e[0] for e in spk.log]
+    assert j._interruption is None and not j.brain.cancelled, j._interruption
+    assert "pause" in kinds and "resume" in kinds and len(plays) == 5, spk.log
+    return "a barge-in that heard nothing: paused, listened, then the whole reply carried on"
+check("voice turn: a false alarm costs a pause, not the reply", _turn_false_alarm)
+def _turn_thanks_while_thinking():
+    j, spk, plays, _c = _voice_turn(heard="Thank you.", force_barge_at=0.3, think_delay=1.0)
+    assert j._interruption is None and not j.brain.cancelled and len(plays) == 5, (j._interruption, plays)
+    j, spk, plays, _c = _voice_turn(heard="Stop.", force_barge_at=0.3, think_delay=1.0)
+    assert j._interruption == "Stop." and j.brain.cancelled and not plays, (j._interruption, plays)
+    return ("'Thank you.' (or a cough Whisper reads as one) before the answer starts: the answer "
+            "still comes; 'Stop.' still stops it")
+check("voice turn: an aside while JARVIS thinks doesn't lose the answer", _turn_thanks_while_thinking)
+def _turn_stray_word():
+    j, spk, plays, _c = _voice_turn(heard="boy.", force_barge_at=1.5)
+    assert j._interruption is None and not j.brain.cancelled and len(plays) == 5, (j._interruption, plays)
+    return ("a noise Whisper made a word of ('boy.', 4 Dec log), nothing said after the pause: "
+            "the reply carries on")
+check("voice turn: a stray word from a noise isn't a request", _turn_stray_word)
+def _turn_word_check_stop():
+    j, spk, plays, calls = _voice_turn(heard="never used", force_barge_at=1.5, word_heard="Stop.")
+    assert j._interruption == "Stop." and j.brain.cancelled and not calls, (j._interruption, calls)
+    return "the word check heard 'Stop.': the reply stops at once, no second transcription"
+check("voice turn: a stop word from the word check stops the reply", _turn_word_check_stop)
+from core.voice_in import is_aside
+for said, want in (("Thank you.", True), ("Okay.", True), ("Got it, Jarvis.", True),
+                   ("Thanks for watching.", True), ("Include the load cases.", False),
+                   ("Stop.", False), ("Okay, add a chart.", False)):
+    check(f"aside, not a request: {said!r} -> {want}",
+          lambda s=said, w=want: _expect(is_aside(s), w))
+
 print("\n=== claude_code (fake CLI, no real Claude run) ===")
 import tempfile
 import skills.claude_code as cc

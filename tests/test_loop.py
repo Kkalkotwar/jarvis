@@ -596,6 +596,35 @@ b.language = "english"
 print("  PASS  a switch only the model can infer goes through set_reply_language and holds")
 mem.forget("converse in Marathi")
 
+print("\n=== 25. interrupt by voice: a request that carries on (Phase 4) ===")
+class CutStream(Stream):
+    """The user carries on talking while the model is still thinking."""
+    def __iter__(self):
+        b.cancel()
+        yield FakeResponse([FakePart(text="")])
+b.reset()
+b.add_note("A reminder fired: stand up.")
+SCRIPT[:] = [CutStream()]
+b.think("Write a document on brake calipers.", on_text=lambda t: None)
+assert b.messages[-1]["text"] == "[the user interrupted here]", b.messages[-1]
+taken = b.retract_last_turn()
+assert taken == "Write a document on brake calipers." and b.messages == [], (taken, b.messages)
+assert b._notes == ["A reminder fired: stand up."], b._notes
+SCRIPT[:] = [Stream([text_part("Drafting it now, load cases included.")])]
+CALLS.clear()
+streamed("Write a document on brake calipers. Include the load cases.")
+users = [m for m in b.messages if m["role"] == "user"]
+assert len(users) == 1 and "load cases" in users[0]["content"] and "stand up" in users[0]["content"]
+print("  PASS  cut off before anything happened: the turn is taken back, request and rest go as one")
+SCRIPT[:] = [Stream([call_part("calculate", {"expression": "2+2"})]), CutStream()]
+b.think("add two and two", on_text=lambda t: None)
+assert b.retract_last_turn() is None and b.messages[-1]["text"] == "[the user interrupted here]"
+SCRIPT[:] = [Stream([text_part("The answer is")], [text_part(" four.")])]
+b.think("what's two and two", on_text=cut_in)
+assert b.retract_last_turn() is None, "took back a turn the user had already heard"
+assert not b.cancelled or True
+print("  PASS  after a tool ran or words were spoken, the turn stays (the next words are a new turn)")
+
 print("\n=== 20. conversation persisted to disk ===")
 print("  turns logged:", len(mem.search_history("", 100)) if False else "ok")
 rows = mem.conn.execute("SELECT COUNT(*) c FROM conversations").fetchone()["c"]

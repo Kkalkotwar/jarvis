@@ -289,6 +289,11 @@ class Brain:
         before each model call."""
         self._cancel.set()
 
+    @property
+    def cancelled(self) -> bool:
+        """The user cut in on the turn in progress (until the next think())."""
+        return self._cancel.is_set()
+
     def think(self, user_text: str, on_text=None, on_tool=None) -> str:
         """One full turn: user text in, spoken-ready reply out.
 
@@ -568,6 +573,30 @@ class Brain:
                               "text": f"{heard} [the user interrupted here]".strip()})
         self.memory.log_turn("assistant", heard or "(interrupted)")
         return heard
+
+    def retract_last_turn(self) -> str | None:
+        """Take back the turn just cut off, when nothing happened in it: no
+        tool ran and nothing was said. The user carried on talking ("Write
+        a document on brake calipers. [pause] Include the load cases."), so
+        the request and the rest of it go to the model as one. Returns the
+        request taken back, or None (something happened: the words that
+        followed go as a new turn instead)."""
+        for i in range(len(self.messages) - 1, -1, -1):
+            m = self.messages[i]
+            if m["role"] == "user" and m.get("content") != CLAIM_CHECK:
+                tail = self.messages[i + 1:]
+                if any(t["role"] != "model" or t.get("function_calls")
+                       or (t.get("text") or "").replace("[the user interrupted here]", "").strip()
+                       for t in tail):
+                    return None
+                del self.messages[i:]
+                content = str(m.get("content") or "")
+                if content.startswith("[Background updates since the user last spoke: "):
+                    note, _, content = content.partition("]\n\n")
+                    self.add_note(note.removeprefix("[Background updates since the user "
+                                                    "last spoke: "))
+                return content
+        return None
 
     def _end_turn(self, reply: str, heard: str = "") -> str:
         """Finish a turn the model couldn't complete, with `reply` stored as

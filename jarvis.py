@@ -49,16 +49,25 @@ from core.memory import Memory        # noqa: E402
 from skills.registry import Registry  # noqa: E402
 
 # Non-blocking "did the user try to interrupt me" keypress check, used by
-# barge-in in push mode. Windows fires on any single key; POSIX (no raw
-# terminal mode here) needs a full Enter press.
+# barge-in in push mode. On Windows ENTER, Space or Esc interrupt (the key
+# that talks to JARVIS stops it too); anything else typed into its window
+# is dropped, so typing doesn't cut a reply off. POSIX (no raw terminal
+# mode here) needs a full Enter press.
+_INTERRUPT_KEYS = ("\r", "\n", " ", "\x1b")
+
 if sys.platform == "win32":
     import msvcrt
 
     def _key_pressed() -> bool:
-        if msvcrt.kbhit():
-            msvcrt.getch()  # consume it
-            return True
-        return False
+        hit = False
+        while msvcrt.kbhit():
+            key = msvcrt.getwch()            # consume it
+            if key in ("\x00", "\xe0"):      # arrows, F-keys: a second code follows
+                if msvcrt.kbhit():
+                    msvcrt.getwch()
+            elif key in _INTERRUPT_KEYS:
+                hit = True
+        return hit
 
     def _flush_keys() -> None:
         while msvcrt.kbhit():
@@ -185,6 +194,18 @@ class Jarvis:
         # Set while a confirmation question is being asked and answered, so
         # the interruption watcher doesn't grab the mic or the keyboard.
         self._confirming = threading.Event()
+        # Interrupt by voice (Phase 4, core/echo.py): the guard ducks JARVIS's
+        # voice when it hears the user over it, then pauses the reply to
+        # listen. _interruption is what they said (for handle()); _lead_in an
+        # interruption of say() (audio, since, when), for the next listen().
+        self.guard = getattr(self.ears, "guard", None)
+        self._interruption: str | None = None
+        self._lead_in = None
+        if self.guard is not None:
+            duck = float(self.cfg.get("voice.duck_volume", 0.25))
+            self.guard.on_duck = lambda: self.speaker.duck(duck)
+            self.guard.on_unduck = lambda: self.speaker.duck(1.0)
+            self.guard.on_barge = self._on_barge
 
         self.brain = Brain(self.cfg, self.registry, self.memory,
                            confirm_fn=self.confirm)
@@ -214,21 +235,79 @@ class Jarvis:
         self._speak_interruptibly(text)
 
     def _speak_interruptibly(self, text: str) -> None:
-        """Speak, but stop the instant the user tries to interrupt —
-        a keypress in push mode, your voice in wake-word/always mode."""
+        """Speak, but stop the instant the user tries to interrupt: a key in
+        push mode, or their voice (the echo guard tells it from JARVIS's
+        own). What they said over it goes to the next listen()."""
         self._forget_earlier_keys()
+        guard = self._arm_guard()
         thread = threading.Thread(target=self.speaker.say, args=(text,), daemon=True)
         thread.start()
-        mode = self.cfg.get("wake_word.mode", "openwakeword")
-        while thread.is_alive():
-            interrupted = (_key_pressed() if mode == "push"
-                           else self.ears.speech_detected())
-            if interrupted:
+        try:
+            while thread.is_alive():
+                if guard is not None and guard.barged.is_set():
+                    self._wait_for_echo_tail()
+                    audio, since = guard.capture()
+                    self._lead_in = (audio, since, time.perf_counter(), guard.heard)
+                elif not self._interrupt_requested():
+                    time.sleep(0.05)
+                    continue
                 print("  [interrupted]")
                 self.speaker.stop()
+                if self.speech:
+                    self.speech.stop()        # releases the pause the guard put on
                 thread.join(timeout=1.0)
                 return
-            time.sleep(0.05)
+        finally:
+            if guard is not None:
+                guard.disarm()
+
+    def _arm_guard(self):
+        """The echo guard, armed for what comes next (None without it)."""
+        if self.guard is not None and self.ears is not None:
+            self.guard.arm()
+        return self.guard
+
+    def _on_barge(self) -> None:
+        """The guard heard the user over JARVIS (on the mic thread): hold
+        the reply at once. The turn's loop then listens to what they say."""
+        if self.speech is not None:
+            self.speech.pause()
+        elif self.speaker is not None:
+            self.speaker.pause()
+
+    def _take_lead_in(self) -> dict:
+        """listen() arguments for an interruption of say() just now: the
+        audio from when the user started, and where the mic carries on; or
+        {"heard": text} when the guard's word check already knows what
+        they said."""
+        lead, self._lead_in = self._lead_in, None
+        if lead is not None and time.perf_counter() - lead[2] < 2.0:
+            if len(lead) > 3 and lead[3]:
+                return {"heard": lead[3]}
+            return {"lead_in": lead[0], "since": lead[1]}
+        return {}
+
+    def _listen_next(self) -> str:
+        """What the user says next: over the last say() if they cut in."""
+        lead = self._take_lead_in()
+        if lead.get("heard"):
+            return lead["heard"]
+        return self.ears.listen(**lead) or ""
+
+    # JARVIS's voice reaches the mic ~0.09 s after it pauses (core/echo.py).
+    ECHO_TAIL_SECONDS = 0.15
+
+    def _wait_for_echo_tail(self) -> None:
+        """After a barge-in, let JARVIS's voice die away at the mic before
+        capturing: the masked capture covers its last words, and listening
+        carries on from audio with none of them in it (Whisper made words
+        of them on 4 Dec: "boy." from "Boss")."""
+        guard = self.guard
+        if guard is None:
+            return
+        wait = guard.barged_at + self.ECHO_TAIL_SECONDS - time.perf_counter()
+        if wait > 0:
+            time.sleep(min(wait, self.ECHO_TAIL_SECONDS))
 
     # Steps a "yes for everything" covers for the rest of the session.
     # Deleting is never among them: it can't be undone.
@@ -254,12 +333,19 @@ class Jarvis:
             return answer
         if self.speech:
             self.speech.wait_idle()     # let the streamed sentences finish first
+        if self.brain.cancelled:        # the user cut in meanwhile: nothing to ask
+            return False
         self._confirming.set()
+        # A quick "yes" or "no" said over the question is a short word the
+        # guard checks with Whisper: let that count as well as stop words.
+        from core.voice_in import is_stop_word
+        accept = getattr(self.ears, "word_accept", None)
+        self.ears.word_accept = lambda t: parse_yes_no(t) is not None or is_stop_word(t)
         try:
             for attempt in range(2):
                 self.say(f"That will {action}. Shall I go ahead?" if attempt == 0
                          else "Sorry, was that a yes or a no?")
-                reply = self.ears.listen() or ""
+                reply = self._listen_next()          # a yes said over the question counts
                 print(f"  [you] {reply}")
                 answer = parse_yes_no(reply)
                 if answer is not None:
@@ -270,6 +356,8 @@ class Jarvis:
             return False
         finally:
             self._confirming.clear()
+            if accept is not None:
+                self.ears.word_accept = accept
 
     def _maybe_stop_asking(self, tool_name: str, reply: str) -> None:
         if not wants_no_more_questions(reply):
@@ -282,10 +370,12 @@ class Jarvis:
             self.say("I'll still ask each time before deleting anything.")
 
     def _interrupt_requested(self) -> bool:
-        """Did the user try to cut in? A key in push mode, a voice otherwise."""
+        """ENTER, Space or Esc in push mode. Voices are the echo guard's
+        job; without it (voice.barge_in off), the old loudness check in the
+        other modes."""
         if self.cfg.get("wake_word.mode", "openwakeword") == "push":
             return _key_pressed()
-        return self.ears.speech_detected()
+        return self.guard is None and self.ears.speech_detected()
 
     def _forget_earlier_keys(self) -> None:
         """Only a key pressed while JARVIS talks interrupts it. In a
@@ -392,6 +482,8 @@ class Jarvis:
                 self._show_spoken(sentence)     # no voice: show it at once
 
         def on_text(delta: str) -> None:
+            if self.brain.cancelled:
+                return          # the user cut in: no more of this reply
             for sentence in splitter.feed(delta):
                 speak(sentence)
 
@@ -421,28 +513,102 @@ class Jarvis:
 
         self._forget_earlier_keys()
         self.speech.start_turn()
+        guard = self._arm_guard()       # from now on the user may carry on, or cut in
         worker = threading.Thread(target=work, daemon=True, name="think")
         worker.start()
         flushed = False
-        while True:
-            if not flushed and not worker.is_alive():
-                for sentence in splitter.flush():
-                    speak(sentence)
-                flushed = True
-            if flushed and not self.speech.busy:
-                break
-            if (self.speech.busy and not self._confirming.is_set()
-                    and self._interrupt_requested()):
-                print("  [interrupted]")
-                self.brain.cancel()
-                self.speech.stop()
-                worker.join(timeout=20)
-                break
-            time.sleep(0.05)
+        try:
+            while True:
+                if not flushed and not worker.is_alive():
+                    for sentence in splitter.flush():
+                        speak(sentence)
+                    flushed = True
+                if flushed and not self.speech.busy:
+                    break
+                if guard is not None and not self._confirming.is_set():
+                    if not guard.armed:
+                        guard.arm()                 # after a confirmation question
+                    elif guard.barged.is_set():     # the reply is on hold (_on_barge)
+                        try:
+                            heard = self._hear_interruption(spoken)
+                        except Exception as e:      # never leave the reply on hold
+                            print(f"  [voice] couldn't listen to that ({e})")
+                            heard = None
+                        if heard is None:           # a noise, or its own words: carry on
+                            guard.arm()
+                            self.speech.resume()
+                            continue
+                        print("  [interrupted]")
+                        self.brain.cancel()
+                        self.speech.stop()
+                        worker.join(timeout=20)
+                        self._interruption = heard
+                        break
+                if (self.speech.busy and not self._confirming.is_set()
+                        and self._interrupt_requested()):
+                    print("  [interrupted]")
+                    self.brain.cancel()
+                    self.speech.stop()
+                    worker.join(timeout=20)
+                    break
+                time.sleep(0.05)
+        finally:
+            if guard is not None:
+                guard.disarm()
         self._voice_in_use.set()
         if "error" in result:
             raise result["error"]
         return " ".join(spoken) or result.get("reply", "")
+
+    def _hear_interruption(self, spoken: list[str]) -> str | None:
+        """The user cut in (the reply is on hold): listen to them, starting
+        from just before they began (JARVIS's echo masked out). None if that
+        was nothing, a filler, only JARVIS's own words heard back, or a word
+        or two that isn't a stop with nothing said after JARVIS paused (a
+        noise Whisper made words of: "boy.", "Timing.", 4 Dec): a false
+        alarm, and the reply carries on where it paused. When the guard's
+        word check already heard a stop word, that's the answer at once."""
+        from core.voice_in import is_aside, is_filler, is_stop_request, own_words, strip_own_words
+
+        heard = self.guard.heard
+        if heard:
+            self.guard.disarm()
+            print("  ● you cut in")
+            return heard
+        self._wait_for_echo_tail()
+        audio, since = self.guard.capture()
+        self.guard.disarm()
+        print("  ● listening (you cut in)...")
+        text = self.ears.listen(lead_in=audio, since=since) or ""
+        confirmed = (getattr(self.ears, "last_timing", None) or {}).get("confirmed", True)
+        acks = [t for ready in self._acks.values() for t, _ in ready]
+        said = " ".join(spoken[-3:] + acks)       # what JARVIS was saying around then
+        text = strip_own_words(text, said)
+        # Before the answer has started, "Thank you." or "Okay." stops
+        # nothing (and it's Whisper's usual reading of a cough).
+        aside = self._answer_at is None and is_aside(text)
+        stray = (not confirmed and len(re.findall(r"[\w']+", text)) <= 2
+                 and not is_stop_request(text))
+        if not text or is_filler(text) or own_words(text, said) or aside or stray:
+            print(f"  (nothing for me{': ' + repr(text) if text else ''}; carrying on)")
+            return None
+        return text
+
+    def _after_interruption(self, request: str, heard: str) -> str:
+        """What the user said cutting in. "Stop" just stops. Words carrying
+        on a request nothing has happened for yet (nothing said, no tool
+        run) join it: "Write a document on brake calipers. [pause] Include
+        the load cases." Anything else is the next request."""
+        from core.voice_in import is_stop_request
+
+        print(f"  [you] {heard}")
+        if is_stop_request(heard):
+            return "continue"
+        if self._answer_at is None and not (self.brain.timing or {}).get("tools"):
+            taken = self.brain.retract_last_turn()
+            if taken is not None:
+                return self.handle(f"{taken.rstrip()} {heard.lstrip()}")
+        return self.handle(heard)
 
     def _print_timing(self) -> None:
         """One line per turn: where the time went. In voice mode it counts
@@ -567,7 +733,12 @@ class Jarvis:
         # Kept now: a confirmation's yes/no would overwrite ears.last_timing.
         self._turn_heard = dict(self.ears.last_timing) if self.ears else {}
         if self.speech:
+            self._interruption = None
             self._think_and_speak(text)
+            heard, self._interruption = self._interruption, None
+            if heard:
+                self._print_timing()
+                return self._after_interruption(text, heard)
         else:
             self.say(self.brain.think(text))
         self._print_timing()
@@ -624,7 +795,7 @@ class Jarvis:
                         # voice) is warmed once you start talking
                         # (ears.on_speech / on_pause), not here: you may
                         # wait a while, and it'd go cold within seconds.
-                        text = self.ears.listen()
+                        text = self._listen_next()
                         if not text:
                             self._voice_in_use.set()   # nothing to answer
                             if first:   # silence after a follow-up is normal
@@ -877,7 +1048,38 @@ def _check_voice(cfg: Config) -> None:
     except Exception as e:
         print(f"    note  Silero VAD unavailable ({e}); listening falls back to "
               f"a loudness threshold, which is less reliable.")
+    _check_barge_in(cfg)
     _check_whisper(cfg)
+
+
+def _check_barge_in(cfg: Config) -> None:
+    """Interrupt by voice: on or off, and what it already knows about how
+    loud JARVIS's own voice is at the mic (data/echo.json)."""
+    if not cfg.get("voice.barge_in", True):
+        print("    note  interrupt by voice is off (voice.barge_in); "
+              + ("ENTER, Space or Esc still interrupt." if cfg.get("wake_word.mode") == "push"
+                 else "only a loud voice interrupts, and JARVIS's own can set it off."))
+        return
+    try:
+        from core.echo import system_gain
+
+        state = cfg.data_dir / "echo.json"
+        saved = json.loads(state.read_text()) if state.exists() else None
+        gain = system_gain()
+        if saved:
+            print(f"    ok    interrupt by voice: on; JARVIS's echo learned {saved.get('saved', '')} "
+                  f"(arrives {saved.get('delay_ms', '?')} ms after it speaks), re-learned "
+                  f"every session")
+        else:
+            print("    ok    interrupt by voice: on; it learns how loud its own voice is at "
+                  "the mic from its first sentence")
+        if gain == 1.0 and sys.platform == "win32":
+            time.sleep(0.7)                      # the volume reader's first reading
+            if system_gain() == 1.0:
+                print("    note  couldn't read the Windows volume (pycaw): turning JARVIS up "
+                      "mid-session may make it stop itself until it re-learns")
+    except Exception as e:
+        print(f"    note  interrupt by voice unavailable ({e})")
 
 
 def _check_whisper(cfg: Config) -> None:

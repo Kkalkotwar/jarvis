@@ -172,6 +172,22 @@ voice:
   # the quiet ends of words aren't taken for a pause. Silero's own rule is
   # 0.15 below vad_threshold.
   vad_keep_threshold: 0.35
+  # Interrupt by voice: talk over JARVIS and its voice drops at once, then
+  # it stops to listen. Only a voice counts: typing, taps, knocks and coughs
+  # don't (it checks for a steady pitch and asks Silero, with JARVIS's own
+  # voice taken out). A quick "Stop." gets a word check by Whisper while it
+  # keeps talking. It learns how loud its own voice is at the mic from its
+  # first sentence each session, and keeps that in data/echo.json for the
+  # next. Works in every mode; in push mode ENTER, Space or Esc interrupt too.
+  barge_in: true
+  # How far above JARVIS's own echo your voice must be (dB). Lower: you can
+  # interrupt more quietly, but JARVIS may stop itself now and then.
+  barge_in_margin_db: 12
+  # JARVIS's volume (0-1) for the moment it checks it really heard you.
+  duck_volume: 0.25
+  # After it stops for you, how long it waits for you to keep talking
+  # before deciding it was a noise (or a short "Stop." that's already over).
+  cut_in_confirm_seconds: 0.7
 
 wake_word:
   # "openwakeword" = proper always-on wake word, fully local and free.

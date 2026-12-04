@@ -190,6 +190,14 @@ python jarvis.py
 Wait for **"Systems online"**, then say **"hey Jarvis"**, pause half a beat,
 and talk. To stop, say *"goodbye Jarvis"* or press Ctrl-C.
 
+You can talk over it. Start speaking while JARVIS is replying and its voice
+drops at once, then it stops and listens: say *"stop"* to just stop it, or
+say what you want instead. Only a voice does this: typing, tapping the
+laptop or the desk, and coughing don't. A quick "stop" on its own takes
+about a second (JARVIS checks the word first). Keep talking while it's
+still thinking and it adds what you said to your request. In push mode,
+ENTER, Space or Esc interrupt too.
+
 On Windows you can just double-click `start_jarvis.bat`. On Mac/Linux,
 `chmod +x start_jarvis.sh` once, then run `./start_jarvis.sh`.
 
@@ -333,6 +341,22 @@ then starts about half a second later.
 anything".** Run `--setup`: it should say `speech detection: Silero VAD`.
 If it does, lower `voice: vad_threshold:` to 0.35 so quieter speech counts,
 and check Windows is using the microphone you're speaking into.
+
+**It stops itself mid-reply, printing "● listening (you cut in)..." when
+nobody spoke.** It took something for your voice: someone else talking
+nearby, or a cough with a lot of voice in it. It carries on within a second
+if it heard nothing. If that happens often, raise
+`voice: barge_in_margin_db:` to 15. After a big volume change it re-learns
+its own voice within a sentence or two. `voice: barge_in: false` turns
+talking over it off.
+
+**It doesn't stop when you talk over it.** Speak at your normal volume,
+facing the laptop: its voice should drop within a fraction of a second, and
+it stops a moment later. A single quick "stop" goes through a word check,
+so it stops about a second later; "Jarvis, stop" stops it at once.
+Lower `voice: barge_in_margin_db:` to 9 to make it easier, though it may then
+stop itself now and then. With headphones it can't hear itself, so it works
+every time. `--setup` should say "interrupt by voice: on".
 
 **It sounds robotic, and prints "Microsoft's online voice refused the
 request".** Microsoft changed its voice service and edge-tts needs
@@ -528,10 +552,10 @@ not casually.
 ## Where to take it next
 
 Done so far: streaming replies (it starts talking as soon as its first
-sentence is written) and the work tools (documents, hard problems, data
-science, research and search). Next, in this order:
+sentence is written), the work tools (documents, hard problems, data
+science, research and search), and talking over it (it stops and listens,
+the way the real one does). Next, in this order:
 
-- **Interrupt on speech** — talk over it and it stops, the way the real one does.
 - **A HUD** — a translucent always-on-top window with a waveform and the
   current transcript.
 - **Proactive JARVIS** — a background loop that speaks up unprompted: battery

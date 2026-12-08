@@ -1340,17 +1340,24 @@ class _TurnSpeaker:
     def stop(self): self.log.append(("stop",)); self._stop.set(); self._held.clear(); self.is_speaking.clear()
 class _TalkyBrain:
     language = "english"
-    def __init__(self, sentences, think_delay=0.0):
+    def __init__(self, sentences, think_delay=0.0, tool=None):
         self.sentences, self._cancel, self.timing = sentences, _th.Event(), {"tools": []}
-        self.think_delay = think_delay
+        self.think_delay, self.tool = think_delay, tool
     @property
     def cancelled(self): return self._cancel.is_set()
     def cancel(self): self._cancel.set()
-    def think(self, text, on_text=None, on_tool=None):
+    def think(self, text, on_text=None, on_tool=None, on_tool_done=None):
         self._cancel.clear()
         end = time.perf_counter() + self.think_delay          # the model's first words
         while time.perf_counter() < end and not self._cancel.is_set():
             time.sleep(0.01)
+        if self.tool:                                         # (name, seconds)
+            if on_tool:
+                on_tool(self.tool[0], {})
+            time.sleep(self.tool[1])
+            self.timing["tools"].append(self.tool)
+            if on_tool_done:
+                on_tool_done(*self.tool)
         for s in self.sentences:
             if self._cancel.is_set():
                 return ""
@@ -1359,7 +1366,7 @@ class _TalkyBrain:
         on_text("\n")
         return " ".join(self.sentences)
 def _voice_turn(user_at=None, heard="Include the load cases.", force_barge_at=None,
-                think_delay=0.0, word_heard=None):
+                think_delay=0.0, word_heard=None, tool=None, hud=None):
     """A real turn loop (Jarvis._think_and_speak) with the real EchoGuard and
     SpeechQueue; fake speaker, mic (room noise plus the user from user_at),
     model and Whisper. Runs in real time, a few seconds."""
@@ -1398,7 +1405,9 @@ def _voice_turn(user_at=None, heard="Include the load cases.", force_barge_at=No
     j.speech.on_start = j._show_spoken
     j.brain = _TalkyBrain(["The caliper is a clamp.", "It presses the pads onto the disc.",
                            "The bracket holds it.", "Aluminium keeps it light.",
-                           "That is the outline."], think_delay)
+                           "That is the outline."], think_delay, tool)
+    if hud is not None:
+        j.hud = hud(spk)
     j._acks, j._acks_started, j._ack_count = {}, set(), 0
     j._first_line, j._acked, j._answer_at, j._turn_heard = True, False, None, {}
     j._voice_in_use, j._keeping_warm, j._confirming = _th.Event(), False, _th.Event()
@@ -1454,6 +1463,162 @@ def _turn_word_check_stop():
     assert j._interruption == "Stop." and j.brain.cancelled and not calls, (j._interruption, calls)
     return "the word check heard 'Stop.': the reply stops at once, no second transcription"
 check("voice turn: a stop word from the word check stops the reply", _turn_word_check_stop)
+
+print("\n=== HUD (Phase 5: core/hud.py, a fake window) ===")
+import json as _json
+import re as _re
+from core import hud as hudmod
+class _Hook:
+    def __init__(self): self.handlers = []
+    def __iadd__(self, fn): self.handlers.append(fn); return self
+    def fire(self):
+        for fn in self.handlers: fn()
+class _HudWindow:
+    """Records what the page is sent; run_js takes `delay` like the real one
+    (it waits for the page to run the script)."""
+    def __init__(self, delay=0.002, fail=False):
+        self.events = types.SimpleNamespace(loaded=_th.Event(), closed=_Hook())
+        self.events.loaded.set()
+        self.scripts, self.delay, self.fail = [], delay, fail
+    def run_js(self, script):
+        if self.fail:
+            raise RuntimeError("window gone")
+        time.sleep(self.delay)
+        self.scripts.append(script)
+    def sent(self):
+        out = []
+        for s in self.scripts:
+            m = _re.fullmatch(r"window\.hud && hud\.update\((.*), (null|[0-9.]+)\)", s)
+            assert m, s
+            out.append((_json.loads(m.group(1)), None if m.group(2) == "null" else float(m.group(2))))
+        return out
+def _hud(window=None, **kw):
+    window = window or _HudWindow()
+    h = hudmod.Hud(cfg, enabled=True, window_factory=lambda **_: window, **kw)
+    return h, window
+def _hud_disabled():
+    h = hudmod.Hud(cfg, enabled=False)
+    h.start(); h.idle("press ENTER"); h.listening(); h.heard("hi"); h.thinking()
+    h.tool("web_search"); h.subtitle("Hello."); h.tool_done(); h.close()
+    assert h._thread is None and h.window is None and h.view()["reply"] == "Hello.", h.view()
+    bare = hudmod.Hud(enabled=False)            # no config at all (jarvis.Jarvis.hud)
+    bare.idle(); bare.subtitle("x")
+    assert isinstance(jv.Jarvis.hud, hudmod.Hud) and not jv.Jarvis.hud.enabled
+    return "every call works and nothing opens; Jarvis built without __init__ has a disabled one"
+check("hud: off (text mode, --say, hud.enabled false) is a no-op", _hud_disabled)
+def _hud_calls_never_wait():
+    h, w = _hud(window=_HudWindow(delay=0.05))      # a slow page: 50 ms a script
+    h.start(); assert h.opened.wait(5)
+    t = time.perf_counter()
+    for i in range(5000):
+        h.subtitle(f"Sentence {i}.")
+        h.tool("web_search" if i % 2 else "get_weather")
+    per = (time.perf_counter() - t) / 10000 * 1e6
+    h.close()
+    assert per < 50, per
+    return f"{per:.1f} µs a call with the page taking 50 ms a script: the voice loop never waits"
+check("hud: calls from the voice loop never wait on the window", _hud_calls_never_wait)
+def _hud_coalesces():
+    h, w = _hud()
+    h.start(); assert h.opened.wait(5)
+    for i in range(200):
+        h.subtitle(f"Sentence {i}.")
+    time.sleep(0.4)
+    h.close()
+    views = [v for v, _l in w.sent() if v]
+    assert len(views) < 20 and views[-1]["reply"] == "Sentence 199.", (len(views), views[-1:])
+    return f"200 changes sent as {len(views)} updates, ending on the last one"
+check("hud: a burst of changes is sent as a few updates, the latest wins", _hud_coalesces)
+def _hud_text_safe():
+    h, w = _hud()
+    h.start(); assert h.opened.wait(5)
+    tricky = 'हाँ बॉस, "quotes", \'single\', </script> \\ back slash'
+    h.heard("What's \"this\"?"); h.subtitle(tricky)
+    time.sleep(0.3); h.close()
+    view = [v for v, _l in w.sent() if v][-1]
+    assert view["reply"] == " ".join(tricky.split()) and view["you"] == "What's \"this\"?", view
+    assert all(s.isascii() for s in w.scripts), "scripts must be pure ASCII (JSON-escaped)"
+    return "Devanagari, quotes, backslashes and line separators arrive intact, JSON-escaped"
+check("hud: any text reaches the page intact", _hud_text_safe)
+def _hud_waveform_only_while_listening():
+    levels = iter([0.0, 10 ** (-60 / 20), 10 ** (-37.5 / 20), 10 ** (-15 / 20), 1.0] + [0.01] * 500)
+    h, w = _hud(level=lambda: next(levels))
+    h.start(); assert h.opened.wait(5)
+    h.idle("press ENTER"); time.sleep(0.5)
+    idle_sent = len(w.scripts)
+    h.listening(); time.sleep(0.6)
+    sent = w.sent()
+    lv = [l for _v, l in sent if l is not None]
+    h.thinking(); time.sleep(0.4)
+    after = w.sent()[len(sent):]
+    h.close()
+    assert idle_sent <= 2, idle_sent                     # the first view, then nothing
+    assert 6 <= len(lv) <= 12 and lv[:5] == [0.0, 0.0, 0.5, 1.0, 1.0], lv
+    assert all(l is None for _v, l in after), after
+    return (f"standing by: {idle_sent} update(s) in 0.5 s; listening: {len(lv)} levels in 0.6 s "
+            f"(-60 dBFS = 0, -15 = 1); none after")
+check("hud: the waveform runs only while listening", _hud_waveform_only_while_listening)
+def _hud_speaking_from_speaker():
+    talking = _th.Event()
+    h, w = _hud(speaking=talking.is_set)
+    h.thinking(); talking.set()
+    a = h.view()["state"]
+    h.listening("you cut in")                    # a barge-in keeps the paused voice "speaking"
+    b = h.view()["state"]
+    h.resume(); talking.clear()
+    c = h.view()["state"]
+    h.idle(); talking.set()                      # an announcement between turns
+    d = h.view()["state"]
+    assert (a, b, c, d) == ("speaking", "listening", "thinking", "speaking"), (a, b, c, d)
+    return "speaking comes from the speaker (acks, announcements too); listening wins"
+check("hud: 'speaking' is read from the speaker", _hud_speaking_from_speaker)
+def _hud_broken_window():
+    h, w = _hud(window=_HudWindow(fail=True))
+    h.start(); h._thread.join(5)
+    h.subtitle("still fine")
+    def boom(**_): raise RuntimeError("no WebView2")
+    h2 = hudmod.Hud(cfg, enabled=True, window_factory=boom)
+    h2.start(); h2._thread.join(5)
+    h2.listening()
+    assert h.error == "window gone" and h2.error == "no WebView2" and not h2.opened.is_set()
+    return "a window that fails, or never opens: the HUD stops, JARVIS carries on"
+check("hud: a broken or missing window never breaks JARVIS", _hud_broken_window)
+def _hud_closed_by_user():
+    h, w = _hud()
+    h.start(); assert h.opened.wait(5)
+    w.events.closed.fire()
+    h._thread.join(2)
+    n = len(w.scripts); h.subtitle("after close"); time.sleep(0.3)
+    assert not h._thread.is_alive() and len(w.scripts) == n
+    return "closing the window (Alt+F4) stops the updates"
+check("hud: closing the window stops it quietly", _hud_closed_by_user)
+check("hud: plain labels for the spinner",
+      lambda: _expect((hudmod.tool_label("web_search"), hudmod.tool_label("brand_new_tool")),
+                      ("Searching the web", "Brand new tool")))
+def _turn_with_hud():
+    made = {}
+    def build(spk):
+        h, w = _hud(speaking=spk.is_speaking.is_set)
+        made["w"] = w
+        h.start(); assert h.opened.wait(5)
+        return h
+    j, spk, plays, _c = _voice_turn(tool=("get_weather", 0.5), hud=build)
+    time.sleep(0.3)
+    j.hud.close()
+    seq = []
+    for v, _l in made["w"].sent():
+        if v:
+            step = (v["state"], v["tool"])
+            if not seq or seq[-1] != step:
+                seq.append(step)
+    assert len(plays) == 5, plays
+    assert seq[0] == ("thinking", "") and ("thinking", "Checking the weather") in seq, seq
+    spoke = [i for i, s in enumerate(seq) if s == ("speaking", "")]
+    assert spoke and spoke[0] > seq.index(("thinking", "Checking the weather")), seq
+    last = [v for v, _l in made["w"].sent() if v][-1]
+    assert last["tool"] == "" and last["reply"] == "That is the outline.", last
+    return " -> ".join(f"{s}{' [' + t + ']' if t else ''}" for s, t in seq)
+check("voice turn: the HUD follows thinking, the tool, then speaking", _turn_with_hud)
 from core.voice_in import is_aside
 for said, want in (("Thank you.", True), ("Okay.", True), ("Got it, Jarvis.", True),
                    ("Thanks for watching.", True), ("Include the load cases.", False),

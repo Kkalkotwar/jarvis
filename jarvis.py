@@ -44,6 +44,7 @@ except Exception:                       # not installed, or Python < 3.10
 from core.brain import Brain          # noqa: E402
 from core.config import Config        # noqa: E402
 from core.consent import describe_action, parse_yes_no, wants_no_more_questions  # noqa: E402
+from core.hud import Hud              # noqa: E402
 from core.speech_stream import SentenceSplitter  # noqa: E402
 from core.memory import Memory        # noqa: E402
 from skills.registry import Registry  # noqa: E402
@@ -155,6 +156,8 @@ def exit_intent(text: str, name: str = "jarvis") -> str | None:
 
 # ======================================================================
 class Jarvis:
+    hud = Hud(enabled=False)        # replaced in __init__ (tests build Jarvis without it)
+
     def __init__(self, text_mode: bool = False):
         self.cfg = Config()
         self.text_mode = text_mode or not self.cfg.get("voice.enabled", True)
@@ -191,6 +194,12 @@ class Jarvis:
             if self.cfg.get("voice.streaming", True):
                 self.speech = SpeechQueue(self.speaker)
                 self.speech.on_start = self._show_spoken
+        # The HUD (Phase 5, core/hud.py): a card on top of the screen showing
+        # what's happening. Voice mode only. Its calls below never wait; the
+        # waveform reads the open mic stream, "speaking" the speaker's flag.
+        self.hud = Hud(self.cfg, enabled=not self.text_mode and bool(self.cfg.get("hud.enabled", True)),
+                       level=(lambda: self.ears.mic.level(0.064)) if self.ears else None,
+                       speaking=self.speaker.is_speaking.is_set if self.speaker else None)
         # Set while a confirmation question is being asked and answered, so
         # the interruption watcher doesn't grab the mic or the keyboard.
         self._confirming = threading.Event()
@@ -223,6 +232,7 @@ class Jarvis:
     # ------------------------------------------------------------------
     def say(self, text: str) -> None:
         print(f"\n  {self.cfg.assistant_name}: {text}\n")
+        self.hud.subtitle(text)
         self._first_line = True         # streamed lines after this get their own label
         self._voice_in_use.set()        # real speech now: stop keeping the voice warm
         if not self.speaker:
@@ -345,6 +355,7 @@ class Jarvis:
             for attempt in range(2):
                 self.say(f"That will {action}. Shall I go ahead?" if attempt == 0
                          else "Sorry, was that a yes or a no?")
+                self.hud.listening("yes or no?")
                 reply = self._listen_next()          # a yes said over the question counts
                 print(f"  [you] {reply}")
                 answer = parse_yes_no(reply)
@@ -356,6 +367,7 @@ class Jarvis:
             return False
         finally:
             self._confirming.clear()
+            self.hud.resume()
             if accept is not None:
                 self.ears.word_accept = accept
 
@@ -443,6 +455,7 @@ class Jarvis:
         self._first_line = False
         # One write (other threads print too; see the [tool] line in brain.py).
         print(f"{lead}{text}\n", end="", flush=True)
+        self.hud.subtitle(text)
 
     def _prepare_acks(self, language: str = "english") -> None:
         """Render one language's acknowledgements, once (a background thread)."""
@@ -488,6 +501,7 @@ class Jarvis:
                 speak(sentence)
 
         def on_tool(name: str, _args: dict) -> None:
+            self.hud.tool(name)
             # A tool call before anything's been said means seconds of
             # silence (the tool, then another model call): fill it now.
             # Not before a confirmation question, which comes straight away.
@@ -507,11 +521,13 @@ class Jarvis:
 
         def work() -> None:
             try:
-                result["reply"] = self.brain.think(text, on_text=on_text, on_tool=on_tool)
+                result["reply"] = self.brain.think(text, on_text=on_text, on_tool=on_tool,
+                                                   on_tool_done=lambda *_: self.hud.tool_done())
             except Exception as e:      # re-raised below, on this thread
                 result["error"] = e
 
         self._forget_earlier_keys()
+        self.hud.thinking()
         self.speech.start_turn()
         guard = self._arm_guard()       # from now on the user may carry on, or cut in
         worker = threading.Thread(target=work, daemon=True, name="think")
@@ -536,6 +552,7 @@ class Jarvis:
                             heard = None
                         if heard is None:           # a noise, or its own words: carry on
                             guard.arm()
+                            self.hud.resume()
                             self.speech.resume()
                             continue
                         print("  [interrupted]")
@@ -555,6 +572,7 @@ class Jarvis:
         finally:
             if guard is not None:
                 guard.disarm()
+            self.hud.tool_done()
         self._voice_in_use.set()
         if "error" in result:
             raise result["error"]
@@ -570,6 +588,7 @@ class Jarvis:
         word check already heard a stop word, that's the answer at once."""
         from core.voice_in import is_aside, is_filler, is_stop_request, own_words, strip_own_words
 
+        self.hud.listening("you cut in")
         heard = self.guard.heard
         if heard:
             self.guard.disarm()
@@ -602,6 +621,7 @@ class Jarvis:
         from core.voice_in import is_stop_request
 
         print(f"  [you] {heard}")
+        self.hud.heard(heard)
         if is_stop_request(heard):
             return "continue"
         if self._answer_at is None and not (self.brain.timing or {}).get("tools"):
@@ -775,9 +795,11 @@ class Jarvis:
         print(f"\n  Listening. To get my attention, {hint}.{tail}  (Ctrl-C to quit)\n")
 
         self.say(f"Systems online. Good to see you, {self.cfg.user_name}.")
+        standing_by = {"openwakeword": "say 'Hey Jarvis'", "push": "press ENTER"}.get(mode, "")
 
         while self.running:
             try:
+                self.hud.idle(standing_by)
                 if not self.ears.wait_for_wake():
                     break
                 keep_going = True
@@ -795,6 +817,7 @@ class Jarvis:
                         # voice) is warmed once you start talking
                         # (ears.on_speech / on_pause), not here: you may
                         # wait a while, and it'd go cold within seconds.
+                        self.hud.listening()
                         text = self._listen_next()
                         if not text:
                             self._voice_in_use.set()   # nothing to answer
@@ -804,6 +827,7 @@ class Jarvis:
                             break  # gone quiet — back to waiting for the wake word
                         first = False
                         print(f"  [you] {text}")
+                        self.hud.heard(text)
                         outcome = self.handle(text)
                         if outcome == "quit":
                             return
@@ -819,6 +843,7 @@ class Jarvis:
     # ------------------------------------------------------------------
     def start(self) -> None:
         print(BANNER)
+        self.hud.start()            # its own thread: never holds up start-up
         threading.Thread(target=self.reminder_watcher, daemon=True).start()
         threading.Thread(target=self.background_watcher, daemon=True).start()
         if "claude_code" in self.registry.loaded:
@@ -830,6 +855,7 @@ class Jarvis:
                 self.run_voice()
         finally:
             self.running = False
+            self.hud.close()
             if self.ears:
                 self.ears.close()
             if self.speaker:
@@ -1050,6 +1076,42 @@ def _check_voice(cfg: Config) -> None:
               f"a loudness threshold, which is less reliable.")
     _check_barge_in(cfg)
     _check_whisper(cfg)
+    _check_hud(cfg)
+
+
+def _check_hud(cfg: Config) -> None:
+    """The HUD needs pywebview and, on Windows, Microsoft's WebView2 runtime
+    (Edge's engine; part of Windows 11)."""
+    if not cfg.get("hud.enabled", True):
+        print("    note  the HUD is off (hud.enabled)")
+        return
+    try:
+        import webview  # noqa: F401
+    except Exception as e:
+        print(f"    note  the HUD needs pywebview ({e}); voice mode works without it.")
+        return
+    where = f"{cfg.get('hud.position', 'bottom-right')}, {cfg.get('hud.width', 460)} px wide"
+    if sys.platform != "win32":
+        print(f"    ok    HUD on ({where})")
+        return
+    version = ""
+    try:
+        import winreg
+        key = r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(hive, key) as k:
+                    version = str(winreg.QueryValueEx(k, "pv")[0])
+                    break
+            except OSError:
+                continue
+    except Exception:
+        pass
+    if version and version != "0.0.0.0":
+        print(f"    ok    HUD on ({where}; WebView2 {version})")
+    else:
+        print(f"    note  HUD on ({where}), but the WebView2 runtime wasn't found: "
+              f"if the HUD doesn't appear, install it from Microsoft (Evergreen runtime).")
 
 
 def _check_barge_in(cfg: Config) -> None:
@@ -1167,7 +1229,7 @@ def preflight() -> None:
         "faster_whisper": "speech-to-text", "edge_tts": "voice output",
         "pygame": "audio playback", "openwakeword": "wake word",
         "psutil": "system stats", "requests": "web", "ddgs": "web search",
-        "webview": "visual display windows",
+        "webview": "visual display windows, the HUD",
     }
     if sys.platform == "win32":
         required["tzdata"] = "world time zones"   # macOS/Linux have their own

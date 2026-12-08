@@ -189,6 +189,18 @@ voice:
   # before deciding it was a noise (or a short "Stop." that's already over).
   cut_in_confirm_seconds: 0.7
 
+hud:
+  # A small card on top of the screen in voice mode: what JARVIS is doing
+  # (standing by, listening, thinking, speaking), a waveform while you talk,
+  # what it heard, the sentence it's saying, and a spinner while a tool runs.
+  # It only shows things; turning it off changes nothing else. Drag it
+  # anywhere; it never takes the keyboard.
+  enabled: true
+  position: "bottom-right"   # bottom-right, bottom-left, top-right, top-left
+  width: 460                 # pixels (at 100% scaling); 150 tall
+  opacity: 0.92              # 1 = solid; lower lets what's behind show through
+  idle_opacity: 0.6          # while it waits for you (push ENTER / "Hey Jarvis")
+
 wake_word:
   # "openwakeword" = proper always-on wake word, fully local and free.
   # "push"         = press ENTER to talk (good for testing).

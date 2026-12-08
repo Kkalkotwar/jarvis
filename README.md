@@ -198,6 +198,15 @@ about a second (JARVIS checks the word first). Keep talking while it's
 still thinking and it adds what you said to your request. In push mode,
 ENTER, Space or Esc interrupt too.
 
+A small card sits in the bottom-right corner of the screen, above the
+taskbar, and shows what JARVIS is doing. While it waits for you it's faded
+and still. While you talk a waveform moves and your words appear under
+"You:". While it works out an answer the ring spins, and an amber label
+says what it's doing ("Searching the web"). While it speaks, the sentence
+it's saying shows as a subtitle. Drag it anywhere. It never takes your
+keyboard, so ENTER still goes to the console. Change it, or turn it off,
+under `hud:` in `config.yaml`. It only appears in voice mode.
+
 On Windows you can just double-click `start_jarvis.bat`. On Mac/Linux,
 `chmod +x start_jarvis.sh` once, then run `./start_jarvis.sh`.
 
@@ -358,6 +367,13 @@ Lower `voice: barge_in_margin_db:` to 9 to make it easier, though it may then
 stop itself now and then. With headphones it can't hear itself, so it works
 every time. `--setup` should say "interrupt by voice: on".
 
+**The card in the corner doesn't appear** (and it printed "[hud] couldn't
+open the HUD"). `--setup` should say "HUD on" with a WebView2 version.
+WebView2 is Edge's engine and comes with Windows 11; if setup can't find
+it, install Microsoft's "WebView2 Evergreen Runtime". JARVIS works the same
+without the card. If it's in the way, drag it, change `hud: position:`, or
+set `hud: enabled: false`.
+
 **It sounds robotic, and prints "Microsoft's online voice refused the
 request".** Microsoft changed its voice service and edge-tts needs
 updating: `pip install -U edge-tts`. Until then JARVIS uses the Windows
@@ -475,6 +491,8 @@ core/
   gemini.py            busy-model failover, timeouts, model bench
   voice_in.py          wake word (openWakeWord) + speech-to-text
   voice_out.py         text-to-speech
+  echo.py              tells your voice from JARVIS's own (talking over it)
+  hud.py               the card in the corner showing what JARVIS is doing
   memory.py            SQLite: facts, transcript, reminders
   config.py            settings + the path guardrails
 
@@ -553,11 +571,10 @@ not casually.
 
 Done so far: streaming replies (it starts talking as soon as its first
 sentence is written), the work tools (documents, hard problems, data
-science, research and search), and talking over it (it stops and listens,
-the way the real one does). Next, in this order:
+science, research and search), talking over it (it stops and listens, the
+way the real one does), and the HUD (the card in the corner). Next, in
+this order:
 
-- **A HUD** — a translucent always-on-top window with a waveform and the
-  current transcript.
 - **Proactive JARVIS** — a background loop that speaks up unprompted: battery
   low, a meeting in ten minutes, it's 2am and you're still working.
 - **Phone access** — expose it over your local network so you can talk to the

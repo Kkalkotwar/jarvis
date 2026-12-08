@@ -453,6 +453,22 @@ b.confirm_fn = confirm
 assert [s[0] for s in seen] == ["delete_file"], seen
 print("  PASS  a failing hook doesn't break the turn; skipped calls get no hook")
 
+# on_tool_done (the HUD's spinner, Phase 5): after the tool, with its seconds;
+# a failing one doesn't break the turn either.
+events = []
+SCRIPT[:] = [Stream([call_part("remember", {"topic": "hud", "fact": "Spinner fact"})]),
+             Stream([text_part("Saved.")])]
+out = b.think("remember the spinner fact", on_text=lambda t: None,
+              on_tool=lambda n, a: events.append(("start", n, bool(mem.recall("Spinner fact")))),
+              on_tool_done=lambda n, s: events.append(("done", n, bool(mem.recall("Spinner fact")), s)))
+assert out == "Saved." and [e[:3] for e in events] == [("start", "remember", False),
+                                                        ("done", "remember", True)], events
+assert isinstance(events[1][3], float) and events[1][3] >= 0, events
+SCRIPT[:] = [Stream([call_part("calculate", {"expression": "6*7"})]), Stream([text_part("42.")])]
+out = b.think("six times seven", on_text=lambda t: None, on_tool_done=broken_hook)
+assert out == "42.", out
+print("  PASS  on_tool_done follows the finished tool (with its seconds); a failing one is harmless")
+
 warms = []
 b.llm.client.models.get = lambda model: (time.sleep(0.2), warms.append(model))
 ATTEMPTS.clear()

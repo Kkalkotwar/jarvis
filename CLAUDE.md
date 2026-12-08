@@ -20,10 +20,10 @@ over *describing*.
 Phase 3 (work tools: Word documents, hard problems on a stronger model, data
 science, research papers, keyed web search) done. Phase 4 (interrupt by
 voice: talk over JARVIS and it ducks, then stops to listen; `core/echo.py`)
-built; the user's first live test (4 Dec) found it cutting in on typing,
-taps and coughs, so it now needs a voice (voicing + Silero on the masked
-signal, a Whisper word check for short words), tuned on a recording of the
-user's own noises. Waiting for their second live test.
+done: tested live and pushed (5 Dec), after a second round that made only
+a voice count (typing, taps and coughs cut in at first). Phase 5 (the HUD:
+a small card on top of the screen showing what JARVIS is doing;
+`core/hud.py`) built, waiting for the user's live test.
 Voice loop, brain, memory and 51 tools all work. Heavy builds (detailed 3D scenes, apps, multi-file
 code) are handed off to Claude Code running on the user's Claude Pro plan —
 see `skills/claude_code.py`. Google and smart-home skills are written but
@@ -94,19 +94,24 @@ mode when you're specifically changing voice code.
                      playing, tells the user's voice from JARVIS's own and
                      from noises (interrupt by voice: duck, then pause the
                      reply and listen; short words get a Whisper word check)
+    core/hud.py — the HUD: a card on top of the screen (voice mode) showing
+                     the state, a waveform, what was heard and what's being
+                     said, and a spinner while a tool runs. A view only:
+                     jarvis.py tells it, one thread of its own draws it
 ```
 
 ### The files
 
 | File | Responsibility |
 |---|---|
-| `jarvis.py` | Entry point. `main()` starts pywebview's event loop on the main thread first (a hidden placeholder window, then `webview.start(func=...)`) — all of JARVIS's real logic runs inside that `func` on a background thread pywebview manages, which is what lets `show_visual` create windows on demand without freezing anything. Also: the wake→listen→think→speak loop, the reminder watcher thread, `--setup` preflight (including Whisper's time per sentence), confirmation prompts, subtitles (`_show_spoken`), the cached "One moment" acknowledgements (`ACKS`), warm-ups when the user starts speaking and pauses (`_on_speech`, `_on_pause`, `_keep_voice_warm`), and the `[timing]` line counted from the end of speech. Interrupt by voice: `_think_and_speak` arms `self.guard` for the turn (thinking included); a barge-in holds the reply (`_on_barge`). `_hear_interruption` takes a word check's stop word (`guard.heard`) as the answer at once; otherwise it waits for JARVIS's voice to die away at the mic (`_wait_for_echo_tail`, 0.15 s after the barge-in), listens from just before the user started (the masked capture) and returns None for nothing, a filler, JARVIS's own words heard back (`own_words`), before the answer has started an aside ("Thank you."), or a stray word: one or two words that aren't a stop, with nothing said after JARVIS paused ("boy.", "Timing." from noises, 4 Dec): the reply then carries on (`speech.resume()`). Otherwise the turn is cancelled and `_after_interruption` decides: a stop request just stops; words carrying on a request nothing happened for yet join it (`Brain.retract_last_turn`); anything else is the next request. `say()` stops on a barge-in and leaves the audio (or the word check's text) for the next listen (`_take_lead_in`, `_listen_next`), so a yes said over a confirmation question counts; `confirm()` widens the word check to yes/no meanwhile (`Ears.word_accept`). In push mode ENTER, Space or Esc interrupt (`_key_pressed`); other typing is dropped. |
-| `core/brain.py` | `Brain.think(text, on_text=None)` — the agentic loop. Builds the system prompt, calls Gemini, dispatches tools, feeds results back, returns spoken-ready text. With `on_text` (voice mode) it streams: every piece the user should hear goes to `on_text` as it arrives, including JARVIS's own replies for errors and declined steps. `cancel()` stops a turn when the user cuts in; `timing` records first text, total and per-tool seconds (printed as `[timing]`). Each turn hands tools `registry.speak` / `registry.cancelled`; a tool that returns a `SpokenAnswer` as the only call in its batch ends the turn (`_spoken_answer`), with no further model call. A reply that claims an action (`_CLAIMS`) in a turn with no tool call gets one quiet, unstreamed check (`CLAIM_CHECK`): the model acts, or its "OK" is dropped unspoken. `language` is the one reply language: `set_language_from()` switches it on a plain request before each turn (`core/language.py`), the brain registers a `set_reply_language` tool for switches only the model can infer, and the system prompt ends on `language.prompt_line()`; remembered facts about which language to speak are left out of the profile. `retract_last_turn()` takes back a turn cut off before anything was said or done (the user carried on talking), `cancelled` says whether the turn in progress was cut off. `PERSONA` at the top is the entire personality. |
+| `jarvis.py` | Entry point. `main()` starts pywebview's event loop on the main thread first (a hidden placeholder window, then `webview.start(func=...)`) — all of JARVIS's real logic runs inside that `func` on a background thread pywebview manages, which is what lets `show_visual` create windows on demand without freezing anything. Also: the wake→listen→think→speak loop, the reminder watcher thread, `--setup` preflight (including Whisper's time per sentence), confirmation prompts, subtitles (`_show_spoken`), the cached "One moment" acknowledgements (`ACKS`), warm-ups when the user starts speaking and pauses (`_on_speech`, `_on_pause`, `_keep_voice_warm`), and the `[timing]` line counted from the end of speech. Interrupt by voice: `_think_and_speak` arms `self.guard` for the turn (thinking included); a barge-in holds the reply (`_on_barge`). `_hear_interruption` takes a word check's stop word (`guard.heard`) as the answer at once; otherwise it waits for JARVIS's voice to die away at the mic (`_wait_for_echo_tail`, 0.15 s after the barge-in), listens from just before the user started (the masked capture) and returns None for nothing, a filler, JARVIS's own words heard back (`own_words`), before the answer has started an aside ("Thank you."), or a stray word: one or two words that aren't a stop, with nothing said after JARVIS paused ("boy.", "Timing." from noises, 4 Dec): the reply then carries on (`speech.resume()`). Otherwise the turn is cancelled and `_after_interruption` decides: a stop request just stops; words carrying on a request nothing happened for yet join it (`Brain.retract_last_turn`); anything else is the next request. `say()` stops on a barge-in and leaves the audio (or the word check's text) for the next listen (`_take_lead_in`, `_listen_next`), so a yes said over a confirmation question counts; `confirm()` widens the word check to yes/no meanwhile (`Ears.word_accept`). In push mode ENTER, Space or Esc interrupt (`_key_pressed`); other typing is dropped. The HUD (`self.hud`, voice mode only; a disabled class-level one for tests that skip `__init__`) is told what happens at points that already exist: `idle` before waiting for the wake word, `listening` before each listen (notes "you cut in", "yes or no?"), `heard`, `thinking` when a turn starts, `tool` / `tool_done` (Brain's `on_tool` / `on_tool_done`), `subtitle` from `say()` and `_show_spoken`, `resume` after a false alarm or a question. |
+| `core/brain.py` | `Brain.think(text, on_text=None, on_tool=None, on_tool_done=None)` — the agentic loop. Builds the system prompt, calls Gemini, dispatches tools, feeds results back, returns spoken-ready text. With `on_text` (voice mode) it streams: every piece the user should hear goes to `on_text` as it arrives, including JARVIS's own replies for errors and declined steps. `on_tool(name, args)` comes just before a tool runs (the "One moment"), `on_tool_done(name, seconds)` after it (the HUD's spinner); a failing hook never breaks the turn. `cancel()` stops a turn when the user cuts in; `timing` records first text, total and per-tool seconds (printed as `[timing]`). Each turn hands tools `registry.speak` / `registry.cancelled`; a tool that returns a `SpokenAnswer` as the only call in its batch ends the turn (`_spoken_answer`), with no further model call. A reply that claims an action (`_CLAIMS`) in a turn with no tool call gets one quiet, unstreamed check (`CLAIM_CHECK`): the model acts, or its "OK" is dropped unspoken. `language` is the one reply language: `set_language_from()` switches it on a plain request before each turn (`core/language.py`), the brain registers a `set_reply_language` tool for switches only the model can infer, and the system prompt ends on `language.prompt_line()`; remembered facts about which language to speak are left out of the profile. `retract_last_turn()` takes back a turn cut off before anything was said or done (the user carried on talking), `cancelled` says whether the turn in progress was cut off. `PERSONA` at the top is the entire personality. |
 | `core/background.py` | `run(label, work)` on a daemon thread; `work()` returns (what JARVIS says, what the brain is told). `pop_finished()` for `jarvis.py`'s `background_watcher`, which speaks between turns and calls `Brain.add_note()`; `wait()` for one-shot `--say`. |
 | `core/speech_stream.py` | `SentenceSplitter` — turns streamed text into speakable sentences (not at "Dr.", "3.5", "example.com"; line breaks cut at once). |
 | `core/voice_in.py` | `Ears` — wake word (openWakeWord), listening driven by streamed Silero VAD (`SileroStream` + the I/O-free `Endpointer`), Whisper transcription that starts speculatively at the first pause (`_Guess`), whose text also decides whether the pause ends the request (`sounds_unfinished`), `on_speech`/`on_pause` hooks, `last_timing`. All of it reads one microphone stream kept open for the session (`Mic`: tags JARVIS's own voice as echo, gives a pre-roll; `listening(since=)` replays every block after a time, echo or not). `Ears.guard` is the session's `EchoGuard`, fed every block from `prepare()` on (`_start_guard`, its own thread and its own Silero state, run on the masked signal); the guard's word checks run here (`_check_word` on a thread: `transcribe_word`, Whisper with no VAD filter, no prompt, temperature 0, and "sure" only at no-speech <= 0.45 and log-probability >= -1.2; `word_accept`, normally `is_stop_word`, decides). `listen(lead_in=, since=)` starts already recording from an interruption (`Endpointer.prime`); speech must follow within `voice.cut_in_confirm_seconds` (0.7) or it stops there, and `last_timing["confirmed"]` says which. Text checks for interruptions: `own_words`, `strip_own_words`, `is_stop_request` ("Let's stop.", "Can you stop?" too), `is_stop_word` (the word check: stop words near the start, with Whisper's mishearings of the user's "Stop."), `is_aside`, `is_filler`. |
 | `core/voice_out.py` | `Speaker` — Microsoft's voice over the live connection (`core/live_voice.py`), else edge-tts's connection per sentence, or ElevenLabs; each sentence tries `voice_chain()`: its language's voice, then `voice.tts_backup_voices`, on the open connection first; a voice that fails hands the sentence straight to the next and rests (`_rest`, 5 min doubling); only when no voice answers is the connection or service blamed (`_nothing_made`), and then the system voice (Windows SAPI, English only here) takes over; played through pygame; `language_of()` reads Devanagari in the language the user chose (`language_source` = `Brain.language`), else by its words; `open_connection()` / `warm_up()` keep the online voice fast; `last_route` says which way the last sentence was made. `SpeechQueue` — streamed replies: one thread renders sentence N+1 while another plays N; `on_start` (subtitles), pre-rendered clips (the "One moment" acknowledgements), `stop()` for interruptions, `pause()` / `resume()` to hold a reply while JARVIS listens to the user cutting in. Both keep `is_speaking` set so the mic ignores JARVIS's own voice. For the echo guard (`Speaker.echo`): `play_file` warns it before `play()` (`clip_pending`), then hands it the clip decoded at 16 kHz (`_tell_echo`, 13-19 ms) with the Windows volume; `duck()`, `pause()`, `resume()`, `stop()` tell it too. |
 | `core/echo.py` | `EchoGuard` — interrupt by voice. Per 16 ms frame, the mic's energy in 12 bands against a bound on JARVIS's own echo: the reference (what's playing, placed ~85 ms after `play()`, aligned per clip by GCC-PHAT, max-held over -48..+32 ms) x the typical echo per band (`kappa`, a running median learned from JARVIS's own speech every session, saved in `data/echo.json`) x 12 dB, plus the room noise. Louder isn't enough, it must be a voice: `voicing()` (normalised autocorrelation below 1.5 kHz, Boersma's window correction) with a steady pitch, and Silero (`speech_prob`, set by `Ears`) on the masked signal (`_mask`: every FFT bin under the predicted echo zeroed, overlap-added into `_mhist`). The excess CUSUM counts voiced frames only while JARVIS plays; a frame both steadily voiced and Silero-confirmed is a "both" frame. While playing: 2 "both" frames and enough excess duck (`on_duck`), 4 barge in (`on_barge`), else volume back after 0.6 s (`on_unduck`). With nothing playing: Silero-confirmed excess (`H_QUIET`) and 2 "both" frames. A sound that ends with 4+ steady voiced frames (a run of 3) and no confirmation gets a word check (`on_check(audio)`, no duck); `word_checked(text, accepted)` barges in with `heard` or lets it go. Without Silero, steady voicing alone. Acts only while `armed`; `capture()` gives the masked audio from just before the onset; `barged_at` is when it barged in. `system_gain()`: the Windows volume, read twice a second on its own thread. ~1.1 ms per 64 ms block with Silero. |
+| `core/hud.py` | `Hud` — the HUD (Phase 5), a view of the voice loop. The calls (`idle`, `listening`, `heard`, `thinking`, `resume`, `tool`, `tool_done`, `subtitle`) only update a dict under a lock (~1 µs); one thread of its own (`_loop`) sends the latest view to the page with `run_js` (which waits for the page, 2-3 ms): on a change, 15 times a second while listening (the waveform: `level` = `Mic.level`, as `loudness()` 0..1 from -60 to -15 dBFS), otherwise a poll every 0.125 s for "speaking", which is read from `Speaker.is_speaking` (`_shown`; listening wins), not told. The window: pywebview, frameless, on top, `focus=False`; once the page has loaded, `_fit` sets its exact size and place in physical pixels (a corner of the work area, Windows 11 rounded corners) and `_give_back_focus` returns the keyboard; translucent as a layered window (`_set_opacity`: `hud.opacity`, `hud.idle_opacity` standing by). `PAGE` is the whole page (no network; Devanagari via Nirmala UI). If the window fails or is closed every call still works. `TOOL_LABELS` / `tool_label()`: the spinner's plain words. `window_factory` for tests. |
 | `core/live_voice.py` | `LiveVoice` — one websocket to Microsoft's voice kept open between sentences (0.35–0.6 s a sentence instead of 0.9–3 s), on its own event-loop thread; `synthesize()` from any thread, `open()` when a conversation starts, keep-alive every 15 s, closed after `voice.keep_connection_seconds` unused. Built from edge-tts's own URL, headers, token and SSML. |
 | `core/memory.py` | `Memory` — SQLite over three tables: `facts`, `conversations`, `reminders`. |
 | `core/language.py` | Which language JARVIS replies in, decided in code: `requested(text, current)` recognises "speak in Hindi", "Hindi mein baat karo", "Yes, Hindi.", "stop speaking Hindi" (not translating, writing in Hindi or complaining); `prompt_line()` is the system prompt's last word; `is_language_preference()` spots remembered facts about it. |
@@ -235,7 +240,21 @@ real-time turns through the actual `_think_and_speak`, guard and
 an aside while thinking). Since 4 Dec also: typing, knocks and coughs over
 JARVIS (a cough with Silero fooled), a word check accepted and dropped, the
 masked capture, the cut-in early exit, a stray word from a noise and a word
-check's stop in a real turn, push-mode keys. They take a few seconds each.
+check's stop in a real turn, push-mode keys. Since Phase 5: the HUD with a
+fake window that records what the page is sent (calls never wait on a slow
+page, bursts are merged, any text arrives intact as ASCII JSON, the
+waveform only while listening, "speaking" read from the speaker, a broken,
+missing or closed window), and a real-time turn that shows thinking, the
+tool's spinner, then speaking; `on_tool_done` in the loop. They take a few
+seconds each.
+
+For the HUD on the real screen, a throwaway script outside the repo that
+runs like `main()` (a hidden window, then `webview.start(func=...)`), opens
+`Hud`, steps it through its states with a fake mic level and takes a
+screenshot of the corner (`PIL.ImageGrab`) shows its look, place and size;
+`GetForegroundWindow` before and after shows whether it took the keyboard.
+End such scripts with `os._exit`: a window left open keeps the process
+alive.
 
 For barge-in on real audio, record first, then iterate offline: play
 sentences through `Speaker.render` + pygame while recording the mic exactly
@@ -701,6 +720,39 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   one or two words that aren't a stop are then ignored as a stray noise.
 - **In push mode, any key used to interrupt.** Now only ENTER, Space or Esc
   do (`_key_pressed`); other typing in JARVIS's window is dropped.
+- **pywebview's sizes and places are wrong at 150% scaling.** This laptop is
+  1920x1200 at 150%. `webview.screens` reported scale 1.0 in one run and 1.5
+  in the next (the func thread races pywebview's `SetProcessDPIAware`), and
+  the first put the HUD off the right edge of the screen. pywebview also
+  multiplies the given position and size by the window's DPI, then removing
+  the frame keeps only the inside: 460x150 came out 445x112. So `Hud._fit`
+  sets the exact size and place with `SetWindowPos`, in physical pixels,
+  once the page has loaded (the work area from `GetMonitorInfoW`, the scale
+  from `GetDpiForWindow`). Size anything else that must fit exactly the same way.
+- **pywebview's `transparent=True` drew a white box around the card**
+  (WebView2 here). The HUD window is the card instead: Windows 11 rounds its
+  corners (`DwmSetWindowAttribute` 33), and the whole window is translucent
+  as a layered window (`SetLayeredWindowAttributes`); WebView2 draws fine in
+  it.
+- **A pywebview window takes the keyboard when it opens, even with
+  `focus=False`** (it focuses the browser on `Shown`; a transparent one also
+  calls `Activate()`). In push mode (the user's) ENTER would then go to the
+  HUD instead of the console. `Hud._open` notes the foreground window first
+  and gives it back after the page loads (checked: VS Code got it back
+  every run). `focus=False` still stops clicks or drags on the HUD from
+  taking it.
+- **`run_js` waits for the page to run the script** (2-3 ms here, more
+  while the page is busy). Only the HUD's own thread calls it; the voice
+  loop's HUD calls just update a dict (~1 µs, measured with a page taking
+  50 ms a script).
+- **Animations on SVG parts are repainted by the CPU.** The ring's spinner
+  and pulse cost ~2% of this 14-thread machine as SVG `<g>` transforms;
+  as separate HTML layers (`will-change: transform`), 1.3-2.3% while
+  thinking, speaking or listening, ~0 standing by (nothing animates then).
+  Whisper's time per sentence was unchanged with the HUD animating (0.69 vs
+  0.76 s with no HUD, 8 runs each), and so was Gemini's first text while
+  thinking (median 4.30 vs 5.11 s idle, 8 alternating requests; the network
+  was slow that day).
 - **Tool results are truncated at 12,000 chars** in `Brain._run_tool()`.
   A tool returning a huge blob will be silently cut — paginate instead.
 - **`claude -p` bills an API key over the subscription whenever one is
@@ -868,9 +920,10 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
 ## Where to take it next
 
 The user chose the order on 2 Dec 2026: Phase 3 work tools (done), then
-Phase 4 interrupt by voice (section 2 below, built), Phase 5 the HUD
-(section 4), Phase 6 proactive alerts (section 3). Each phase gets one
-commit and push after the user has tested it.
+Phase 4 interrupt by voice (section 2 below, done), Phase 5 the HUD
+(section 4, built), Phase 6 proactive alerts (section 3). Each phase gets one
+commit and push after the user has tested it. The user plans each phase
+before any code: present the plan and its open choices first.
 
 ### Work tools — DONE (Phase 3, Dec 2026)
 For what the user does (documentation, maths and science, data science, AI
@@ -899,7 +952,7 @@ its first bytes arrive (~0.2–0.4 s on the live connection) would save
 another ~0.2 s; Microsoft only sends MP3 or Opus, so that needs a
 streaming decoder.
 
-### 2. Barge-in (interrupt by talking) — BUILT (Phase 4, Dec 2026)
+### 2. Barge-in (interrupt by talking) — DONE (Phase 4, Dec 2026)
 Talk over JARVIS in any mode and its voice drops to a quarter, then it
 stops to listen (`core/echo.py`, wired in `jarvis.py`); a filler, its own
 words heard back or a stray word and the reply carries on where it paused.
@@ -914,9 +967,9 @@ Space or Esc interrupt too; only keys pressed while JARVIS talks count
 the next reply off at its first sentence, 1 Dec log). Settings:
 `voice.barge_in`, `barge_in_margin_db`, `duck_volume`,
 `cut_in_confirm_seconds`. Measured on recordings of the user's voice and
-noises (see the gotchas); not yet measured: the user live after the noise
-fix, and other people talking nearby (a voice: they would interrupt it
-too). An interruption during a slow tool waits for the tool to finish
+noises (see the gotchas), then tested live by the user and pushed (5 Dec).
+Not measured: other people talking nearby (a voice: they would interrupt
+it too). An interruption during a slow tool waits for the tool to finish
 before the new request goes (the turn's history is shared). A voiced cough
 may duck JARVIS for half a second now and then (6 of 36 in the closed
 loop); a false barge-in costs a pause of under a second.
@@ -929,10 +982,21 @@ The hard part is restraint — the failure mode is an assistant that won't shut
 up. Gate it hard: a minimum interval, a confidence threshold, quiet hours in
 `config.yaml`, and never twice about the same thing.
 
-### 4. A HUD
-Translucent always-on-top window: waveform while listening, live transcript,
-current reply, a spinner while tools run. `pywebview` or a small Tkinter
-overlay. Keep it a *view* over the existing loop — no logic moves into it.
+### 4. A HUD — BUILT (Phase 5, Dec 2026)
+`core/hud.py`: a translucent card on top of the screen in voice mode,
+bottom-right above the taskbar (the user's choices, 5 Dec: the compact
+card; stays, dimmed, while standing by; voice mode only). The ring and
+state (warming up, standing by, listening, thinking, speaking), a waveform
+while you talk, "You:" with what it heard, the sentence being spoken as a
+subtitle, and an amber spinner with a plain label while a tool runs. It's a
+view: no logic moved into it, and `hud.enabled: false` changes nothing
+else. Opens in ~0.4-2 s on its own thread at start-up; draggable; never
+takes the keyboard. Settings: `hud.enabled`, `position`, `width`,
+`opacity`, `idle_opacity`. Costs: see the gotchas (unchanged Whisper and
+Gemini times; 1.3-2.3% CPU during a turn, ~0 standing by). Not done: a
+live transcript while you're still talking (Whisper only runs at pauses;
+the guess could be shown), remembering where it was dragged, and screens
+other than the primary.
 
 ### 5. Network access from your phone
 Wrap the brain in a small FastAPI server, keep one shared `Memory` and

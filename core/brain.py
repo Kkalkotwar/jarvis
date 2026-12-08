@@ -294,7 +294,7 @@ class Brain:
         """The user cut in on the turn in progress (until the next think())."""
         return self._cancel.is_set()
 
-    def think(self, user_text: str, on_text=None, on_tool=None) -> str:
+    def think(self, user_text: str, on_text=None, on_tool=None, on_tool_done=None) -> str:
         """One full turn: user text in, spoken-ready reply out.
 
         With `on_text` (voice mode, voice.streaming on) the reply is
@@ -303,14 +303,15 @@ class Brain:
         steps, with a line break after each finished piece. Without it, the
         turn blocks until the reply is complete, as before Phase 2.
         `on_tool(name, args)`, if given, is called just before each tool
-        runs (voice mode fills the silence with a quick "One moment").
+        runs (voice mode fills the silence with a quick "One moment"), and
+        `on_tool_done(name, seconds)` once it has finished (the HUD's spinner).
         Afterwards self.timing holds first_text / total / per-tool seconds."""
         t0 = time.perf_counter()
         self.timing = {"first_text": None, "total": None, "tools": []}
         self._cancel.clear()
         self.set_language_from(user_text)
         try:
-            return self._think(user_text, on_text, t0, on_tool)
+            return self._think(user_text, on_text, t0, on_tool, on_tool_done)
         finally:
             self.timing["total"] = time.perf_counter() - t0
             self._emit = _ignore
@@ -342,7 +343,7 @@ class Brain:
         return (f"Reply language is now {chosen.title()}. Write this reply and the ones after "
                 f"it in {chosen.title()}, in Devanagari script.")
 
-    def _think(self, user_text: str, on_text, t0: float, on_tool=None) -> str:
+    def _think(self, user_text: str, on_text, t0: float, on_tool=None, on_tool_done=None) -> str:
         streaming = on_text is not None and bool(self.cfg.get("voice.streaming", True))
 
         def emit(text: str) -> None:
@@ -477,6 +478,11 @@ class Brain:
                     started = time.perf_counter()
                     out = self._run_tool_kept_warm(name, args)
                     self.timing["tools"].append((name, time.perf_counter() - started))
+                    if on_tool_done is not None:
+                        try:
+                            on_tool_done(name, self.timing["tools"][-1][1])
+                        except Exception as e:  # a display problem must not break the turn
+                            print(f"   [hud] {e}")
                     if out == DECLINED:
                         declined = (name, args)
                 self.messages.append({"role": "tool", "tool_name": name, "content": out})

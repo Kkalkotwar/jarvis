@@ -48,12 +48,33 @@ _CLAIMS = re.compile(
     r"updating|working on|starting|having)\b|"
     r"having [^.]{0,120}\b(drafted|created|prepared|written|built|generated)\b|"
     r"(is|are) (being )?(drafted|created|generated|prepared|written|built) "
-    r"(now|for you|in the background))", re.I)
+    r"(now|for you|in the background)|"
+    r"you (can|will) (now )?see [^.]{0,80}on (your|the) screen|"
+    r"(is|are) now (open |up )?on (your|the) screen)", re.I)
 CLAIM_CHECK = ("[JARVIS check: your reply says you're doing or have done something, but "
                "no tool was called this turn, so nothing happened. If the user asked for "
                "an action, call the tool for it now, without repeating what you said. If "
                "nothing needs doing (it was done earlier, or it was only a remark), reply "
                "with only: OK]")
+# Tools that only read or look things up. A turn that used nothing else
+# changed nothing, whatever its reply says: on 8 Dec JARVIS called read_file,
+# then said "I have updated the visual display... You can see this new
+# interface on your screen now", and the user found nothing new.
+READ_ONLY_TOOLS = frozenset({
+    "read_file", "list_files", "find_files", "read_document", "read_visual", "list_visuals",
+    "check_claude_jobs", "web_search", "read_webpage", "get_news", "get_weather",
+    "search_papers", "define_word", "recall", "search_past_conversations", "list_reminders",
+    "system_status", "current_time", "calculate", "inspect_data", "look_at_screen",
+})
+READ_ONLY_CHECK = ("[JARVIS check: your reply says you've done or are doing something, but "
+                   "the only tools called this turn ({tools}) just read or look things up, "
+                   "so nothing was changed. If the user asked for a change, call the tool "
+                   "that makes it now, without repeating what you said. If nothing needs "
+                   "doing (it was done earlier, or it was only a remark), reply with only: OK]")
+
+
+def is_claim_check(content) -> bool:
+    return str(content or "").startswith("[JARVIS check:")
 
 PERSONA = """You are {name}, {user}'s personal AI assistant — modelled on JARVIS \
 from the Iron Man films, and running locally on {user}'s {os} machine.
@@ -96,7 +117,11 @@ every extra search costs {user} seconds of waiting.
 - Only report what tool results confirm. If a step failed or {user} declined \
 it, say that part didn't happen; never describe it as done.
 - Never say you've started, are doing or have done something unless you call \
-the tool that does it in that same reply.
+the tool that does it in that same reply. Reading a file or checking a status \
+changes nothing.
+- When {user} imagines, or asks about science from films or fiction, play \
+along, but say in a few words which parts are real science and which are \
+fiction. Never present invented numbers or physics as real results.
 - If you genuinely can't do something, say so and suggest the nearest thing you can.
 - When {user} tells you something durable about themselves, their people, or their \
 preferences, quietly save it with the remember tool. Don't announce that you did.
@@ -448,10 +473,14 @@ class Brain:
                 final_text = text.strip()
 
             if not call_parts:
-                if (not checked and not self.timing["tools"] and final_text
+                used_tools = list(dict.fromkeys(n for n, _s in self.timing["tools"]))
+                if (not checked and final_text
+                        and all(n in READ_ONLY_TOOLS for n in used_tools)
                         and _CLAIMS.search(final_text.replace("’", "'"))):
                     checked = quiet = True
-                    self.messages.append({"role": "user", "content": CLAIM_CHECK})
+                    self.messages.append({"role": "user", "content": (
+                        READ_ONLY_CHECK.format(tools=", ".join(used_tools)) if used_tools
+                        else CLAIM_CHECK)})
                     continue
                 break
 
@@ -589,7 +618,7 @@ class Brain:
         followed go as a new turn instead)."""
         for i in range(len(self.messages) - 1, -1, -1):
             m = self.messages[i]
-            if m["role"] == "user" and m.get("content") != CLAIM_CHECK:
+            if m["role"] == "user" and not is_claim_check(m.get("content")):
                 tail = self.messages[i + 1:]
                 if any(t["role"] != "model" or t.get("function_calls")
                        or (t.get("text") or "").replace("[the user interrupted here]", "").strip()

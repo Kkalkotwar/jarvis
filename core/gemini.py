@@ -17,6 +17,7 @@ skipped by look_at_screen too.
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 
@@ -129,6 +130,9 @@ class Gemini:
             api_key=cfg.secret("GEMINI_API_KEY"),
             http_options=types.HttpOptions(timeout=int(timeout * 1000)))
         self._lock = threading.Lock()
+        # Ask the next model too when a streamed reply has sent nothing for
+        # this long (stream(); 0 turns it off).
+        self.hedge_after = float(cfg.get("assistant.hedge_after_seconds", 6))
         # model -> (monotonic time it's allowed first again, strikes in a row)
         self._bench: dict[str, tuple[float, int]] = {}
         self._last_used = 0.0       # monotonic end of the last request or warm-up
@@ -243,30 +247,92 @@ class Gemini:
         Failover happens only BEFORE the first chunk: a busy model fails
         there (503, 504, timeout), and once words are being spoken,
         switching model would say them twice. An error after the first
-        chunk propagates to the caller, which keeps what was said."""
+        chunk propagates to the caller, which keeps what was said.
+
+        Hedged (the main chain only): when a model has sent nothing for
+        assistant.hedge_after_seconds, the next model is asked too, and the
+        first to answer is used; the other is closed (or benched, if it
+        fails). A busy model used to cost its whole 20 s deadline before the
+        next was tried (24.5 s and 42 s waits in the 8 Dec log). A shorter
+        deadline wouldn't do: a tool call arrives whole, so a big one (a
+        show_visual page) sends nothing for 11-26 s from a model that's
+        working fine (measured 8 Dec), and would be thrown away. At most two
+        models are asked at once; a short reply's first words normally take
+        0.7-3 s, so ordinary turns never send a second request."""
         give_up = float(self.cfg.get("assistant.give_up_after_seconds", 40))
+        hedge = self.hedge_after if models is None else 0.0
         start = time.monotonic()
+        queued = list(self.models(models))
+        results: queue.Queue = queue.Queue()
+        attempts: list[dict] = []
         failures: list[tuple[str, BaseException]] = []
-        for model in self.models(models):
-            if failures and time.monotonic() - start > give_up:
-                break
+        fatal: BaseException | None = None
+        running = 0
+
+        def launch(model: str) -> None:
+            attempt = {"model": model, "started": time.monotonic()}
+            attempts.append(attempt)
+
+            def run() -> None:
+                try:
+                    chunks = iter(self.client.models.generate_content_stream(
+                        model=model,
+                        contents=contents(model) if callable(contents) else contents,
+                        config=config))
+                    first = next(chunks, None)
+                except BaseException as e:   # noqa: BLE001 - handed to the waiting thread
+                    results.put((attempt, None, None, e))
+                    return
+                results.put((attempt, chunks, first, None))
+
+            threading.Thread(target=run, daemon=True, name=f"gemini-{model}").start()
+
+        if not queued:
+            raise AllModelsBusy([])
+        launch(queued.pop(0))
+        running = 1
+        while running:
+            timeout = None
+            # The newest attempt still waiting: once it has been silent for
+            # `hedge` seconds (all the others longer), ask the next model.
+            newest = max((a for a in attempts if not a.get("done")), key=lambda a: a["started"])
+            if (hedge > 0 and queued and running < 2 and fatal is None
+                    and time.monotonic() - start <= give_up):
+                timeout = max(0.0, newest["started"] + hedge - time.monotonic())
             try:
-                chunks = iter(self.client.models.generate_content_stream(
-                    model=model,
-                    contents=contents(model) if callable(contents) else contents,
-                    config=config))
-                first = next(chunks, None)
-            except Exception as e:
-                self._used()
-                if not is_transient(e):
-                    raise
-                wait = self._bench_model(model, e)
-                failures.append((model, e))
+                attempt, chunks, first, err = results.get(timeout=timeout)
+            except queue.Empty:
+                model = queued.pop(0)
                 if self.verbose:
-                    print(f"   [model] {model}: {error_label(e)}"
-                          f" - benched {wait / 60:.0f} min, trying the next model")
+                    print(f"   [model] {newest['model']}: nothing after "
+                          f"{time.monotonic() - newest['started']:.0f} s, asking {model} too")
+                launch(model)
+                running += 1
                 continue
-            self._clear(model)
+            running -= 1
+            attempt["done"] = True
+            self._used()
+            if err is not None:
+                if not is_transient(err):
+                    fatal = fatal or err        # another attempt may still answer
+                else:
+                    wait = self._bench_model(attempt["model"], err)
+                    failures.append((attempt["model"], err))
+                    if self.verbose:
+                        waiting = [a["model"] for a in attempts if not a.get("done")]
+                        still = (f"still waiting for {waiting[0]}" if waiting
+                                 else "trying the next model")
+                        print(f"   [model] {attempt['model']}: {error_label(err)}"
+                              f" - benched {wait / 60:.0f} min, {still}")
+                if (running == 0 and fatal is None and queued
+                        and time.monotonic() - start <= give_up):
+                    launch(queued.pop(0))
+                    running = 1
+                continue
+            self._clear(attempt["model"])
+            if running:
+                self._settle_losers(results, running)
+            model = attempt["model"]
             try:
                 if first is not None:
                     yield first, model
@@ -275,7 +341,32 @@ class Gemini:
             finally:
                 self._used()
             return
+        if fatal is not None:
+            raise fatal
         raise AllModelsBusy(failures)
+
+    def _settle_losers(self, results: queue.Queue, count: int) -> None:
+        """A hedged request was answered by another model: in the background,
+        close the late answers (Google stops writing them) and bench the
+        models that fail."""
+        def run() -> None:
+            for _ in range(count):
+                try:
+                    attempt, chunks, _first, err = results.get(timeout=120)
+                except queue.Empty:
+                    return
+                if err is not None:
+                    if is_transient(err):
+                        self._bench_model(attempt["model"], err)
+                    continue
+                close = getattr(chunks, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=run, daemon=True, name="gemini-losers").start()
 
 
 def long_request(seconds: float) -> types.HttpOptions:

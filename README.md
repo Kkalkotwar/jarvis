@@ -82,7 +82,7 @@ even mid-conversation.
 **Optional, once you set them up:** Google Calendar and Gmail, and smart-home
 control over lights, fans, AC and TV.
 
-That's 51 tools it can chain together on its own. Ask for something that takes
+That's 52 tools it can chain together on its own. Ask for something that takes
 four steps and it'll just do the four steps.
 
 ---

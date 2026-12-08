@@ -438,7 +438,26 @@ def _progress(job: dict) -> str:
             f"is {newest.name}, changed {ago} s ago.")
 
 
+def page_of(job: dict) -> Path | None:
+    """The web page a job built (its index.html, else its newest .html), or
+    None. Jobs are told to build visuals as one self-contained index.html."""
+    try:
+        workdir = Path(job["workdir"])
+        for candidate in (job.get("visual"), workdir / "index.html"):
+            if candidate and Path(candidate).is_file():
+                return Path(candidate)
+        pages = sorted(workdir.glob("*.html"), key=lambda p: p.stat().st_mtime, reverse=True)
+        return pages[0] if pages else None
+    except Exception:
+        return None
+
+
 def check_claude_jobs() -> str:
+    # The 8 Dec log: told only "done" with no folder, the model searched the
+    # project folder with dir /s for 12 steps (78 s) and never found the
+    # build in JarvisWorkspace; told "running ... left before the time
+    # limit", it announced the build as finished. Hence the folder, the page
+    # and an unmistakable STILL RUNNING.
     with _lock:
         recent = sorted(_jobs.values(), key=lambda j: j["id"])[-6:]
     if not recent:
@@ -450,12 +469,55 @@ def check_claude_jobs() -> str:
         if j["status"] == "running":
             secs = int(now - j["started"])
             left = max(0, int(limit - secs))
-            lines.append(f"#{j['id']} '{j['name']}': running for "
-                         f"{secs // 60} min {secs % 60} s, {left // 60} min "
-                         f"left before the time limit. {_progress(j)}")
+            lines.append(f"#{j['id']} '{j['name']}': STILL RUNNING, not finished yet "
+                         f"({secs // 60} min {secs % 60} s so far; it may take up to "
+                         f"{left // 60} more min). {_progress(j)} The user is told "
+                         f"automatically when it's done.")
+        elif j["status"] == "done":
+            page = page_of(j)
+            shown = (f" Its page: {page}. To put it on screen, call show_claude_job."
+                     if page else "")
+            lines.append(f"#{j['id']} '{j['name']}': finished. {j['result'][:200]} "
+                         f"Its files are in {j['workdir']}.{shown}")
         else:
             lines.append(f"#{j['id']} '{j['name']}': {j['status']}. {j['result'][:200]}")
     return "\n".join(lines)
+
+
+def _latest(status: str | None = "done") -> dict | None:
+    with _lock:
+        jobs = [j for j in _jobs.values() if status is None or j["status"] == status]
+    return max(jobs, key=lambda j: j["id"]) if jobs else None
+
+
+def show_claude_job(job: str = "") -> str:
+    """Put a finished Claude build's page on screen (a JARVIS window)."""
+    try:
+        rec = _find(job) if str(job or "").strip() else (_latest("done") or _latest(None))
+        if rec is None:
+            names = sorted({j["name"] for j in _jobs.values()})
+            return (f"No Claude job called '{job}'. Known jobs: "
+                    f"{', '.join(names) or 'none yet'}.")
+        if rec["status"] == "running":
+            return (f"Job #{rec['id']} '{rec['name']}' is STILL RUNNING, so there's "
+                    f"nothing to show yet. It opens by itself when it's done.")
+        page = page_of(rec)
+        if page is None:
+            return (f"Job #{rec['id']} '{rec['name']}' ({rec['status']}) built no web "
+                    f"page. Its files are in {rec['workdir']}.")
+        ok, why = path_is_allowed(_cfg, page)
+        if not ok:
+            return why
+        from skills.visuals import show_visual
+        html = page.read_text(encoding="utf-8", errors="replace")
+        shown = show_visual(html, title=f"JARVIS - {rec['name'].replace('-', ' ')}",
+                            name=rec["name"])
+        if shown.startswith("Couldn't"):
+            return shown
+        return (f"On screen now: Claude's '{rec['name']}' build ({page}). To change it, "
+                f"call refine_claude_job with job='{rec['name']}'.")
+    except Exception as e:
+        return f"Couldn't show that build: {e}"
 
 
 def cancel_claude_job(job: str) -> str:
@@ -514,9 +576,22 @@ def register(reg) -> None:
 
     reg.add("check_claude_jobs",
             "Status of Claude's background jobs: what's running, for how long, "
-            "and what finished. Use for 'how's the build going', 'is Claude "
-            "done yet', or to find a job's name before refining it.",
+            "what finished, and where each finished build's files and page "
+            "are. Use for 'how's the build going', 'is Claude done yet', or to "
+            "find a job's name before refining it. A job marked STILL RUNNING "
+            "is not finished: never say it is.",
             obj({}), check_claude_jobs)
+
+    reg.add("show_claude_job",
+            "Put a finished Claude build on screen: opens the page Claude built "
+            "in a window. Use for 'show me the design', 'open it again', 'I "
+            "closed it', 'let me see what Claude made'. It knows where every "
+            "build is, so never search for the files yourself (no find_files, "
+            "list_files or run_shell for this). Blank job = the latest "
+            "finished build.",
+            obj({"job": s("The job's name or number, as check_claude_jobs lists "
+                          "it. Blank for the latest finished build.")}),
+            show_claude_job)
 
     reg.add("cancel_claude_job",
             "Stop a running Claude job. Use for 'stop that build', 'cancel it'.",

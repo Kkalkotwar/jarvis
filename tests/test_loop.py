@@ -569,6 +569,36 @@ streamed("what's the time?")
 assert len(CALLS) == 1, len(CALLS)
 print("  PASS  an ordinary answer costs no extra call")
 
+# 8 Dec log: read_file, then "I have updated the visual display... You can
+# see this new interface on your screen now", and nothing had changed.
+from core.brain import is_claim_check
+page = cfg.data_dir / "claim_page.html"
+page.write_text("<h1>old</h1>", encoding="utf-8")
+SCRIPT[:] = [Stream([call_part("read_file", {"path": str(page)})]),
+             Stream([text_part("I have updated the visual display. You can see this new "
+                               "interface on your screen now.")]),
+             FakeResponse([call_part("write_file", {"path": str(page), "content": "<h1>new</h1>"})]),
+             Stream([text_part("Updated, Boss.")])]
+CALLS.clear()
+out, pieces = streamed("make the page clearer")
+check_msgs = [c for c in CALLS[2]["contents"] if c.role == "user"][-1].parts[0].text
+assert is_claim_check(check_msgs) and "read_file" in check_msgs and "nothing was changed" in check_msgs, check_msgs
+assert page.read_text(encoding="utf-8") == "<h1>new</h1>", "the change never happened"
+print("  PASS  a claimed change after only read_file gets the check, naming the tool -> it acts")
+
+SCRIPT[:] = [Stream([call_part("read_file", {"path": str(page)})]),
+             Stream([text_part("The page has a heading that says new, Boss.")])]
+CALLS.clear()
+streamed("what's on the page?")
+assert len(CALLS) == 2, len(CALLS)
+SCRIPT[:] = [Stream([call_part("write_file", {"path": str(page), "content": "<h1>v3</h1>"})]),
+             Stream([text_part("I have updated the page, Boss.")])]
+CALLS.clear()
+streamed("update the page")
+assert len(CALLS) == 2, len(CALLS)
+page.unlink(missing_ok=True)
+print("  PASS  no check after a read with no claim, or a claim after a tool that changes things")
+
 print("\n=== 24. the reply language is decided in code (2 Dec voice log) ===")
 import json
 # A remembered "wants to converse in Marathi" made the model answer
@@ -640,6 +670,71 @@ b.think("what's two and two", on_text=cut_in)
 assert b.retract_last_turn() is None, "took back a turn the user had already heard"
 assert not b.cancelled or True
 print("  PASS  after a tool ran or words were spoken, the turn stays (the next words are a new turn)")
+
+print("\n=== 19b. hedged requests: a model that says nothing (8 Dec log) ===")
+class Slow:
+    """A streamed reply whose first chunk comes after `delay` s (a busy model,
+    or a big tool call, which arrives whole); `error` is raised instead."""
+    def __init__(self, delay, stream=None, error=None):
+        self.delay, self.stream, self.error, self.closed = delay, stream, error, False
+    def __iter__(self):
+        try:
+            time.sleep(self.delay)
+            if self.error is not None:
+                raise self.error
+            yield from self.stream
+        finally:
+            self.closed = True
+b.reset(); FAIL.clear(); b.llm._bench.clear(); ATTEMPTS.clear()
+hedge_was = b.llm.hedge_after
+b.llm.hedge_after = 0.3
+late = Slow(1.5, Stream([text_part("Late main answer.")]))
+SCRIPT[:] = [late, Stream([text_part("Backup answer.")])]
+t = time.perf_counter()
+out, pieces = streamed("hello?")
+took = time.perf_counter() - t
+assert out == "Backup answer." and ATTEMPTS == [main, backup1], (out, ATTEMPTS)
+assert took < 1.0, took                          # not the main model's 1.5 s
+assert b.messages[-1]["model"] == backup1, b.messages[-1]
+time.sleep(1.6)
+assert late.closed and main not in b.llm._bench, (late.closed, b.llm._bench)
+print(f"  PASS  main silent: {backup1} asked after 0.3 s and used ({took:.2f} s); the late "
+      f"answer is closed, the slow model not benched")
+
+ATTEMPTS.clear()
+SCRIPT[:] = [Slow(0.5, Stream([text_part("Main, a bit slow.")])),
+             Slow(3.0, Stream([text_part("Backup, slower.")]))]
+out, pieces = streamed("draw me a page")
+assert out == "Main, a bit slow." and ATTEMPTS == [main, backup1], (out, ATTEMPTS)
+print("  PASS  a slow but working model (a big tool call) still wins: it's never thrown away")
+
+ATTEMPTS.clear()
+SCRIPT[:] = [Slow(0.8, error=busy()), Slow(0.1, error=busy()),
+             Stream([text_part("Third time lucky.")])]
+t = time.perf_counter()
+out, pieces = streamed("anyone?")
+took = time.perf_counter() - t
+assert out == "Third time lucky." and ATTEMPTS == [main, backup1, backup2], (out, ATTEMPTS)
+assert took < 0.7, took          # backup2 right after backup1 failed: main silent long enough
+time.sleep(0.5)                  # main fails at 0.8 s, after the answer: benched then
+assert main in b.llm._bench and backup1 in b.llm._bench, b.llm._bench
+print("  PASS  failures while hedging: both benched, the next model asked at once")
+
+b.llm._bench.clear(); ATTEMPTS.clear()
+SCRIPT[:] = [Slow(0.6, Stream([text_part("Careful answer.")]))]
+got = [c for c, _m in b.llm.stream(contents=["hard problem"], config=None, models=[main, backup1])]
+assert len(got) == 1 and ATTEMPTS == [main], ATTEMPTS
+print("  PASS  another chain (solve_carefully's slow-to-start models) is never hedged")
+
+b.llm._bench.clear(); ATTEMPTS.clear()
+SCRIPT[:] = [Slow(0.6, Stream([text_part("Main answers.")])),
+             FakeAPIError(400, "INVALID_ARGUMENT", "Request contains an invalid argument.")]
+out, pieces = streamed("hello?")
+assert out == "Main answers." and ATTEMPTS == [main, backup1], (out, ATTEMPTS)
+print("  PASS  a bad request from the hedge doesn't sink the model still answering, "
+      "and no more models are asked")
+b.llm.hedge_after = hedge_was
+b.llm._bench.clear(); FAIL.clear()
 
 print("\n=== 20. conversation persisted to disk ===")
 print("  turns logged:", len(mem.search_history("", 100)) if False else "ok")

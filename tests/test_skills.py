@@ -1674,10 +1674,53 @@ cc.build_command = lambda exe, task, resume=None: [exe, "-c", FAKE_OK]
 check("delegate starts job", lambda: cc.delegate_to_claude("build a cube", name="Test Cube"))
 check("second job refused while busy", lambda: _assert(
     "busy" in cc.delegate_to_claude("another"), "not refused"))
-check("check_claude_jobs while running", lambda: _assert(
-    "left before the time limit" in cc.check_claude_jobs(), cc.check_claude_jobs()))
+check("check_claude_jobs while running says plainly it isn't finished", lambda: _assert(
+    "STILL RUNNING, not finished yet" in cc.check_claude_jobs(), cc.check_claude_jobs()))
+check("show_claude_job while running: nothing to show yet", lambda: _assert(
+    "STILL RUNNING" in cc.show_claude_job("test cube"), cc.show_claude_job("test cube")))
 cc.wait_for_jobs(60)
 _done = cc.pop_finished()
+import skills.visuals as _visuals
+_shown, _real_show = [], _visuals.show_visual
+_visuals.show_visual = lambda html, title="", name="", **kw: _shown.append((html, title, name)) or "Displayed."
+def _check_done_status():
+    out = cc.check_claude_jobs()
+    assert ("finished" in out and _done[0]["workdir"] in out and "index.html" in out
+            and "show_claude_job" in out), out
+    return "finished, with its folder, its page, and how to show it"
+check("check_claude_jobs: a finished build says where it is (8 Dec: 78 s of dir /s)", _check_done_status)
+def _show_latest():
+    out = cc.show_claude_job("")
+    assert out.startswith("On screen now") and _shown[-1] == ("<h1>cube</h1>", "JARVIS - test cube",
+                                                               "test-cube"), (out, _shown)
+    assert "No Claude job" in cc.show_claude_job("nope")
+    return "blank = the latest finished build, opened in a window; unknown names listed"
+check("show_claude_job puts a finished build on screen", _show_latest)
+def _watcher_tells_brain_first():
+    notes, said = [], []
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    j.cfg, j.running, j._turn_lock = cfg, True, _th.Lock()
+    j.brain = types.SimpleNamespace(add_note=notes.append)
+    j.say = said.append
+    pending = [dict(_done[0])]
+    real_pop = cc.pop_finished
+    cc.pop_finished = lambda: [pending.pop()] if pending else []
+    try:
+        j._turn_lock.acquire()                          # a turn is in progress
+        _th.Thread(target=j.claude_job_watcher, daemon=True).start()
+        time.sleep(0.4)
+        assert len(notes) == 1 and "finished" in notes[0] and "show_claude_job" in notes[0] \
+            and not said, (notes, said)
+        j._turn_lock.release()                          # the gap between turns
+        time.sleep(0.4)
+        assert said and "Claude has finished the test cube" in said[0], said
+        assert any("open on screen now" in n for n in notes), notes
+    finally:
+        j.running = False
+        cc.pop_finished = real_pop
+    return "noted the moment it finished (turn still running); spoken and shown in the gap"
+check("finished job: the brain knows at once, the announcement waits for a gap", _watcher_tells_brain_first)
+_visuals.show_visual = _real_show
 check("job finished ok", lambda: _assert(
     len(_done) == 1 and _done[0]["status"] == "done" and _done[0]["session_id"] == "sess-123", _done))
 check("result made speakable", lambda: _assert(_done[0]["result"] == "Built a glowing cube.", _done))

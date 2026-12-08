@@ -678,39 +678,48 @@ class Jarvis:
             time.sleep(15)
 
     def claude_job_watcher(self) -> None:
-        """Background thread — announces Claude jobs as they finish."""
+        """Background thread — announces Claude jobs as they finish. The
+        brain hears at once (the next turn knows, even mid-conversation);
+        the spoken announcement waits for a gap between turns. On 8 Dec a
+        job finished while the user was asking to see it, and the turn ran
+        78 s without knowing, because the note only came with the
+        announcement, after that turn."""
         from skills import claude_code
         while self.running:
             try:
                 for job in claude_code.pop_finished():
+                    self.brain.add_note(self._job_note(job))
                     with self._turn_lock:
-                        self.announce_job(job)
+                        self.announce_job(job, noted=True)
             except Exception as e:
                 print(f"  [claude watcher] {e}")
             time.sleep(3)
 
-    def announce_job(self, job: dict) -> None:
+    @staticmethod
+    def _job_note(job: dict) -> str:
+        from skills import claude_code
+        if job["status"] != "done":
+            return f"Claude job #{job['id']} '{job['name']}' failed: {job['result']}"
+        page = claude_code.page_of(job)
+        return (f"Claude job #{job['id']} '{job['name']}' finished. Claude's summary: "
+                f"{job['result']} Its files are in {job['workdir']}."
+                + (f" Its page is {page}; show_claude_job puts it on screen." if page else ""))
+
+    def announce_job(self, job: dict, noted: bool = False) -> None:
         name = job["name"].replace("-", " ")
         addr = self.cfg.address_as
+        if not noted:
+            self.brain.add_note(self._job_note(job))
         if job["status"] == "done":
-            shown = ""
             if job.get("visual"):
-                try:
-                    from skills.visuals import show_visual
-                    html = Path(job["visual"]).read_text(encoding="utf-8",
-                                                         errors="replace")
-                    show_visual(html, title=f"JARVIS - {name}", name=job["name"])
-                    shown = (f" Its visual is open on screen, saved as "
-                             f"'{job['name']}'.")
-                except Exception as e:
-                    print(f"  [claude] couldn't open the visual: {e}")
-            self.brain.add_note(f"Claude job #{job['id']} '{job['name']}' "
-                                f"finished. Claude's summary: {job['result']}"
-                                f"{shown} Its files are in {job['workdir']}.")
+                from skills.claude_code import show_claude_job
+                shown = show_claude_job(str(job["id"]))
+                if shown.startswith("On screen now"):
+                    self.brain.add_note(f"Claude's '{job['name']}' page is open on screen now.")
+                else:
+                    print(f"  [claude] couldn't open the visual: {shown}")
             self.say(f"{addr}, Claude has finished the {name}. {job['result']}")
         else:
-            self.brain.add_note(f"Claude job #{job['id']} '{job['name']}' "
-                                f"failed: {job['result']}")
             self.say(f"{addr}, the {name} job didn't work out. {job['result']}")
 
     def background_watcher(self) -> None:

@@ -71,6 +71,7 @@ TOOL_LABELS = {
     "delegate_to_claude": "Handing it to Claude",
     "refine_claude_job": "Handing it to Claude",
     "check_claude_jobs": "Checking Claude's jobs",
+    "show_claude_job": "Opening Claude's build",
     "cancel_claude_job": "Stopping a Claude job",
     "claude_edit_project": "Claude is editing",
     "remember": "Remembering",

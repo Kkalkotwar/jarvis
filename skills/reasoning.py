@@ -33,12 +33,17 @@ SPEECH = ("You solve hard problems for {name}, a voice assistant talking to {use
           "sentence, then the key steps in two to five short sentences. Plain words "
           "only: no markdown, no LaTeX, no lists, no symbols a voice can't read; say "
           "'x squared', 'pi over four', 'the square root of two'. Give units and "
-          "sensible rounding. Never mention code, tools or checking your work.")
+          "sensible rounding. Never mention code, tools or checking your work. If "
+          "the problem rests on fiction or speculation (a film's device, an imagined "
+          "machine), say in one short sentence which parts are established science "
+          "and which are invented, and never present made-up quantities as real results.")
 WRITTEN = ("You solve hard problems for {name}, an AI assistant. Work it out carefully, "
            "then give the full worked solution: the result first, then every step, with "
            "equations in LaTeX between $...$ (inline) or $$...$$ (on their own line), "
            "and units throughout. It will be written into a document or used for a "
-           "further step, not read aloud.")
+           "further step, not read aloud. If the problem rests on fiction or "
+           "speculation, say plainly which parts are established science and which "
+           "are invented, and never present made-up quantities as real results.")
 
 # Stray markdown or LaTeX would be read out symbol by symbol. Removed per
 # character, so it works on streamed pieces that split a "**" in two.

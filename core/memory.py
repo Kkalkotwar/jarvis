@@ -1,9 +1,10 @@
 """Long-term memory. A small SQLite file that survives restarts.
 
-Three things live here:
+What lives here:
   facts         — durable things about you ("prefers tea", "sister is Ananya")
   conversations — a rolling transcript so JARVIS can recall past chats
   reminders     — things to nag you about later
+  state         — small bits that outlive a session (greetings said lately)
 """
 
 from __future__ import annotations
@@ -33,6 +34,11 @@ CREATE TABLE IF NOT EXISTS reminders (
     due_ts    REAL NOT NULL,
     done      INTEGER NOT NULL DEFAULT 0,
     created   REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS state (
+    key       TEXT PRIMARY KEY,
+    value     TEXT NOT NULL,
+    updated   REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_facts_topic ON facts(topic);
 CREATE INDEX IF NOT EXISTS idx_conv_ts ON conversations(ts);
@@ -111,6 +117,26 @@ class Memory:
             "INSERT INTO conversations (role, content, ts) VALUES (?,?,?)",
             (role, content, time.time()),
         )
+        self.conn.commit()
+
+    def last_user_turn(self) -> float | None:
+        """When the user last said something (epoch seconds), or None."""
+        row = self.conn.execute(
+            "SELECT MAX(ts) AS ts FROM conversations WHERE role='user'").fetchone()
+        return row["ts"] if row and row["ts"] is not None else None
+
+    # ------------------------------------------------------------------
+    # Small bits of state that outlive a session (greetings: core/greeting.py)
+    # ------------------------------------------------------------------
+    def get_state(self, key: str, default: str | None = None) -> str | None:
+        row = self.conn.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_state(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO state (key, value, updated) VALUES (?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
+            (key, str(value), time.time()))
         self.conn.commit()
 
     def search_history(self, query: str, limit: int = 10) -> list[dict]:

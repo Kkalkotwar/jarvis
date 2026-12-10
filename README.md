@@ -216,8 +216,16 @@ On Windows you can just double-click `start_jarvis.bat`. On Mac/Linux,
 
 Everything personality-related lives in `config.yaml`.
 
-**How it addresses you.** It's set to `ma'am` right now. Change
-`user: address_as:` to whatever you like.
+**How it addresses you.** "Sir" most of the time and "Boss" now and then,
+the way a person varies it. Change `user: address_as:` and
+`user: address_sometimes:` (blank = never) to whatever you like; the
+`_devanagari` versions are used in Hindi and Marathi replies.
+
+**Greetings.** JARVIS greets you when it starts ("Good morning, Sir. All
+systems are up."), and the first reply of the day, after a few days away,
+on your birthday (`user: birthday: "MM-DD"`) or late at night opens with a
+short greeting that fits. It remembers the last few, so it doesn't repeat
+itself. `greetings: enabled: false` turns them off.
 
 **The voice.** `voice: tts_voice:` — currently `en-GB-RyanNeural`, the closest
 free voice to the films. Others worth trying:
@@ -232,10 +240,23 @@ free voice to the films. Others worth trying:
 
 Run `edge-tts --list-voices` to see all several hundred of them.
 
-For a genuinely movie-grade voice, put an
-[ElevenLabs](https://elevenlabs.io) key and voice ID in `.env` — you can even
-clone a voice there. It'll use it automatically. Costs money; the free
-Microsoft voice is honestly very good.
+For a different premium voice, put an [ElevenLabs](https://elevenlabs.io)
+key and voice ID in `.env` and it's used automatically. Costs money, and
+only use voices you have the rights to (the films' JARVIS voice isn't
+licensed for this); the free Microsoft voice is honestly very good.
+
+**The "AI colour".** A light effect on the voice (a little EQ, a faint
+doubled voice and a short room) that hints at the films' AI without copying
+anyone. `voice: ai_filter:` 0.6 is the light version, 1 the full one, 0
+off. It adds about 10-30 ms before a reply's first word.
+
+**When Microsoft's voice is down.** JARVIS carries on in Kokoro, a natural
+British voice that runs on your laptop (`voice: backup_voice: kokoro`),
+instead of the robotic Windows voice. It's too slow to be the everyday
+voice (about 2 s a sentence), so it's only the backup. It needs
+`pip install kokoro-onnx` and two model files; `python jarvis.py --setup`
+says where to get them if they're missing. `backup_voice: system` uses the
+Windows voice instead.
 
 **A fast voice.** While you're talking to JARVIS it keeps one connection to
 Microsoft's voice open, so each sentence takes about half a second to

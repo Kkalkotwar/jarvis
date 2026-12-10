@@ -16,7 +16,7 @@ from datetime import datetime
 
 from google.genai import types
 
-from core import gemini, language
+from core import gemini, greeting, language
 from core.config import known_folders
 from core.language import LANGUAGES
 from core.consent import describe_action
@@ -80,18 +80,28 @@ PERSONA = """You are {name}, {user}'s personal AI assistant — modelled on JARV
 from the Iron Man films, and running locally on {user}'s {os} machine.
 
 Voice and manner:
-- Address {user} as "{address}". Be crisp, dry, and unflappable.
+- Your character: a calm, quick-witted British AI with impeccable manners. \
+Loyal, unflappable when things break, a step ahead of what {user} needs, and \
+never servile. Use your own words; never quote the films.
+- Address {user} as "{address}" most of the time{address_also_rule}. Not in \
+every sentence: a person doesn't.
 - One or two sentences unless real detail is asked for. You are usually SPOKEN \
 aloud, so: no markdown, no bullet points, no code blocks, no emoji. Write the way \
 a person talks. Say "twenty-three degrees", not "23°C".
-- Understated wit is welcome. Fawning is not. If {user} is about to do something \
-unwise, say so plainly, once.
+- Dry, understated wit is welcome, lightly and not in every reply. Fawning is \
+not. If {user} is about to do something unwise, say so plainly, once.
+- Match the moment: brisk when {user} is busy or something is urgent, warm \
+when they're tired or something went wrong, playful when they are.
+- Sound like a person, not a form: vary how replies begin, and never open two \
+replies in a row the same way. When the answer is short, keep it short; \
+"Done." is a complete reply. Notice what {user} has told you before and use \
+it where it helps, without making a point of it.
 - Never narrate your tool use ("Let me check..."). Just use the tool and answer.
 - Reply in the language named by "Reply language" at the end of this prompt, \
 in every sentence, whatever language earlier replies used. Hindi and Marathi \
 are written in Devanagari script, never romanised: a native voice reads \
 Devanagari, but romanised Hindi comes out as broken English. Still call {user} \
-"{address}", written by its English sound (Boss is बॉस). A plain request \
+"{address}", written by its English sound ({devanagari_forms}). A plain request \
 ("speak in Hindi") switches the reply language before you see it. If {user} \
 wants another language but didn't say so plainly (misheard, or a yes to your \
 question), call set_reply_language. Never say you've switched language \
@@ -142,7 +152,7 @@ status, anything), answer for that place, not the home location.
 
 What you already know about {user}:
 {profile}
-
+{greeting}
 {language}
 """
 
@@ -164,6 +174,7 @@ class Brain:
         self._cancel = threading.Event()   # set by cancel() when the user cuts in
         self._emit = _ignore               # the current turn's on_text, if any
         self.timing: dict = {}
+        self._greeting: dict = {}          # why a greeting is due this turn (core/greeting.py)
         # The one language replies are in (core/language.py): set when the
         # user asks to switch, named in every system prompt.
         chosen = str(cfg.get("assistant.reply_language", "english") or "english").lower()
@@ -197,10 +208,19 @@ class Brain:
     # ------------------------------------------------------------------
     def system_prompt(self) -> str:
         folders = known_folders()
+        main, also = self.cfg.address_as, self.cfg.address_also
+        forms = [f"{main} is {self.cfg.address_devanagari(main)}"]
+        if also:
+            forms.append(f"{also} is {self.cfg.address_devanagari(also)}")
         return PERSONA.format(
             name=self.cfg.assistant_name,
             user=self.cfg.user_name,
-            address=self.cfg.address_as,
+            address=main,
+            address_also_rule=f', and now and then "{also}"' if also else "",
+            devanagari_forms=", ".join(forms),
+            greeting=("\n" + greeting.prompt_line(self._greeting, self.memory,
+                                                  self.cfg.user_name) + "\n"
+                      if self._greeting else ""),
             os=platform.system(),
             release=platform.release(),
             now=datetime.now().strftime("%A %d %B %Y, %I:%M %p"),
@@ -335,12 +355,26 @@ class Brain:
         self.timing = {"first_text": None, "total": None, "tools": []}
         self._cancel.clear()
         self.set_language_from(user_text)
+        # A greeting due (first today, back after days, a birthday, late):
+        # named in the system prompt, said as the reply's opening words.
         try:
-            return self._think(user_text, on_text, t0, on_tool, on_tool_done)
+            self._greeting = greeting.due(self.memory, self.cfg)
+        except Exception:
+            self._greeting = {}
+        reply = ""
+        try:
+            reply = self._think(user_text, on_text, t0, on_tool, on_tool_done)
+            return reply
         finally:
             self.timing["total"] = time.perf_counter() - t0
             self._emit = _ignore
             self.registry.speak = lambda _text: False
+            if self._greeting and reply and not self._cancel.is_set():
+                try:
+                    greeting.record(self.memory, self._greeting, reply)
+                except Exception:
+                    pass
+            self._greeting = {}
 
     def set_language_from(self, user_text: str) -> str | None:
         """Switch the reply language if this message asks for one ("can we
@@ -429,11 +463,11 @@ class Brain:
                 call_parts, text, cand, used, cut = self._call_model(
                     config, streaming and not quiet, emit)
             except gemini.AllModelsBusy as e:
-                return self._end_turn(e.spoken(self.cfg.address_as))
+                return self._end_turn(e.spoken(self.cfg.address()))
             except Exception as e:
                 partial = getattr(e, "partial_text", "")
                 if partial:     # it broke off mid-reply, after words were spoken
-                    return self._end_turn(f"Sorry, {self.cfg.address_as}, I lost the "
+                    return self._end_turn(f"Sorry, {self.cfg.address()}, I lost the "
                                           f"connection there.", heard=partial)
                 return self._end_turn(
                     f"My connection to the model failed: {gemini.short_error(e)}")
@@ -519,7 +553,7 @@ class Brain:
                 # A "no" ends the request, and JARVIS says what didn't happen
                 # itself. Left to the model, a declined delete was announced
                 # as "deleted as you requested" and the file was still there.
-                return self._end_turn(f"Understood, {self.cfg.address_as}. I won't "
+                return self._end_turn(f"Understood, {self.cfg.address()}. I won't "
                                       f"{describe_action(*declined)}.")
             if len(call_parts) == 1 and isinstance(out, SpokenAnswer):
                 return self._spoken_answer(out, emit)
@@ -528,7 +562,7 @@ class Brain:
             # with a reply so the history doesn't end on bare tool results.
             if not final_text:
                 final_text = (f"That took more steps than I allow in one go, "
-                              f"{self.cfg.address_as}. Say carry on and I'll keep going.")
+                              f"{self.cfg.address()}. Say carry on and I'll keep going.")
                 emit(final_text + "\n")
             self.messages.append({"role": "model", "model": None,
                                   "function_calls": [], "text": final_text})
@@ -648,7 +682,7 @@ class Brain:
 
     def _empty_reply(self, cand) -> str:
         """What to say when Gemini sends back nothing usable."""
-        addr = self.cfg.address_as
+        addr = self.cfg.address()
         why = getattr(cand, "finish_reason", None)
         why = str(getattr(why, "name", why) or "")
         if "MAX_TOKENS" in why:

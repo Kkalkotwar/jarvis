@@ -55,7 +55,26 @@ def check(label, fn):
 
 print("\n=== config ===")
 cfg = Config()
+# Lines written in code use "Sir", and now and then "Boss": pinned here.
+cfg._raw.setdefault("user", {})["address_sometimes_share"] = 0
+# Fake voices hand back fake MP3s; the AI colour is tested on its own.
+cfg._raw.setdefault("voice", {})["ai_filter"] = 0
 check("user name", lambda: cfg.user_name)
+def _address_forms():
+    c = Config()
+    c._raw["user"].update({"address_as": "Sir", "address_as_devanagari": "सर",
+                           "address_sometimes": "Boss", "address_sometimes_devanagari": "बॉस",
+                           "address_sometimes_share": 0.2})
+    got = [c.address(chance=0.1), c.address(chance=0.5), c.address(True, chance=0.9),
+           c.address(True, chance=0.1)]
+    assert got == ["Boss", "Sir", "सर", "बॉस"], got
+    picks = [c.address() for _ in range(2000)]
+    share = picks.count("Boss") / len(picks)
+    assert 0.15 < share < 0.25, share
+    c._raw["user"]["address_sometimes"] = ""
+    assert c.address(chance=0.0) == "Sir"
+    return f"Sir mostly, Boss {share:.0%} of the time; सर / बॉस in Devanagari"
+check("address: mostly Sir, now and then Boss", _address_forms)
 check("model", lambda: cfg.model)
 def _model_chain():
     chain = cfg.models
@@ -86,6 +105,68 @@ check("search history", lambda: mem.search_history("hello"))
 import time
 check("add reminder", lambda: mem.add_reminder("test ping", time.time() - 5))
 check("due reminders", lambda: mem.due_reminders())
+def _state_kept():
+    mem.set_state("k", "one")
+    mem.set_state("k", "two")
+    assert mem.get_state("k") == "two" and mem.get_state("missing", "-") == "-"
+    return "set, overwritten, read back"
+check("state survives (set, overwrite, get)", _state_kept)
+
+print("\n=== greetings (core/greeting.py) ===")
+from datetime import datetime as _dt
+from core import greeting as gr
+def _greet_db():
+    p = cfg.data_dir / "greet.db"
+    p.unlink(missing_ok=True)
+    return Memory(p)
+def _greeting_kinds():
+    m = _greet_db()
+    evening = _dt(2026, 12, 10, 19, 30)
+    first = gr.due(m, cfg, evening)
+    assert first.get("first_today") and first["part"] == "evening" and "late" not in first, first
+    line = gr.prompt_line(first, m, "Kunal")
+    assert "first conversation with you today" in line and "the evening" in line, line
+    gr.record(m, first, "Good evening, Sir. It's twenty-three degrees.", evening)
+    assert gr.due(m, cfg, _dt(2026, 12, 10, 21, 0)) == {}, "greeted twice in an evening"
+    # 1 am belongs to the same day (it starts at 4 am): no "good morning", but late once
+    late = gr.due(m, cfg, _dt(2026, 12, 11, 1, 0))
+    assert late.get("late") and not late.get("first_today"), late
+    gr.record(m, late, "Burning the midnight oil, Sir?", _dt(2026, 12, 11, 1, 0))
+    assert gr.due(m, cfg, _dt(2026, 12, 11, 2, 0)) == {}
+    morning = gr.due(m, cfg, _dt(2026, 12, 11, 8, 0))
+    assert morning.get("first_today") and morning["part"] == "morning", morning
+    recent = gr.prompt_line(morning, m, "Kunal")
+    assert '"Good evening, Sir."' in recent and '"Burning the midnight oil, Sir?"' in recent, recent
+    # back after days, and a birthday
+    gap = gr.due(m, cfg, _dt(2026, 12, 20, 10, 0), last_seen=_dt(2026, 12, 11, 8, 0).timestamp())
+    assert gap.get("back_days") == 9 and "back after 9 days" in gr.prompt_line(gap, m, "Kunal"), gap
+    saved = cfg._raw["user"].get("birthday", "")
+    cfg._raw["user"]["birthday"] = "12-20"
+    try:
+        bday = gr.due(m, cfg, _dt(2026, 12, 20, 10, 0))
+        assert bday.get("birthday") and "birthday" in gr.prompt_line(bday, m, "Kunal"), bday
+        gr.record(m, bday, "Happy birthday, Sir.", _dt(2026, 12, 20, 10, 0))
+        assert not gr.due(m, cfg, _dt(2026, 12, 20, 18, 0)).get("birthday")
+    finally:
+        cfg._raw["user"]["birthday"] = saved
+    m.conn.close()
+    return "first today / part of the day / late once a night / back after days / birthday / no repeats"
+check("greetings: when one is due, and never twice", _greeting_kinds)
+def _startup_lines():
+    import random as _r
+    m = _greet_db()
+    rng = _r.Random(3)
+    t = _dt(2026, 12, 10, 9, 0)
+    line, why = gr.startup_line(m, cfg, t, rng)
+    assert line in [p.format(addr="Sir", days="", part="morning") for p in gr.STARTUP_LINES["morning"]], line
+    gr.record(m, why, line, t)
+    assert not gr.due(m, cfg, _dt(2026, 12, 10, 9, 30)), "the first reply greeted again after start-up"
+    again = [gr.startup_line(m, cfg, _dt(2026, 12, 10, 14, 0), rng) for _ in range(6)]
+    assert all(w == {"again": True} for _l, w in again), again
+    assert all("online" in l.lower() for l, _w in again), again
+    m.conn.close()
+    return f"{line!r}, then {again[0][0]!r} after a restart"
+check("greetings: start-up line, then no greeting in the first reply", _startup_lines)
 
 print("\n=== registry ===")
 reg = Registry(cfg, mem)
@@ -298,6 +379,78 @@ def _tts_fallback():
     assert ok, out
     return "edge-tts failed -> Windows voice used, edge-tts skipped for 10 min"
 check("voice falls back when the online voice fails", _tts_fallback)
+def _ai_colour():
+    from core import voice_fx
+    sr = voice_fx.SR
+    t = np.arange(sr * 2) / sr
+    x = (0.3 * np.sin(2 * np.pi * 440 * t) * (t < 1.0)).astype(np.float32)   # a tone, then quiet
+    y = voice_fx.colour(x, sr, 0.6)
+    assert len(y) == len(x) and abs(np.max(np.abs(y)) - np.max(np.abs(x))) < 1e-4
+    assert np.array_equal(voice_fx.colour(x, sr, 0), x), "strength 0 must leave it alone"
+    ring = float(np.abs(y[int(sr * 1.01):int(sr * 1.06)]).max())    # the room after the tone
+    assert ring > 1e-3 and float(np.abs(y[int(sr * 1.5):]).max()) < 1e-3, ring
+    p = Path(tempfile.gettempdir()) / "jarvis_test_fx.wav"
+    voice_fx.write_wav(p, x)
+    out = voice_fx.colour_file(p, 0.6)
+    back = voice_fx.decode(out, sr)
+    out.unlink(missing_ok=True)
+    assert out == p and abs(len(back) - len(x)) < sr // 100, (out, len(back))
+    return f"same length and peak, the room rings on briefly ({ring:.3f}), a WAV in and out"
+check("AI colour: a light room and sheen, nothing lost", _ai_colour)
+def _render_colour_and_backup():
+    from core import voice_fx
+    from core.voice_out import Speaker
+    spk = Speaker(cfg)
+    spk.fx = 0.6
+    base = Path(tempfile.gettempdir()) / "jarvis_test_render"
+    def plain(text, b):         # a clip made without the colour (edge-tts, the Windows voice)
+        return voice_fx.write_wav(b.with_suffix(".wav"), np.full(2400, 0.05, np.float32)), False
+    coloured = []
+    real_colour = voice_fx.colour_file
+    spk._render_raw = plain
+    try:
+        voice_fx.colour_file = lambda src, s: (coloured.append(s), src)[1]
+        out = spk.render("Hello.", base)
+        assert coloured == [0.6] and out.exists(), coloured
+        def broken(src, s):
+            raise RuntimeError("no decoder")
+        voice_fx.colour_file = broken
+        out = spk.render("Hello again.", base)         # the effect fails: the plain clip plays
+        assert out.exists(), out
+    finally:
+        voice_fx.colour_file = real_colour
+        del spk._render_raw
+        out.unlink(missing_ok=True)
+    # Microsoft down: English goes to Kokoro once it's loaded, Devanagari never does
+    class _FakeKokoro:
+        ready, said = True, []
+        def to_file(self, text, out_path, fx=0.0):
+            self.said.append(text)
+            return voice_fx.write_wav(out_path, np.full(2400, 0.05, np.float32))
+    spk.fx = 0
+    async def down(*_a):
+        raise RuntimeError("403, message='Invalid response status'")
+    spk._edge_to_file = down
+    if spk.live is not None:
+        spk.live.close()
+        spk.live = _BrokenLive()
+    spk.kokoro = _FakeKokoro()
+    out = spk.render("Kokoro takes over.", base)
+    route = spk.last_route
+    out.unlink(missing_ok=True)
+    assert route == "kokoro" and spk.kokoro.said == ["Kokoro takes over."], (route, spk.kokoro.said)
+    try:
+        spk.render("जी सर, मैं तैयार हूँ।", base).unlink(missing_ok=True)
+    except Exception:
+        pass                    # no Hindi voice on this machine: that's the system voice's call
+    assert spk.kokoro.said == ["Kokoro takes over."], spk.kokoro.said
+    spk.kokoro.ready = False
+    if sc.OS == "Windows":
+        out = spk.render("Not loaded yet.", base)
+        out.unlink(missing_ok=True)
+        assert spk.last_route == "system", spk.last_route
+    return "coloured WAV; plain clip if the effect fails; Kokoro for English when Microsoft's down"
+check("voice: AI colour on every clip, Kokoro as the offline backup", _render_colour_and_backup)
 from core.voice_in import collapse_repeats
 def _expect(got, want):
     assert got == want, f"got {got!r}, want {want!r}"
@@ -880,7 +1033,9 @@ def _hindi_acks():
     for _t, p in j._acks["hindi"]:
         p.unlink(missing_ok=True)
     import re as _re
-    assert texts and all("बॉस" in t and not _re.search("[A-Za-z]", t) for t in texts), texts
+    assert texts and all(("सर" in t or "बॉस" in t) and not _re.search("[A-Za-z]", t)
+                         for t in texts), texts
+    assert sum("सर" in t for t in texts) > sum("बॉस" in t for t in texts), texts
     return " / ".join(texts)
 check("'One moment' in Hindi when replies are in Hindi", _hindi_acks)
 def _keep_warm_with_live():

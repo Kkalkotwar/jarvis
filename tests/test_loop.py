@@ -124,6 +124,9 @@ from skills.registry import Registry
 from core.brain import Brain
 
 cfg = Config()
+# Lines written in code use "Sir", and now and then "Boss": pinned here.
+cfg._raw.setdefault("user", {})["address_sometimes_share"] = 0
+ADDR = cfg.address_as
 db = cfg.data_dir / "loop.db"; db.unlink(missing_ok=True)
 mem = Memory(db)
 reg = Registry(cfg, mem); reg.load_all()
@@ -160,7 +163,7 @@ SCRIPT[:] = [
 out = b.think("delete that file")
 print("  reply:", out)
 assert confirmed["asked"] == ["delete_file"], confirmed
-assert out == "Understood, Boss. I won't permanently delete thing.txt.", out
+assert out == f"Understood, {ADDR}. I won't permanently delete thing.txt.", out
 assert Path("~/Desktop").expanduser().exists() or True
 print("  PASS  delete_file asked first and was blocked on 'no'")
 
@@ -338,6 +341,31 @@ sp = b.system_prompt()
 assert all(known_folders()[k] in sp for k in ("home", "desktop", "documents", "downloads"))
 print(f"  PASS  Desktop is {known_folders()['desktop']}")
 
+print("\n=== 16b. Phase 6: the character, the address, a greeting once a day ===")
+assert 'Address ' in sp and f'"{cfg.address_as}" most of the time' in sp, sp[:900]
+if cfg.address_also:
+    assert f'now and then "{cfg.address_also}"' in sp
+assert "never quote the films" in sp and "never open two" in sp
+for k in ("greeted_day", "late_noted", "recent_greetings"):
+    mem.set_state(k, "")
+seen_prompts = []
+real_prompt = b.system_prompt
+def spy_prompt():
+    p = real_prompt()
+    seen_prompts.append(p)
+    return p
+b.system_prompt = spy_prompt
+b.reset(); CALLS.clear()
+SCRIPT[:] = [FakeResponse([text_part("Good evening, Sir. All quiet on the servers.")])]
+b.think("How are things?")
+SCRIPT[:] = [FakeResponse([text_part("Twenty past seven, Sir.")])]
+b.think("What's the time?")
+b.system_prompt = real_prompt
+assert "Greeting due:" in seen_prompts[0], seen_prompts[0][-700:]
+assert "Greeting due:" not in seen_prompts[-1], seen_prompts[-1][-700:]
+assert "Good evening, Sir." in (mem.get_state("recent_greetings") or ""), mem.get_state("recent_greetings")
+print("  PASS  first reply of the day told to greet; the next isn't; its opening remembered")
+
 print("\n=== 17. a 'no' ends the request with an honest reply (30-11 logs) ===")
 b.reset(); CALLS.clear(); ATTEMPTS.clear()
 seen = []
@@ -352,7 +380,7 @@ SCRIPT[:] = [
 ]
 out = b.think("delete the word document and log it")
 print("  reply:", out)
-assert out == "Understood, Boss. I won't permanently delete Brake_Caliper.docx.", out
+assert out == f"Understood, {ADDR}. I won't permanently delete Brake_Caliper.docx.", out
 assert len(ATTEMPTS) == 1, "the model was asked to sum up after a no"
 assert seen == [("delete_file", {"path": r"C:\Docs\Brake_Caliper.docx"})], seen
 tools = [m for m in b.messages if m["role"] == "tool"]
@@ -418,7 +446,7 @@ print("  PASS  interrupting stops the stream, drops the half-made tool call, his
 b.confirm_fn = lambda name, args: False
 SCRIPT[:] = [Stream([call_part("delete_file", {"path": r"C:\Docs\old.txt"})])]
 out, pieces = streamed("delete old.txt")
-assert "".join(pieces).strip() == "Understood, Boss. I won't permanently delete old.txt.", pieces
+assert "".join(pieces).strip() == f"Understood, {ADDR}. I won't permanently delete old.txt.", pieces
 b.confirm_fn = confirm
 for m in cfg.models:
     FAIL[m] = busy()

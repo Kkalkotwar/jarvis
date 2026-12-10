@@ -5,14 +5,29 @@
 user:
   name: "Kunal Kalkotwar"
   # How JARVIS addresses you. In the films it's "sir".
-  address_as: "Boss"
+  address_as: "Sir"
   # The same in Devanagari, for replies in Hindi or Marathi.
-  address_as_devanagari: "बॉस"
+  address_as_devanagari: "सर"
+  # Now and then JARVIS says this instead, the way a person varies it
+  # (blank = never), about this share of the time in lines written in code.
+  address_sometimes: "Boss"
+  address_sometimes_devanagari: "बॉस"
+  address_sometimes_share: 0.2
+  # Your birthday as "MM-DD" (e.g. "03-21"), for a birthday greeting. Blank = none.
+  birthday: ""
   timezone: "Asia/Kolkata"
   # Your city, e.g. "Mumbai, India". Used for "what's the weather" when you
   # don't name a place. Blank = detected from your internet connection,
   # which on a company VPN may be the VPN's city rather than yours.
   location: "Pune, Maharashtra, India"
+
+# Greetings that fit the moment (core/greeting.py): a line at start-up, and
+# the first reply of the day, after a long gap, on your birthday or late at
+# night opens with a short greeting the model writes into the reply itself
+# (no extra wait). The last few are remembered, so none repeats.
+greetings:
+  enabled: true
+  long_gap_days: 3     # "welcome back" after this many days without talking
 
 assistant:
   name: "Jarvis"
@@ -97,6 +112,19 @@ voice:
     english: ["en-GB-ThomasNeural"]
     hindi: ["en-US-BrianMultilingualNeural", "hi-IN-SwaraNeural"]
     marathi: ["en-US-BrianMultilingualNeural", "mr-IN-AarohiNeural"]
+  # The "AI colour" on JARVIS's voice (core/voice_fx.py): light EQ, a faint
+  # doubled voice and a short room reverb, suggesting the films' AI without
+  # copying anyone. 0 = off, 0.6 = light (chosen by ear 10 Dec 2026), 1 =
+  # full. Costs ~10-20 ms on a reply's first sentence.
+  ai_filter: 0.6
+  # When none of Microsoft's voices answer: "kokoro" (Kokoro-82M on this
+  # laptop: a natural British voice, English only, ~2 s a sentence, ~400 MB
+  # of memory, loaded this many seconds after start-up; files in
+  # data/models/kokoro, see --setup) or "system" (the Windows voice). The
+  # Windows voice still covers Hindi and Marathi, and Kokoro until it loads.
+  backup_voice: "kokoro"
+  kokoro_voice: "bm_george"
+  backup_load_after_seconds: 20
   # Keep one connection to Microsoft's voice open between sentences instead
   # of opening one per sentence. Measured here: 0.35-0.6 s a sentence,
   # against 0.9 s (recently used) to 3 s (idle a few seconds). false = the

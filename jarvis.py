@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import re
 import sys
 import tempfile
@@ -43,6 +44,7 @@ except Exception:                       # not installed, or Python < 3.10
 
 from core.brain import Brain          # noqa: E402
 from core.config import Config        # noqa: E402
+from core import greeting             # noqa: E402
 from core.consent import describe_action, parse_yes_no, wants_no_more_questions  # noqa: E402
 from core.hud import Hud              # noqa: E402
 from core.speech_stream import SentenceSplitter  # noqa: E402
@@ -110,11 +112,18 @@ _AROUND_SIGN_OFF = {"ok", "okay", "so", "alright", "well", "then", "thanks"}
 # play with no delay: English at start-up, Hindi or Marathi in the background
 # the first time replies are in it (an English "One moment" before a Hindi
 # answer is the language mixing users notice). voice.acknowledge_tools:
-# false turns them off.
+# false turns them off. {addr} is user.address_as ("Sir"), {alt} the form
+# used now and then (user.address_sometimes, "Boss"); some say neither, as a
+# person would. Played in a shuffled order, so no line comes round twice
+# before the others have.
 ACKS = {
-    "english": ("One moment, {addr}.", "On it, {addr}.", "Just a second, {addr}."),
-    "hindi": ("एक पल, {addr}।", "अभी करता हूँ, {addr}।", "बस एक सेकंड, {addr}।"),
-    "marathi": ("एक क्षण, {addr}.", "लगेच करतो, {addr}.", "एक सेकंद, {addr}."),
+    "english": ("One moment, {addr}.", "On it, {alt}.", "Just a second, {addr}.",
+                "Right away, {addr}.", "Working on it.", "Bear with me, {addr}.",
+                "Give me a moment.", "Leave it with me, {alt}."),
+    "hindi": ("एक पल, {addr}।", "अभी करता हूँ, {alt}।", "बस एक सेकंड, {addr}।",
+              "जी, {addr}, देखता हूँ।"),
+    "marathi": ("एक क्षण, {addr}.", "लगेच करतो, {alt}.", "एक सेकंद, {addr}.",
+                "हो, {addr}, बघतो."),
 }
 
 
@@ -463,18 +472,21 @@ class Jarvis:
                 or language in self._acks_started or language not in ACKS):
             return
         self._acks_started.add(language)
-        addr = self.cfg.address_as
-        if language != "english":       # Devanagari: "Boss" is बॉस (PERSONA)
-            addr = str(self.cfg.get("user.address_as_devanagari", "")
-                       or ("बॉस" if addr.lower() == "boss" else ""))
+        devanagari = language != "english"      # "Sir" is सर there (PERSONA)
+        main = self.cfg.address(devanagari, chance=1.0)
+        alt = self.cfg.address(devanagari, chance=0.0)
         ready = []
         for i, phrase in enumerate(ACKS[language]):
-            text = phrase.format(addr=addr) if addr else re.sub(r",\s*\{addr\}", "", phrase)
+            text = phrase
+            for key, form in (("addr", main), ("alt", alt)):
+                text = (text.replace("{%s}" % key, form) if form
+                        else re.sub(r",\s*\{%s\}" % key, "", text))
             base = Path(tempfile.gettempdir()) / f"jarvis_ack_{os.getpid()}_{language}_{i}"
             try:
                 ready.append((text, self.speaker.render(text, base)))
             except Exception:
                 pass                    # no acknowledgements, nothing else lost
+        random.shuffle(ready)
         self._acks[language] = ready
 
     def _think_and_speak(self, text: str) -> str:
@@ -484,7 +496,8 @@ class Jarvis:
         returns once the last sentence has been spoken. Each sentence is
         printed as it starts playing (_show_spoken)."""
         splitter = SentenceSplitter(int(self.cfg.get("voice.first_chunk_min_chars", 80)),
-                                    keep_with=(self.cfg.address_as,))
+                                    keep_with=tuple(a for a in (self.cfg.address_as,
+                                                                self.cfg.address_also) if a))
         spoken: list[str] = []
         self._first_line, self._acked, self._answer_at = True, False, None
 
@@ -672,7 +685,7 @@ class Jarvis:
                 for r in self.memory.due_reminders():
                     self.memory.complete_reminder(r["id"])
                     with self._turn_lock:
-                        self.say(f"Reminder, {self.cfg.address_as}: {r['text']}")
+                        self.say(f"Reminder, {self.cfg.address()}: {r['text']}")
             except Exception:
                 pass
             time.sleep(15)
@@ -707,7 +720,7 @@ class Jarvis:
 
     def announce_job(self, job: dict, noted: bool = False) -> None:
         name = job["name"].replace("-", " ")
-        addr = self.cfg.address_as
+        addr = self.cfg.address()
         if not noted:
             self.brain.add_note(self._job_note(job))
         if job["status"] == "done":
@@ -738,7 +751,7 @@ class Jarvis:
 
     def announce_background(self, item: dict) -> None:
         self.brain.add_note(item["note"])
-        self.say(f"{self.cfg.address_as}, {item['spoken']}")
+        self.say(f"{self.cfg.address()}, {item['spoken']}")
 
     # ------------------------------------------------------------------
     def handle(self, text: str) -> str:
@@ -749,10 +762,10 @@ class Jarvis:
             return "continue"
         intent = exit_intent(text, self.cfg.assistant_name)
         if intent == "quit" or (intent == "end" and self.text_mode):
-            self.say(f"Powering down. Do call if you need me, {self.cfg.address_as}.")
+            self.say(f"Powering down. Do call if you need me, {self.cfg.address()}.")
             return "quit"
         if intent == "end":
-            self.say(f"Standing by, {self.cfg.address_as}.")
+            self.say(f"Standing by, {self.cfg.address()}.")
             return "end"
         if clean in {"reset", "clear context", "forget this conversation"}:
             self.brain.reset()
@@ -776,8 +789,20 @@ class Jarvis:
         return "continue"
 
     # ------------------------------------------------------------------
+    def _startup_greeting(self) -> str:
+        """JARVIS's first words: a greeting that fits the moment (the first
+        time today, the part of the day, back after days, a birthday), or a
+        plain 'Systems online' after a restart later the same day. Recorded,
+        so the first reply doesn't greet again (core/greeting.py)."""
+        try:
+            line, reasons = greeting.startup_line(self.memory, self.cfg)
+            greeting.record(self.memory, reasons, line)
+            return line
+        except Exception:
+            return f"Systems online, {self.cfg.address_as}."
+
     def run_text(self) -> None:
-        self.say(f"Good to see you, {self.cfg.user_name}. What do you need?")
+        self.say(self._startup_greeting())
         while self.running:
             try:
                 text = input("  you > ").strip()
@@ -790,6 +815,7 @@ class Jarvis:
     def run_voice(self) -> None:
         print("  warming up the microphone...")
         if self.speaker:
+            self.speaker.prepare_extras()   # AI colour imports, Kokoro backup later
             self.speaker.warm_up()   # the first render in a process takes ~6 s
         self.ears.prepare()          # mic (kept open from now on), Silero, Whisper
         threading.Thread(target=self._prepare_acks, daemon=True, name="acks").start()
@@ -803,8 +829,8 @@ class Jarvis:
             if follow_up and mode == "openwakeword" else ""
         print(f"\n  Listening. To get my attention, {hint}.{tail}  (Ctrl-C to quit)\n")
 
-        self.say(f"Systems online. Good to see you, {self.cfg.user_name}.")
-        standing_by = {"openwakeword": "say 'Hey Jarvis'", "push": "press ENTER"}.get(mode, "")
+        self.say(self._startup_greeting())
+        standing_by ={"openwakeword": "say 'Hey Jarvis'", "push": "press ENTER"}.get(mode, "")
 
         while self.running:
             try:
@@ -1032,9 +1058,10 @@ def _check_voice(cfg: Config) -> None:
         secs = time.perf_counter() - t0
         out.unlink(missing_ok=True)
         voice = cfg.get("voice.tts_voice")
-        if out.suffix == ".wav":
-            print("    note  Microsoft's online voice failed, so JARVIS will use "
-                  "the Windows voice. Fix: pip install -U edge-tts")
+        if speaker.last_route in ("system", "kokoro"):
+            stand_in = "Kokoro" if speaker.last_route == "kokoro" else "the Windows voice"
+            print(f"    note  Microsoft's online voice failed, so JARVIS will use "
+                  f"{stand_in}. Fix: pip install -U edge-tts")
         elif speaker.last_route == "live":
             print(f"    ok    voice output: online voice ({voice}) over a connection "
                   f"kept open, {secs:.1f}s per sentence")
@@ -1047,7 +1074,7 @@ def _check_voice(cfg: Config) -> None:
                   f"opens its own.")
         else:
             print(f"    ok    voice output: {speaker.last_route}")
-        if out.suffix != ".wav":
+        if speaker.last_route in ("live", "edge"):
             # Windows has no Hindi or Marathi voice to fall back on, so these
             # are silent whenever Microsoft's don't answer.
             for language, sample in (("hindi", "जी बॉस, मैं तैयार हूँ।"),
@@ -1083,9 +1110,62 @@ def _check_voice(cfg: Config) -> None:
     except Exception as e:
         print(f"    note  Silero VAD unavailable ({e}); listening falls back to "
               f"a loudness threshold, which is less reliable.")
+    _check_voice_extras(cfg)
     _check_barge_in(cfg)
     _check_whisper(cfg)
     _check_hud(cfg)
+
+
+def _check_voice_extras(cfg: Config) -> None:
+    """The AI colour and the offline backup voice (Phase 6)."""
+    import tempfile
+
+    import numpy as np
+
+    from core import voice_fx
+    from core.voice_out import KokoroVoice
+
+    strength = float(cfg.get("voice.ai_filter", 0) or 0)
+    if strength > 0:
+        try:
+            voice_fx.warm(strength)
+            clip = np.random.default_rng(0).standard_normal(voice_fx.SR * 3).astype(np.float32) * 0.1
+            t0 = time.perf_counter()
+            voice_fx.colour(clip, voice_fx.SR, strength)
+            print(f"    ok    AI colour on the voice: strength {strength:g}, "
+                  f"{(time.perf_counter() - t0) * 1000:.0f} ms on a 3-second sentence")
+        except Exception as e:
+            print(f"    note  AI colour unavailable ({e}); the voice plays plain.")
+    else:
+        print("    ok    AI colour: off (voice.ai_filter: 0)")
+    if str(cfg.get("voice.backup_voice", "kokoro")).lower() != "kokoro":
+        print("    ok    backup voice: the Windows voice (voice.backup_voice)")
+        return
+    k = KokoroVoice(cfg)
+    import importlib.util
+    if importlib.util.find_spec("kokoro_onnx") is None:
+        print("    note  backup voice: Kokoro isn't installed, so the Windows voice stands "
+              "in when Microsoft's don't answer. Fix: pip install kokoro-onnx")
+        return
+    if not (k.model.exists() and k.voices.exists()):
+        url = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
+        print(f"    note  backup voice: Kokoro's model files are missing from {k.model.parent}. "
+              f"Download {url}/kokoro-v1.0.onnx (310 MB) and {url}/voices-v1.0.bin "
+              f"into that folder. Until then the Windows voice stands in.")
+        return
+    t0 = time.perf_counter()
+    if not k.load():
+        print(f"    note  backup voice: Kokoro didn't load ({k.failed}); the Windows voice "
+              f"stands in.")
+        return
+    loaded = time.perf_counter() - t0
+    out = Path(tempfile.gettempdir()) / "jarvis_setup_kokoro.wav"
+    t0 = time.perf_counter()
+    k.to_file("All systems are ready and standing by.", out)
+    secs = time.perf_counter() - t0
+    out.unlink(missing_ok=True)
+    print(f"    ok    backup voice: Kokoro ({k.voice}), loaded in {loaded:.1f}s, "
+          f"{secs:.1f}s per sentence (used only when Microsoft's voices don't answer)")
 
 
 def _check_hud(cfg: Config) -> None:

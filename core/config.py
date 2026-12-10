@@ -43,6 +43,33 @@ class Config:
         return self.get("user.address_as", "sir")
 
     @property
+    def address_also(self) -> str:
+        """The address JARVIS uses now and then instead ("Boss"), or ''."""
+        return str(self.get("user.address_sometimes", "") or "")
+
+    def address(self, devanagari: bool = False, chance=None) -> str:
+        """How a line written in code addresses the user: address_as most of
+        the time, user.address_sometimes about one time in
+        user.address_sometimes_share (the model varies its own lines). With
+        devanagari, the forms written for Hindi and Marathi replies."""
+        import random
+
+        main, also = self.address_as, self.address_also
+        if devanagari:
+            main = self.address_devanagari(main)
+            also = self.address_devanagari(also) if also else ""
+        share = float(self.get("user.address_sometimes_share", 0.2) or 0)
+        roll = random.random() if chance is None else chance
+        return also if also and roll < share else main
+
+    def address_devanagari(self, form: str) -> str:
+        """`form` ("Sir", "Boss") as it's written in a Hindi or Marathi reply."""
+        known = {self.address_as.lower(): self.get("user.address_as_devanagari", ""),
+                 self.address_also.lower(): self.get("user.address_sometimes_devanagari", ""),
+                 "sir": "सर", "boss": "बॉस"}
+        return str(known.get(str(form).lower()) or form)
+
+    @property
     def assistant_name(self) -> str:
         return self.get("assistant.name", "Jarvis")
 

@@ -12,6 +12,7 @@ edge-tts>=7.3.1            # text-to-speech, free Microsoft neural voices (older
 pygame>=2.5.0              # audio playback
 openwakeword>=0.6.0        # "Jarvis" wake word detection, fully local
 onnxruntime>=1.17.0        # inference backend for openwakeword
+kokoro-onnx>=0.6.1         # offline backup voice (voice.backup_voice), model files: see --setup
 
 # ---- Computer control ----
 psutil>=5.9.0              # system stats

@@ -86,6 +86,65 @@ class NoSystemVoice(RuntimeError):
     for its language)."""
 
 
+class KokoroVoice:
+    """The offline backup voice (Phase 6): Kokoro-82M on this laptop, a
+    natural British voice instead of the robotic Windows one when
+    Microsoft's voices don't answer. English only.
+
+    Too slow to be the main voice here (measured 10 Dec 2026, fp32 model,
+    bm_george: ~2.2 s a sentence against Ryan's ~0.9 s over the open
+    connection; ~0.6x real time, so a reply keeps flowing once it starts;
+    the int8 model was 2.2x real time, slower than playback). Loading takes
+    ~2 s and ~400 MB of memory, so it's loaded on a background thread a
+    while after start-up (voice.backup_load_after_seconds), not on demand.
+    Files: data/models/kokoro/ (see --setup), package kokoro-onnx."""
+
+    def __init__(self, cfg):
+        from core.config import ROOT
+
+        folder = Path(str(cfg.get("voice.kokoro_folder", "") or (ROOT / "data" / "models" / "kokoro")))
+        self.model = folder / "kokoro-v1.0.onnx"
+        self.voices = folder / "voices-v1.0.bin"
+        self.voice = str(cfg.get("voice.kokoro_voice", "bm_george"))
+        self.speed = float(cfg.get("voice.kokoro_speed", 1.0))
+        self._engine = None
+        self._lock = threading.Lock()
+        self.failed: str | None = None
+
+    def installed(self) -> bool:
+        import importlib.util
+
+        return (self.model.exists() and self.voices.exists()
+                and importlib.util.find_spec("kokoro_onnx") is not None)
+
+    @property
+    def ready(self) -> bool:
+        return self._engine is not None
+
+    def load(self) -> bool:
+        with self._lock:
+            if self._engine is not None or self.failed:
+                return self._engine is not None
+            try:
+                from kokoro_onnx import Kokoro
+
+                self._engine = Kokoro(str(self.model), str(self.voices))
+                self._engine.create("Ready.", voice=self.voice, lang="en-gb")   # warm
+            except Exception as e:
+                self.failed = f"{type(e).__name__}: {e}"
+                self._engine = None
+            return self._engine is not None
+
+    def to_file(self, text: str, out_path: Path, fx: float = 0.0) -> Path:
+        """One sentence as a WAV, with the AI colour at strength `fx`."""
+        from core import voice_fx
+
+        with self._lock:
+            samples, sr = self._engine.create(text, voice=self.voice, speed=self.speed,
+                                              lang="en-gb")
+        return voice_fx.write_wav(out_path, voice_fx.colour(samples, sr, fx), sr)
+
+
 def _no_audio(exc: Exception) -> bool:
     """Microsoft answered but sent no audio: edge-tts's NoAudioReceived, or
     the live connection's 'Microsoft sent no audio'."""
@@ -123,6 +182,16 @@ class Speaker:
         self.rate = cfg.get("voice.tts_rate", "+0%")
         self.pitch = cfg.get("voice.tts_pitch", "+0Hz")
         self.enabled = bool(cfg.get("voice.enabled", True))
+        # The "AI colour" (core/voice_fx.py): 0 = off.
+        self.fx = max(0.0, float(cfg.get("voice.ai_filter", 0) or 0))
+        # The offline backup when Microsoft's voices don't answer: Kokoro
+        # (voice.backup_voice: kokoro), loaded by prepare_extras(); Windows'
+        # own voice if it's missing or not loaded yet.
+        self.kokoro = None
+        if self.enabled and str(cfg.get("voice.backup_voice", "kokoro")).lower() == "kokoro":
+            k = KokoroVoice(cfg)
+            if k.installed():
+                self.kokoro = k
 
         self.eleven_key = cfg.secret("ELEVENLABS_API_KEY")
         self.eleven_voice = cfg.secret("ELEVENLABS_VOICE_ID")
@@ -166,6 +235,25 @@ class Speaker:
                 self.live = None      # older/newer edge-tts: one connection per sentence
 
     # ------------------------------------------------------------------
+    def prepare_extras(self) -> None:
+        """At voice-mode start-up, on background threads: the AI colour's
+        imports (~2.5 s the first time, done well before the first sentence)
+        and, voice.backup_load_after_seconds later, the Kokoro backup voice
+        (~2 s, ~400 MB), so neither lands on a reply."""
+        if not self.enabled:
+            return
+        if self.fx > 0:
+            from core import voice_fx
+
+            threading.Thread(target=voice_fx.warm, args=(self.fx,), daemon=True,
+                             name="voice-fx-warm").start()
+        if self.kokoro is not None:
+            t = threading.Timer(float(self.cfg.get("voice.backup_load_after_seconds", 20)),
+                                self.kokoro.load)
+            t.daemon = True
+            t.name = "kokoro-load"
+            t.start()
+
     def _ensure_mixer(self) -> bool:
         if self._mixer_ready:
             return True
@@ -295,9 +383,27 @@ class Speaker:
 
     def render(self, text: str, base: Path) -> Path:
         """Turn text into an audio file next to `base` (no extension) and
-        return its path. Tries ElevenLabs (if set up), then Microsoft's
-        voices (over the live connection, else a connection of its own),
-        then the Windows voice. Raises if none of them work.
+        return its path: _render_raw, then the AI colour (voice.ai_filter,
+        core/voice_fx.py) as a WAV. If colouring fails the plain clip is
+        used: a sentence is never lost to the effect."""
+        out, coloured = self._render_raw(text, base)
+        if self.fx > 0 and not coloured:
+            try:
+                from core import voice_fx
+
+                return voice_fx.colour_file(out, self.fx)
+            except Exception as e:
+                self.warn(f"the AI colour failed ({type(e).__name__}: {e}); plain voice",
+                          key="fx")
+        return out
+
+    def _render_raw(self, text: str, base: Path) -> tuple[Path, bool]:
+        """Tries ElevenLabs (if set up), then Microsoft's voices (over the
+        live connection, else a connection of its own), then the offline
+        voices: Kokoro (English, once loaded), then the Windows voice.
+        Raises if none of them work. Returns the file and whether it already
+        has the AI colour (the open connection's audio and Kokoro's are
+        coloured in memory, before anything is written).
 
         Microsoft's voices are tried in voice_chain() order. One that sends
         no audio, or has Microsoft close the connection, hands the sentence
@@ -311,7 +417,7 @@ class Speaker:
             out = base.with_suffix(".mp3")
             if self._elevenlabs_to_file(text, out):
                 self.last_route = "elevenlabs"
-                return out
+                return out, False
         if time.time() >= self._edge_down_until:
             from core.live_voice import TooLong
 
@@ -331,9 +437,9 @@ class Speaker:
                         if _voice_trouble(e):
                             continue                # that voice; the next may answer
                         break                       # the connection itself: hung, refused
-                    out.write_bytes(audio)
+                    out, coloured = self._save_clip(audio, out)
                     self._made_it(voice, failed, "live")
-                    return out
+                    return out, coloured
                 if failed and not too_long:
                     self._live_failed(failed[-1][1])
             # One connection per sentence: the voices the open connection
@@ -348,8 +454,17 @@ class Speaker:
                         continue
                     break                           # refused or unreachable: no voice will do
                 self._made_it(voice, failed, "edge")
-                return out
+                return out, False
             self._nothing_made(failed)
+        if (self.kokoro is not None and self.kokoro.ready
+                and self.language_of(text) == "english"):
+            try:
+                out = self.kokoro.to_file(text, base.with_suffix(".wav"), self.fx)
+                self.last_route = "kokoro"
+                return out, True
+            except Exception as e:
+                self.warn(f"the offline voice (Kokoro) failed ({type(e).__name__}: {e}); "
+                          f"using this computer's voice", key="kokoro")
         if os.name == "nt":
             out = base.with_suffix(".wav")
             try:
@@ -359,8 +474,24 @@ class Speaker:
                 raise NoSystemVoice(f"Microsoft's voices didn't answer, and {e}; "
                                     f"the reply is on screen") from e
             self.last_route = "system"
-            return out
+            return out, False
         raise RuntimeError("the online voice is unavailable")
+
+    def _save_clip(self, audio: bytes, out: Path) -> tuple[Path, bool]:
+        """Microsoft's MP3 bytes to a file to play: with the AI colour on,
+        coloured straight from memory into a WAV (no MP3 written and read
+        back, ~20 ms a sentence here), else the MP3 as it came. Returns the
+        file and whether it's coloured."""
+        if self.fx > 0:
+            try:
+                from core import voice_fx
+
+                return voice_fx.colour_bytes(audio, out.with_suffix(".wav"), self.fx), True
+            except Exception as e:
+                self.warn(f"the AI colour failed ({type(e).__name__}: {e}); plain voice",
+                          key="fx")
+        out.write_bytes(audio)
+        return out, False
 
     def _made_it(self, voice: str, failed: list, route: str) -> None:
         """`voice` made the sentence over `route`; the voices that failed
@@ -567,9 +698,9 @@ class Speaker:
             key = (str(audio), audio.stat().st_mtime)
             samples = self._decoded.get(key)
             if samples is None:
-                from faster_whisper.audio import decode_audio
+                from core import voice_fx       # PyAV directly: no gc.collect()
 
-                samples = decode_audio(str(audio), sampling_rate=16000)
+                samples = voice_fx.decode(audio, 16000)
                 if len(self._decoded) > 16:
                     self._decoded.clear()
                 self._decoded[key] = samples

@@ -14,12 +14,17 @@ user:
   address_sometimes_devanagari: "बॉस"
   address_sometimes_share: 0.2
   # Your birthday as "MM-DD" (e.g. "03-21"), for a birthday greeting. Blank = none.
-  birthday: ""
+  birthday: "21-02-1996"
   timezone: "Asia/Kolkata"
   # Your city, e.g. "Mumbai, India". Used for "what's the weather" when you
   # don't name a place. Blank = detected from your internet connection,
   # which on a company VPN may be the VPN's city rather than yours.
   location: "Pune, Maharashtra, India"
+  # Places you go often (home town, family, work). Speech recognition is told
+  # to expect them, and route planning takes a small or unknown place that
+  # sounds like one of them as that place ("Kune" -> Pune, "Nakura" ->
+  # Nagpur). The city in location counts already. Keep it short.
+  places: ["Nagpur"]
 
 # Greetings that fit the moment (core/greeting.py): a line at start-up, and
 # the first reply of the day, after a long gap, on your birthday or late at
@@ -117,6 +122,11 @@ voice:
   # copying anyone. 0 = off, 0.6 = light (chosen by ear 10 Dec 2026), 1 =
   # full. Costs ~10-20 ms on a reply's first sentence.
   ai_filter: 0.6
+  # The pause after each sentence. Microsoft's clips end in ~0.85 s of
+  # silence (and start with ~0.23 s, now cut to 0.05): dead air between
+  # sentences, and JARVIS can't hear you while a clip plays, so a quick
+  # "yes" was lost. Applies with ai_filter above 0.
+  sentence_gap_seconds: 0.3
   # When none of Microsoft's voices answer: "kokoro" (Kokoro-82M on this
   # laptop: a natural British voice, English only, ~2 s a sentence, ~400 MB
   # of memory, loaded this many seconds after start-up; files in
@@ -280,6 +290,48 @@ documents:
   # the title of drafted documents. A model wrote every number in them.
   draft_note: true
 
+ui:
+  # Screens JARVIS builds (build_ui, show_visual, route maps). Each opens in
+  # its own window; asking for a change reloads that window.
+  # Size in Windows' logical pixels: at 150% scaling 1100x720 fills
+  # 1650x1080 of the screen. maximized: true opens them full-screen instead.
+  window_width: 1100
+  window_height: 720
+  maximized: false
+  # "Detailed" builds are written by assistant.reasoning_models (then the
+  # everyday models, if those are all busy) in the background.
+  max_tokens: 32768
+  designer_timeout_seconds: 300
+  # A hidden window is warmed this long after start-up for the next page:
+  # the first window in a session otherwise takes ~6 s to appear.
+  prewarm_after_seconds: 25
+
+maps:
+  # Routes (plan_route) come from Valhalla's free server: its motorbike mode
+  # keeps off roads that ban two-wheelers (Indian expressways). OSRM is the
+  # backup, for car roads only.
+  router: "https://valhalla1.openstreetmap.de"
+  router_backup: "https://router.project-osrm.org"
+  # Places along a route: "osm" (OpenStreetMap: free, no key, but it misses
+  # many Indian petrol pumps and dhabas) or "google" (Google's Places API:
+  # the most complete; needs GOOGLE_MAPS_API_KEY in .env and a Google Cloud
+  # billing account).
+  places: "osm"
+  # OpenStreetMap's place servers, tried in order (they're slow and often
+  # busy from this network: 14-36 s per stretch of road).
+  overpass_servers:
+    - "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
+    - "https://overpass-api.de/api/interpreter"
+    - "https://overpass.private.coffee/api/interpreter"
+  piece_km: 60                # places are fetched one stretch of road at a time
+  piece_timeout_seconds: 180
+  # A day's travel when a trip is split into days, in km.
+  day_km:
+    motorbike: 350
+    scooter: 250
+    car: 600
+    bicycle: 90
+
 web:
   # Search services, tried in order. tavily, brave and serper need a key in
   # .env (TAVILY_API_KEY, BRAVE_API_KEY, SERPER_API_KEY) and are skipped
@@ -295,6 +347,9 @@ safety:
     - "run_shell"
     - "run_python"
     - "claude_edit_project"
+    - "send_email"             # Google (once signed in): goes out under your name
+    - "delete_calendar_event"
+    - "drive_upload"
   # Folders JARVIS is allowed to read/write. "~" means your home folder —
   # this grants your whole user account (Desktop, Documents, Downloads,
   # OneDrive, projects, everywhere under C:\Users\<you>), but not Windows,
@@ -317,7 +372,10 @@ skills:
   documents: true         # Word documents: create, add to, read
   data_science: true      # inspect, chart and model your CSV/Excel files
   visuals: true           # show_visual — 3D models, charts, generated UIs
+  ui_builder: true        # build_ui — dashboards, HUDs, app screens (detailed / advanced)
+  maps: true              # plan_route — real routes and the places along them
+  google_links: true      # open_google — Gmail draft, Calendar event, Maps, YouTube... (no sign-in)
   imagery: true           # generate_image — needs API billing enabled
   claude_code: true       # hand big builds to Claude Code (your Pro plan)
   smart_home: false      # flip to true once Home Assistant is set up
-  google: false          # flip to true once you've done the Google OAuth step
+  google: true          # flip to true once you've done the Google OAuth step

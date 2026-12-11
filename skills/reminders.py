@@ -53,7 +53,9 @@ def register(reg) -> None:
                     f"as 'Asia/Tokyo' or 'America/New_York'.")
 
     reg.add("set_reminder", "Set a reminder or timer. JARVIS will speak it aloud "
-            "when it's due, even mid-conversation.",
+            "when it's due, even mid-conversation. Not a Google Calendar notification: "
+            "for an event's reminder ('remind me 15 minutes before the meeting' about an "
+            "event in the calendar) use reminder_minutes on update_calendar_event.",
             obj({"text": s("Just the thing to remember, e.g. 'stretch' or 'call "
                            "the bank'. It's spoken as 'Reminder, <how you "
                            "address them>: <text>', so no greeting or name."),

@@ -344,6 +344,8 @@ class Endpointer:
         self._quiet = 0.0
         self.confirmed = True        # see prime()
         self._confirm_left = 0.0
+        self.best = 0.0              # the highest score of any block (for logs)
+        self.hits = 0                # blocks that counted as speech
 
     @property
     def quiet(self) -> float:
@@ -353,7 +355,9 @@ class Endpointer:
     def feed(self, block: np.ndarray) -> bool:
         """Take one block; True means stop recording now."""
         level = self.keep_level if self.started and self.confirmed else self.start_level
-        speech = float(self.is_speech(block)) >= level
+        score = float(self.is_speech(block))
+        speech = score >= level
+        self.best, self.hits = max(self.best, score), self.hits + speech
         self.elapsed += self.block_seconds
         if not self.confirmed:
             # primed by an interruption: real speech must follow soon
@@ -587,8 +591,11 @@ class Ears:
         self.beam_size = int(cfg.get("voice.beam_size", 5))
         self.threads = int(cfg.get("voice.whisper_threads", 0) or 0)
         self.hint = str(cfg.get("voice.speech_hint", "") or "").strip()
-        vocab = [cfg.assistant_name, *(cfg.get("voice.vocabulary", []) or [])]
-        self.hotwords = ", ".join(dict.fromkeys(str(v) for v in vocab if v))
+        # The user's own places too: "Pune" came back "Kune", "Nagpur" "Nakura" (11 Dec).
+        city = str(cfg.get("user.location", "") or "").split(",")[0].strip()
+        vocab = [cfg.assistant_name, *(cfg.get("voice.vocabulary", []) or []),
+                 city, *(cfg.get("user.places", []) or [])]
+        self.hotwords = ", ".join(dict.fromkeys(str(v).strip() for v in vocab if v and str(v).strip()))
 
         self.mic = mic or Mic(speaker)
         # Called when the user starts speaking, and when they pause (probably
@@ -616,6 +623,7 @@ class Ears:
         # didn't confirm) must say to stop JARVIS; jarvis.py widens it to
         # yes/no while it asks a question.
         self.word_accept = is_stop_word
+        self.word_log: deque = deque(maxlen=20)   # (time, text, sure, accepted) per word check
         self.cut_in_confirm = float(cfg.get("voice.cut_in_confirm_seconds", 0.7))
         self.guard = None
         if cfg.get("voice.barge_in", True):
@@ -723,6 +731,9 @@ class Ears:
                     accepted = bool(self.word_accept(text))
                 except Exception:
                     accepted = False
+            log = getattr(self, "word_log", None)
+            if log is not None:
+                log.append((time.time(), text, sure, accepted))
             if guard is not None:
                 guard.word_checked(text, accepted)
 
@@ -900,8 +911,13 @@ class Ears:
             return ""
         return text
 
-    def listen(self, lead_in: np.ndarray | None = None, since: float | None = None) -> str:
+    def listen(self, lead_in: np.ndarray | None = None, since: float | None = None,
+               give_up=None) -> str:
         """Record one utterance and return the text ('' if nothing was said).
+
+        `give_up()`, checked while nobody has started talking, ends listening
+        at once with '' (a yes/no question: the echo guard's word check
+        caught a short "Yes." that Silero never called speech).
 
         With `lead_in` (the user cut in: EchoGuard.capture()'s audio from
         just before they started) the recording is already under way: it
@@ -944,13 +960,17 @@ class Ears:
         # Wall-clock backstop in case the device stops delivering audio.
         deadline = time.perf_counter() + self.max_listen + 3
         source = self.mic.listening(since=since) if cut_in else self.mic.listening(PREROLL_SECONDS)
+        echo_blocks = 0
         with source as blocks:
             while time.perf_counter() < deadline:
+                if give_up is not None and not ep.started and give_up():
+                    break
                 try:
                     at, block, echo = blocks.get(timeout=0.5)
                 except queue.Empty:
                     continue
                 if echo and not cut_in:
+                    echo_blocks += 1
                     continue
                 before, was_started = ep.last_speech, ep.started
                 stop = ep.feed(block)
@@ -978,7 +998,10 @@ class Ears:
 
         audio = ep.audio()
         if audio is None or len(audio) < SAMPLE_RATE * 0.3:
-            self.last_timing = {"confirmed": ep.confirmed}
+            # What it did hear, for data/confirmations.log when an answer is lost.
+            self.last_timing = {"confirmed": ep.confirmed, "best": round(ep.best, 2),
+                                "speech_blocks": ep.hits, "echo_blocks": echo_blocks,
+                                "started": ep.started}
             return ""
         text = guess.result() if guess is not None and guess.key == ep.last_speech else None
         guessed = text is not None

@@ -18,6 +18,9 @@ SKILL_MODULES = {
     "documents": "skills.documents",
     "data_science": "skills.data_science",
     "visuals": "skills.visuals",
+    "ui_builder": "skills.ui_builder",
+    "maps": "skills.maps",
+    "google_links": "skills.google_links",
     "imagery": "skills.imagery",
     "claude_code": "skills.claude_code",
     "smart_home": "skills.smart_home",
@@ -52,14 +55,23 @@ class Registry:
         # cancelled() turns True when the user cuts in.
         self.speak = lambda _text: False
         self.cancelled = lambda: False
+        # The user's own words this turn, for rules a tool enforces itself
+        # (build_ui's advanced level only when they asked for more).
+        self.user_text = ""
 
     # ------------------------------------------------------------------
-    def add(self, name: str, description: str, schema: dict, handler) -> None:
+    def add(self, name: str, description: str, schema: dict, handler, precheck=None) -> None:
+        """`precheck(**args)`, for a tool the user is asked about first
+        (safety.confirm_before), runs before the question: a string is the
+        result at once (nothing found, so nothing to ask); a dict is added to
+        the arguments the question and the handler get (the exact item, and
+        `about`, which the question reads out)."""
         self._tools[name] = {
             "name": name,
             "description": description.strip(),
             "input_schema": schema,
             "handler": handler,
+            "precheck": precheck,
         }
 
     def get(self, name: str) -> dict | None:

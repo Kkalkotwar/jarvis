@@ -237,6 +237,9 @@ class Jarvis:
         # talking over JARVIS or into the open microphone.
         self._turn_lock = threading.Lock()
         self._approved: set[str] = set()    # "yes for everything" this session (confirm)
+        # Set once the start-up greeting is said: a build that finished while
+        # JARVIS was off is announced after it, not over it.
+        self._greeted = threading.Event()
 
     # ------------------------------------------------------------------
     def say(self, text: str) -> None:
@@ -362,12 +365,14 @@ class Jarvis:
         self.ears.word_accept = lambda t: parse_yes_no(t) is not None or is_stop_word(t)
         try:
             for attempt in range(2):
+                self._answer_since = time.time()     # word checks over the question count too
                 self.say(f"That will {action}. Shall I go ahead?" if attempt == 0
                          else "Sorry, was that a yes or a no?")
                 self.hud.listening("yes or no?")
-                reply = self._listen_next()          # a yes said over the question counts
+                reply = self._listen_for_answer()    # a yes said over the question counts
                 print(f"  [you] {reply}")
                 answer = parse_yes_no(reply)
+                self._log_answer(action, reply, answer)
                 if answer is not None:
                     if answer:
                         self._maybe_stop_asking(tool_name, reply)
@@ -379,6 +384,71 @@ class Jarvis:
             self.hud.resume()
             if accept is not None:
                 self.ears.word_accept = accept
+
+    def _listen_for_answer(self) -> str:
+        """The answer to a yes/no question. 11 Dec: a spoken yes to deleting
+        a calendar event was missed twice and counted as no. A quick answer
+        is easy to lose: listen() ignores the mic while JARVIS's clip plays
+        (its silent end included) and 0.25 s after, and Silero passes over
+        some short words. So the echo guard, which knows what was playing
+        rather than guessing, stays armed while listening: speech it
+        confirms is listened to from where it began (as after a cut-in), and
+        a short loud sound gets its word check (Whisper; word_accept takes
+        yes/no here). Its barge-in must not pause the reply still to come."""
+        lead = self._take_lead_in()
+        if lead.get("heard"):
+            return lead["heard"]
+        guard = self._arm_guard()
+        if guard is None:
+            return self.ears.listen(**lead) or ""
+        on_barge, guard.on_barge = guard.on_barge, None
+        guard.quiet_words = True
+        try:
+            text = self.ears.listen(**lead, give_up=lambda: guard.heard is not None
+                                    or guard.barged.is_set()) or ""
+            if text:
+                return text
+            if guard.heard:
+                print(f"  [word check] {guard.heard}")
+                return guard.heard
+            if guard.barged.is_set():       # speech listen() didn't take: from its start
+                audio, since = guard.capture()
+                guard.disarm()
+                return self.ears.listen(lead_in=audio, since=since) or ""
+            return ""
+        finally:
+            guard.quiet_words = False
+            guard.on_barge = on_barge
+            guard.disarm()
+
+    def _log_answer(self, action: str, reply: str, answer) -> None:
+        """Every answer to a confirmation, in data/confirmations.log: what was
+        heard and how it was read, so a yes taken as a no can be traced."""
+        read = "unclear" if answer is None else ("yes" if answer else "no")
+        note = self._unheard_note() if not reply else ""
+        try:
+            with open(self.cfg.data_dir / "confirmations.log", "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{action}\t"
+                        f"heard: {reply!r}\t{read}" + (f"\t{note}" if note else "") + "\n")
+        except Exception:
+            pass
+
+    def _unheard_note(self) -> str:
+        """For an answer that came back empty (11 Dec: two of thirteen, each
+        followed by "I said yes."): what listen() saw (Silero's best score,
+        blocks taken as speech, blocks skipped as JARVIS's own echo) and the
+        word checks since the question, with what Whisper made of them."""
+        parts = []
+        timing = getattr(self.ears, "last_timing", None) or {}
+        if "best" in timing:
+            parts.append(f"listen: best {timing['best']}, {timing.get('speech_blocks', 0)} speech "
+                         f"blocks, {timing.get('echo_blocks', 0)} echo blocks skipped")
+        since = getattr(self, "_answer_since", 0.0)
+        checks = [c for c in list(getattr(self.ears, "word_log", None) or []) if c[0] >= since]
+        parts.append("word checks: " + (", ".join(
+            f"{text!r} {'sure' if sure else 'unsure'}{' accepted' if ok else ''}"
+            for _t, text, sure, ok in checks) or "none"))
+        return "; ".join(parts)
 
     def _maybe_stop_asking(self, tool_name: str, reply: str) -> None:
         if not wants_no_more_questions(reply):
@@ -698,10 +768,13 @@ class Jarvis:
         78 s without knowing, because the note only came with the
         announcement, after that turn."""
         from skills import claude_code
+        greeted = getattr(self, "_greeted", None)
         while self.running:
             try:
                 for job in claude_code.pop_finished():
                     self.brain.add_note(self._job_note(job))
+                    if greeted is not None:
+                        greeted.wait(60)        # after the start-up greeting
                     with self._turn_lock:
                         self.announce_job(job, noted=True)
             except Exception as e:
@@ -711,14 +784,21 @@ class Jarvis:
     @staticmethod
     def _job_note(job: dict) -> str:
         from skills import claude_code
+        what = (f"The advanced build #{job['id']} '{job['name']}' (Claude Code underneath; "
+                f"to the user it's the advanced build, never Claude)"
+                if job.get("advanced") else f"Claude job #{job['id']} '{job['name']}'")
+        when = " while JARVIS was switched off" if job.get("while_off") else ""
         if job["status"] != "done":
-            return f"Claude job #{job['id']} '{job['name']}' failed: {job['result']}"
+            return f"{what} didn't finish{when}: {job['result']}"
         page = claude_code.page_of(job)
-        return (f"Claude job #{job['id']} '{job['name']}' finished. Claude's summary: "
+        return (f"{what} finished{when}. Its summary: "
                 f"{job['result']} Its files are in {job['workdir']}."
                 + (f" Its page is {page}; show_claude_job puts it on screen." if page else ""))
 
     def announce_job(self, job: dict, noted: bool = False) -> None:
+        """A finished build, spoken between turns. Advanced UI builds are
+        never called Claude (the user's wish, 10 Dec): to them it's JARVIS's
+        advanced build."""
         name = job["name"].replace("-", " ")
         addr = self.cfg.address()
         if not noted:
@@ -728,12 +808,29 @@ class Jarvis:
                 from skills.claude_code import show_claude_job
                 shown = show_claude_job(str(job["id"]))
                 if shown.startswith("On screen now"):
-                    self.brain.add_note(f"Claude's '{job['name']}' page is open on screen now.")
+                    self.brain.add_note(f"The '{job['name']}' page is open on screen now.")
                 else:
                     print(f"  [claude] couldn't open the visual: {shown}")
-            self.say(f"{addr}, Claude has finished the {name}. {job['result']}")
+            if job.get("while_off"):
+                self.say(f"{addr}, the {name} build finished while I was offline. {job['result']}")
+            elif job.get("advanced"):
+                self.say(f"{addr}, the advanced build of the {name} is ready. {job['result']}")
+            else:
+                self.say(f"{addr}, Claude has finished the {name}. {job['result']}")
         else:
-            self.say(f"{addr}, the {name} job didn't work out. {job['result']}")
+            self.say(f"{addr}, the {name} build didn't work out. {job['result']}")
+
+    def _builds_still_running(self) -> str:
+        """Said before powering down: a build carries on without JARVIS and
+        is picked up at the next start (claude_code.recover)."""
+        if "claude_code" not in self.registry.loaded:
+            return ""
+        from skills import claude_code
+        busy = claude_code.running_jobs()
+        if not busy:
+            return ""
+        name = busy[0]["name"].replace("-", " ")
+        return f" The {name} build is still going; I'll have it for you when I'm back."
 
     def background_watcher(self) -> None:
         """Background thread — announces work that finished after the turn
@@ -762,7 +859,8 @@ class Jarvis:
             return "continue"
         intent = exit_intent(text, self.cfg.assistant_name)
         if intent == "quit" or (intent == "end" and self.text_mode):
-            self.say(f"Powering down. Do call if you need me, {self.cfg.address()}.")
+            self.say(f"Powering down. Do call if you need me, {self.cfg.address()}."
+                     + self._builds_still_running())
             return "quit"
         if intent == "end":
             self.say(f"Standing by, {self.cfg.address()}.")
@@ -801,8 +899,12 @@ class Jarvis:
         except Exception:
             return f"Systems online, {self.cfg.address_as}."
 
-    def run_text(self) -> None:
+    def _greet(self) -> None:
         self.say(self._startup_greeting())
+        self._greeted.set()
+
+    def run_text(self) -> None:
+        self._greet()
         while self.running:
             try:
                 text = input("  you > ").strip()
@@ -829,7 +931,7 @@ class Jarvis:
             if follow_up and mode == "openwakeword" else ""
         print(f"\n  Listening. To get my attention, {hint}.{tail}  (Ctrl-C to quit)\n")
 
-        self.say(self._startup_greeting())
+        self._greet()
         standing_by ={"openwakeword": "say 'Hey Jarvis'", "push": "press ENTER"}.get(mode, "")
 
         while self.running:
@@ -881,7 +983,15 @@ class Jarvis:
         self.hud.start()            # its own thread: never holds up start-up
         threading.Thread(target=self.reminder_watcher, daemon=True).start()
         threading.Thread(target=self.background_watcher, daemon=True).start()
+        if "visuals" in self.registry.loaded:
+            from skills import visuals
+            visuals.prewarm(float(self.cfg.get("ui.prewarm_after_seconds", 25)))
+        if "google" in self.registry.loaded:
+            from skills import google_services
+            google_services.prewarm(float(self.cfg.get("google.prewarm_after_seconds", 15)))
         if "claude_code" in self.registry.loaded:
+            from skills import claude_code
+            claude_code.recover()    # builds that ran on, or finished, while JARVIS was off
             threading.Thread(target=self.claude_job_watcher, daemon=True).start()
         try:
             if self.text_mode:
@@ -1306,6 +1416,68 @@ def _check_claude_code(cfg: Config) -> None:
             pass
 
 
+def _check_screens_and_google(cfg: Config) -> None:
+    """Phase 7: the UI kit and its libraries, the map services, and the
+    Google sign-in. All optional: notes, not MISSING."""
+    import hashlib
+
+    from skills import visuals
+    expected = {  # ui/vendor/README.md: downloaded 10 Dec 2026, two CDNs agreeing
+        "vendor/three.min.js": "9274bbcec8d96168", "vendor/OrbitControls.js": "02bb4ade710f3e60",
+        "vendor/leaflet.js": "db49d009c841f5ca", "vendor/leaflet.css": "a783710282418482",
+        "vendor/chart.umd.js": "74401d738dd3e03e"}
+    bad = []
+    for rel, digest in expected.items():
+        p = visuals.UI_DIR / rel
+        if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest()[:16] != digest:
+            bad.append(rel)
+    kit = all((visuals.UI_DIR / k).is_file() for k in ("kit/jarvis-kit.js", "kit/jarvis-kit.css"))
+    if kit and not bad:
+        print("    ok    UI kit and its libraries (three.js r128, Leaflet 1.9.4, Chart.js 4.4.1)")
+    else:
+        print(f"    note  UI kit incomplete or changed: {', '.join(bad) or 'ui/kit missing'} "
+              f"(pages will lack them; see ui/vendor/README.md)")
+
+    if cfg.skill_enabled("maps"):
+        import time as _t
+        from skills import maps
+        try:
+            started = _t.perf_counter()
+            route = maps.road_route([(18.5204, 73.8567), (18.7546, 73.4062)], "motorbike")
+            print(f"    ok    road routes: {route['router']} answering in "
+                  f"{_t.perf_counter() - started:.1f}s"
+                  + (f" ({route['warning'][:70]}...)" if route.get("warning") else ""))
+        except Exception as e:
+            print(f"    note  road routes unavailable right now: {str(e)[:100]}")
+        print(f"    ok    places along routes: {cfg.get('maps.places', 'osm')}"
+              + ("" if cfg.get("maps.places", "osm") != "google" or cfg.secret("GOOGLE_MAPS_API_KEY")
+                 else "  (but GOOGLE_MAPS_API_KEY isn't in .env: OpenStreetMap will be used)"))
+
+    from skills import google_services as g
+    if not g._creds_path().exists():
+        print("    note  Google account: not set up (open_google still opens the apps ready-filled). "
+              "To let JARVIS act in it: README 'Giving JARVIS your Google account'.")
+    elif not g._token_path().exists():
+        print("    note  Google: credentials.json found, not signed in yet -> "
+              "python jarvis.py --google-signin")
+    else:
+        try:
+            g._credentials()
+            state = "on" if cfg.skill_enabled("google") else "off (set skills.google: true)"
+            print(f"    ok    Google account signed in; its tools are {state}")
+            since = g.signed_in_at()
+            if since:
+                due = since + 7 * 86400
+                left = (due - time.time()) / 86400
+                print(f"    note  Google: signed in {time.strftime('%d %b', time.localtime(since))}. "
+                      f"If the app is in Testing (test users), sign in again by "
+                      f"{time.strftime('%d %b', time.localtime(due))}"
+                      + (f" ({left:.0f} days left)" if left >= 1 else " (less than a day left)")
+                      + ": python jarvis.py --google-signin")
+        except Exception as e:
+            print(f"    note  Google: {e}")
+
+
 def preflight() -> None:
     """--setup : tells you exactly what's missing before you try to run."""
     print(BANNER)
@@ -1378,6 +1550,12 @@ def preflight() -> None:
     except Exception as e:
         print(f"    note  couldn't finish the work-tools check: {e}")
 
+    print("\n  Checking screens, maps and Google...")
+    try:
+        _check_screens_and_google(cfg)
+    except Exception as e:
+        print(f"    note  couldn't finish the screens/maps/Google check: {e}")
+
     print("\n  Checking audio devices...")
     try:
         import sounddevice as sd
@@ -1412,10 +1590,16 @@ def main() -> None:
     ap.add_argument("--text", action="store_true", help="type instead of talk")
     ap.add_argument("--setup", action="store_true", help="check the installation")
     ap.add_argument("--say", type=str, default="", help="run one command and exit")
+    ap.add_argument("--google-signin", action="store_true",
+                    help="approve JARVIS's access to your Google account (once)")
     args = ap.parse_args()
 
     if args.setup:
         preflight()
+        return
+    if args.google_signin:
+        from skills import google_services
+        print(google_services.sign_in())
         return
 
     def _run() -> None:

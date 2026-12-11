@@ -12,7 +12,7 @@ import re
 import threading
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from google.genai import types
 
@@ -38,14 +38,29 @@ def _ignore(_text: str) -> None:
 # once with a PERSONA rule against exactly that); the document only started
 # on the user's next sentence. When such a reply comes with no tool call in
 # the whole turn, the model gets one quiet chance to act (see _think).
+# 10 Dec (Phase 7 replay): with no tool called, "I am spinning up an
+# advanced, sci-fi HUD interface for you right now" and "Upgrading this
+# immediately to full operational telemetry" both slipped past the verbs
+# below, so the screen-building verbs and the "Doing X ... now" form joined.
+_DOING = (r"creating|drafting|writing|preparing|generating|building|making|adding|updating|"
+          r"working on|starting|having|spinning up|putting together|setting up|bringing up|"
+          r"pulling up|rendering|designing|redesigning|rebuilding|mapping|plotting|upgrading|"
+          r"engineering|assembling|compiling|launching|dispatching|deploying|constructing|"
+          r"sending|opening|loading")
 _CLAIMS = re.compile(
     r"\b(i'?m on it|i am on it|"
     r"i'?ll (have|get|create|draft|prepare|make|write|build|generate|put|add|update|"
-    r"start|set up|send|run|open|save|insert)\b|"
-    r"i (have|'ve) (created|drafted|written|added|updated|generated|saved|inserted|"
-    r"replaced|started|made|built|opened|sent)\b|"
-    r"i(?:'m| am) (creating|drafting|writing|preparing|generating|building|making|adding|"
-    r"updating|working on|starting|having)\b|"
+    r"start|set up|send|run|open|save|insert|render|map|design|upgrade|bring up|pull up)\b|"
+    r"i(?: have|'ve) (created|drafted|written|added|updated|generated|saved|inserted|"
+    r"replaced|started|made|built|opened|sent|rendered|designed|redesigned|rebuilt|mapped|"
+    r"plotted|upgraded|engineered|assembled|launched|dispatched|deployed|brought up|"
+    r"pulled up|put together|set up)\b|"
+    r"i(?:'m| am) (" + _DOING + r")\b|"
+    r"(?:^|[.!?]\s+)(?:" + _DOING + r")\b[^.!?]{0,140}\b(?:now|immediately|right away)\b|"
+    # Any "I am <doing> ... now" ("I am initiating the interface build now"),
+    # but not JARVIS's ordinary states.
+    r"i(?:'m| am) (?!standing|waiting|listening|keeping|happy|glad|afraid|sorry|looking forward)"
+    r"\w+ing\b[^.!?]{0,140}\b(?:now|right away|immediately|shortly)\b|"
     r"having [^.]{0,120}\b(drafted|created|prepared|written|built|generated)\b|"
     r"(is|are) (being )?(drafted|created|generated|prepared|written|built) "
     r"(now|for you|in the background)|"
@@ -60,11 +75,16 @@ CLAIM_CHECK = ("[JARVIS check: your reply says you're doing or have done somethi
 # changed nothing, whatever its reply says: on 8 Dec JARVIS called read_file,
 # then said "I have updated the visual display... You can see this new
 # interface on your screen now", and the user found nothing new.
+# 11 Dec: get_calendar_events, then "I've updated it directly now so your
+# alert will arrive fifteen minutes before", and nothing had changed: the
+# Google reading tools belong here too.
 READ_ONLY_TOOLS = frozenset({
     "read_file", "list_files", "find_files", "read_document", "read_visual", "list_visuals",
     "check_claude_jobs", "web_search", "read_webpage", "get_news", "get_weather",
     "search_papers", "define_word", "recall", "search_past_conversations", "list_reminders",
     "system_status", "current_time", "calculate", "inspect_data", "look_at_screen",
+    "get_calendar_events", "get_emails", "read_email", "list_tasks", "drive_search",
+    "drive_read", "read_google_sheet", "claude_usage",
 })
 READ_ONLY_CHECK = ("[JARVIS check: your reply says you've done or are doing something, but "
                    "the only tools called this turn ({tools}) just read or look things up, "
@@ -142,6 +162,8 @@ question. Never answer the garbled words literally or joke about them.
 Current context:
 - Local time: {now} (current to the minute; answer time and date questions \
 from this)
+- The next seven days: {week}. Take dates for weekdays from this list, \
+never by counting.
 - Platform: {os} ({release})
 - {user}'s folders: home {home}, Desktop {desktop}, Documents {documents}, \
 Downloads {downloads}. Use these exact paths for files; never guess a folder \
@@ -224,6 +246,10 @@ class Brain:
             os=platform.system(),
             release=platform.release(),
             now=datetime.now().strftime("%A %d %B %Y, %I:%M %p"),
+            # 11 Dec: "a meeting on Saturday" (Friday the 11th) went in on
+            # Sunday the 13th: the model counted wrong from the date alone.
+            week=", ".join(f"{d:%A} {d:%Y-%m-%d}" for d in
+                           (datetime.now() + timedelta(days=i) for i in range(1, 8))),
             home=folders["home"], desktop=folders["desktop"],
             documents=folders["documents"], downloads=folders["downloads"],
             location=(self.cfg.get("user.location") or
@@ -304,6 +330,21 @@ class Brain:
         # test) must not run gated tools unasked. On 2 Dec 2026 a live test
         # with confirm_fn=None let run_python edit a real Word document.
         if self.cfg.needs_confirmation(name):
+            # Look first (Registry precheck): nothing to delete, nothing to
+            # ask; otherwise the question names exactly what will go.
+            check = tool.get("precheck")
+            if check is not None:
+                try:
+                    found = check(**args)
+                except TypeError as e:
+                    return f"ERROR: wrong arguments for {name}: {e}"
+                except Exception:
+                    found = None
+                if isinstance(found, str):
+                    return found
+                if isinstance(found, dict):
+                    args = {**args, **found}
+            self._asked = (name, dict(args))
             if self.confirm_fn is None or not self.confirm_fn(name, dict(args)):
                 return DECLINED
 
@@ -424,6 +465,7 @@ class Brain:
             return True
         self.registry.speak = tool_speaks
         self.registry.cancelled = self._cancel.is_set
+        self.registry.user_text = user_text
 
         with self._notes_lock:
             notes, self._notes = self._notes, []
@@ -547,7 +589,8 @@ class Brain:
                         except Exception as e:  # a display problem must not break the turn
                             print(f"   [hud] {e}")
                     if out == DECLINED:
-                        declined = (name, args)
+                        asked = getattr(self, "_asked", None)
+                        declined = asked if asked and asked[0] == name else (name, args)
                 self.messages.append({"role": "tool", "tool_name": name, "content": out})
             if declined:
                 # A "no" ends the request, and JARVIS says what didn't happen

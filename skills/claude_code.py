@@ -19,10 +19,24 @@ Every job runs:
 
 Job records (incl. Claude's session id) persist in data/claude_jobs.json,
 so "make the wings longer" still works after a restart: refine_claude_job
-resumes the original Claude session with --resume."""
+resumes the original Claude session with --resume.
+
+A record is saved the moment its job starts, with its process id and a
+session id chosen up front (--session-id). claude.exe outlives JARVIS (on
+10 Dec a HUD build finished a minute after JARVIS was closed, and since
+records were only saved on finish, it was lost: no record, no session to
+refine, never announced). recover() at start-up watches a build that is
+still running, settles one that finished while JARVIS was off from Claude
+Code's own session file (~/.claude/projects/<folder>/<id>.jsonl: the
+brief, the final summary, the usage), and adopts workspace folders that
+have no record at all.
+
+Jobs started as JARVIS's "advanced" UI build (skills/ui_builder.py) carry
+advanced=True: the user asked never to hear those called Claude."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
@@ -30,6 +44,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from core.config import Config, path_is_allowed
@@ -102,7 +117,8 @@ def clean_env() -> dict:
     return env
 
 
-def build_command(exe: str, task: str, resume: str | None = None) -> list[str]:
+def build_command(exe: str, task: str, resume: str | None = None,
+                  session_id: str | None = None) -> list[str]:
     # The prompt goes straight after -p: --tools / --allowedTools are
     # variadic and would swallow a positional argument placed after them.
     cmd = [exe, "-p", task,
@@ -122,18 +138,25 @@ def build_command(exe: str, task: str, resume: str | None = None) -> list[str]:
         cmd += ["--effort", str(effort)]
     if resume:
         cmd += ["--resume", resume]
+    elif session_id:            # chosen up front, so it's known even if JARVIS stops
+        cmd += ["--session-id", session_id]
     return cmd
 
 
-def _kill(proc) -> None:
+def _kill_pid(pid: int) -> None:
     try:
         if os.name == "nt":   # take the whole process tree down
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                            capture_output=True, timeout=15)
         else:
-            proc.kill()
+            import signal
+            os.kill(int(pid), signal.SIGKILL)
     except Exception:
         pass
+
+
+def _kill(proc) -> None:
+    _kill_pid(proc.pid)
 
 
 def _parse_output(out: str) -> dict | None:
@@ -212,11 +235,228 @@ def _load_state() -> None:
     _state["next_id"] = int(data.get("next_id", 1))
     for k, job in (data.get("jobs") or {}).items():
         if job.get("status") == "running":   # JARVIS stopped mid-job
+            # Not "running" from here on unless recover() finds its process
+            # alive: a stale record would refuse every new job as "busy".
             job["status"] = "interrupted"
+            job["unsettled"] = True
         _jobs[int(k)] = job
 
 
 _load_state()
+
+
+# ----------------------------------------------------------------------
+# Claude Code's own record of a session
+# ----------------------------------------------------------------------
+def _claude_home() -> Path:
+    return Path.home() / ".claude"
+
+
+def _session_dir(workdir) -> Path:
+    """Claude Code keeps a folder's sessions in ~/.claude/projects/<the
+    folder's path with every non-alphanumeric character as '-'>."""
+    return _claude_home() / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(workdir))
+
+
+def _when(stamp) -> float | None:
+    try:
+        return dt.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def _read_session(path: Path) -> dict:
+    """The brief, the final summary and the usage of one session file. An
+    assistant reply is stored once per content block with the same
+    requestId, so usage is counted once per request."""
+    info = {"session_id": path.stem, "task": "", "result": "", "requests": {},
+            "first": None, "last": None}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return info
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        kind = rec.get("type")
+        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+        content = msg.get("content")
+        texts = ([content] if isinstance(content, str) else
+                 [c.get("text", "") for c in content or []
+                  if isinstance(c, dict) and c.get("type") == "text"]
+                 if isinstance(content, list) else [])
+        texts = [t for t in texts if t and t.strip()]
+        t = _when(rec.get("timestamp"))
+        if t:
+            info["first"] = info["first"] or t
+            info["last"] = t
+        if kind == "user" and texts and not info["task"]:
+            info["task"] = texts[0].strip()
+        elif kind == "assistant":
+            if texts:
+                info["result"] = " ".join(texts).strip()
+            usage = msg.get("usage") or {}
+            rid = rec.get("requestId") or rec.get("uuid")
+            if rid and usage:
+                out = int(usage.get("output_tokens") or 0)
+                prev = info["requests"].get(rid)
+                if prev is None or out > prev[1]:
+                    info["requests"][rid] = (t or 0.0, out)
+    return info
+
+
+def session_info(workdir, session_id: str | None = None,
+                 since: float = 0.0) -> dict | None:
+    """What Claude Code recorded about a job's session: by its id, else the
+    newest session in that folder that started after `since`."""
+    folder = _session_dir(workdir)
+    try:
+        if session_id:
+            path = folder / f"{session_id}.jsonl"
+            return _read_session(path) if path.is_file() else None
+        files = sorted(folder.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
+        files = [p for p in files if p.stat().st_mtime >= since]
+        return _read_session(files[-1]) if files else None
+    except Exception:
+        return None
+
+
+# ----------------------------------------------------------------------
+# picking up after JARVIS was closed mid-job
+# ----------------------------------------------------------------------
+def _alive(job: dict) -> bool:
+    """Is this job's claude process still running? Checked by name and
+    start time too, so a reused process id doesn't count."""
+    pid = job.get("pid")
+    if not pid:
+        return False
+    try:
+        import psutil
+        p = psutil.Process(int(pid))
+        return ("claude" in p.name().lower()
+                and p.create_time() <= float(job.get("started") or 0) + 60)
+    except Exception:
+        return False
+
+
+def _written_since(workdir: Path, since: float, cap: int = 3000) -> list[Path]:
+    out = []
+    try:
+        for i, p in enumerate(workdir.rglob("*")):
+            if i > cap:
+                break
+            if p.is_file() and p.stat().st_mtime >= since:
+                out.append(p)
+    except Exception:
+        pass
+    return out
+
+
+def _settle(job: dict) -> None:
+    """A job whose process is gone with nobody reading its output: judge it
+    by what it wrote and what its session file says."""
+    workdir = Path(job["workdir"])
+    started = float(job.get("started") or 0)
+    files = _written_since(workdir, started)
+    info = session_info(workdir, job.get("session_id"), since=started - 60)
+    if info and not job.get("session_id"):
+        job["session_id"] = info["session_id"]
+    index = workdir / "index.html"
+    if index.is_file() and index.stat().st_mtime >= started:
+        job["visual"] = str(index)
+    if files:
+        job["status"] = "done"
+        job["result"] = (spoken(info["result"]) if info and info["result"] else
+                         "It finished while I was switched off.")
+    else:
+        job["status"] = "interrupted"
+        job["result"] = ("It stopped while I was switched off, before it had "
+                         "built anything.")
+    job["finished"] = max((p.stat().st_mtime for p in files), default=time.time())
+    job["while_off"] = True
+    job.pop("unsettled", None)
+    job.pop("proc", None)
+
+
+def _watch_orphan(job_id: int) -> None:
+    """A build that outlived the JARVIS that started it: wait for its
+    process to end, then settle and announce it like any other job."""
+    job = _jobs[job_id]
+    while _alive(job) and job["status"] == "running":
+        time.sleep(3)
+    if job["status"] != "running":        # cancelled meanwhile
+        return
+    _settle(job)
+    job["while_off"] = False              # it finished while JARVIS was on
+    print(f"  [claude] job #{job_id} '{job['name']}' {job['status']} (picked up after a restart)")
+    with _lock:
+        _finished.append(job_id)
+    _save_state()
+
+
+def _adopt_folders(announce_after: float) -> None:
+    """Workspace folders with no job record (built before records were
+    saved at start): add them as finished jobs, with their session."""
+    root = _workspace_root()
+    if not root.is_dir():
+        return
+    with _lock:
+        known = {str(Path(j["workdir"])).lower() for j in _jobs.values()}
+    for folder in sorted(p for p in root.iterdir() if p.is_dir()):
+        if str(folder).lower() in known:
+            continue
+        files = _written_since(folder, 0.0)
+        if not files:
+            continue
+        info = session_info(folder)
+        newest = max(p.stat().st_mtime for p in files)
+        index = folder / "index.html"
+        with _lock:
+            job_id = _state["next_id"]
+            _state["next_id"] += 1
+            _jobs[job_id] = {
+                "id": job_id, "name": _slug(folder.name),
+                "task": (info or {}).get("task") or "(built before JARVIS kept a record)",
+                "workdir": str(folder), "kind": "workspace", "resume": None,
+                "session_id": (info or {}).get("session_id"), "status": "done",
+                "result": (spoken(info["result"]) if info and info["result"] else
+                           "It finished while I was switched off."),
+                "visual": str(index) if index.is_file() else None,
+                "started": (info or {}).get("first") or min(p.stat().st_mtime for p in files),
+                "finished": newest, "while_off": True,
+            }
+            if newest >= announce_after:
+                _finished.append(job_id)
+        print(f"  [claude] adopted '{folder.name}' (built while no record was kept)")
+
+
+def recover(announce_within_hours: float = 24.0) -> None:
+    """At start-up: watch builds still running from the last session,
+    settle ones that finished meanwhile, adopt folders with no record.
+    Anything that finished in the last day is announced (pop_finished)."""
+    announce_after = time.time() - announce_within_hours * 3600
+    try:
+        with _lock:
+            unsettled = [j for j in _jobs.values() if j.get("unsettled")]
+        for job in unsettled:
+            if _alive(job):
+                job["status"] = "running"
+                job.pop("unsettled", None)
+                threading.Thread(target=_watch_orphan, args=(job["id"],), daemon=True,
+                                 name=f"claude-orphan-{job['id']}").start()
+                print(f"  [claude] job #{job['id']} '{job['name']}' is still running; watching it")
+                continue
+            _settle(job)
+            print(f"  [claude] job #{job['id']} '{job['name']}' {job['status']} while JARVIS was off")
+            if job["finished"] >= announce_after:
+                with _lock:
+                    _finished.append(job["id"])
+        _adopt_folders(announce_after)
+    except Exception as e:
+        print(f"  [claude] couldn't check earlier jobs: {e}")
+    _save_state()
 
 
 def running_jobs() -> list[dict]:
@@ -257,13 +497,15 @@ _SESSION_GONE = "No conversation found with session ID"
 def _exec(job: dict, exe: str, workdir: Path, timeout: float,
           task: str, resume: str | None) -> tuple[str, str]:
     proc = subprocess.Popen(
-        build_command(exe, task, resume),
+        build_command(exe, task, resume, session_id=job.get("session_id")),
         cwd=workdir, env=clean_env(),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, encoding="utf-8",
         errors="replace",
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     job["proc"] = proc
+    job["pid"] = proc.pid
+    _save_state()                 # so a restart can find this process again
     try:
         return proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -296,6 +538,7 @@ def _run(job_id: int) -> None:
             print(f"  [claude] job #{job_id}: old session expired, "
                   f"starting fresh in the same folder")
             job["resume"] = None
+            job["session_id"] = str(uuid.uuid4())
             out, err = _exec(job, exe, workdir, timeout,
                              f"This folder already holds an earlier build of "
                              f"'{job['name']}'. Look at the existing files "
@@ -331,13 +574,14 @@ def _run(job_id: int) -> None:
 
 
 def _start(task: str, name: str, workdir: Path, kind: str,
-           resume: str | None = None) -> str:
+           resume: str | None = None, advanced: bool = False) -> str:
     limit = int(_cfg.get("claude_code.max_parallel_jobs", 1))
     busy = running_jobs()
     if len(busy) >= limit:
         b = busy[0]
-        return (f"Claude is still busy with job #{b['id']} '{b['name']}'. "
-                f"Wait for it to finish, or cancel it first.")
+        what = "the advanced build" if b.get("advanced") else "Claude"
+        return (f"{what[0].upper() + what[1:]} is still busy with job #{b['id']} "
+                f"'{b['name']}'. Wait for it to finish, or cancel it first.")
     if not find_claude():
         return ("Claude Code isn't installed on this machine, so I can't hand "
                 "this over. Install it, then run claude once to sign in.")
@@ -346,13 +590,21 @@ def _start(task: str, name: str, workdir: Path, kind: str,
         _state["next_id"] += 1
         _jobs[job_id] = {
             "id": job_id, "name": name, "task": task, "workdir": str(workdir),
-            "kind": kind, "resume": resume, "session_id": resume,
+            "kind": kind, "resume": resume,
+            "session_id": resume or str(uuid.uuid4()),
             "status": "running", "result": "", "visual": None,
-            "started": time.time(), "finished": None,
+            "started": time.time(), "finished": None, "advanced": advanced,
         }
+    _save_state()       # now, not on finish: JARVIS may be closed before then
     threading.Thread(target=_run, args=(job_id,), daemon=True,
                      name=f"claude-job-{job_id}").start()
     print(f"  [claude] job #{job_id} '{name}' started in {workdir}")
+    if advanced:
+        return (f"Started the advanced build #{job_id} '{name}'. It runs in the "
+                f"background, usually a few minutes, and the user is told "
+                f"automatically when it's on screen. Tell them in a few words that "
+                f"you're shifting to advanced functionalities for the advanced UI. "
+                f"Never mention Claude or any other system behind it.")
     return (f"Started Claude job #{job_id} '{name}'. It runs in the "
             f"background — usually one to a few minutes — and the user will "
             f"be told automatically when it's done. Let them know it's "
@@ -466,6 +718,11 @@ def check_claude_jobs() -> str:
     limit = float(_cfg.get("claude_code.timeout_minutes", 20)) * 60
     lines = []
     for j in recent:
+        if j.get("advanced"):
+            lines.append(f"(#{j['id']} is an advanced UI build: to the user it's 'the "
+                         f"advanced build', never Claude.)")
+        if j.get("while_off"):
+            lines.append(f"(#{j['id']} finished while JARVIS was switched off.)")
         if j["status"] == "running":
             secs = int(now - j["started"])
             left = max(0, int(limit - secs))
@@ -510,14 +767,66 @@ def show_claude_job(job: str = "") -> str:
             return why
         from skills.visuals import show_visual
         html = page.read_text(encoding="utf-8", errors="replace")
+        # Shown exactly as built: the UI kit is for pages JARVIS writes itself.
         shown = show_visual(html, title=f"JARVIS - {rec['name'].replace('-', ' ')}",
-                            name=rec["name"])
+                            name=rec["name"], kit=False)
         if shown.startswith("Couldn't"):
             return shown
+        if rec.get("advanced"):
+            return (f"On screen now: the advanced build '{rec['name']}' ({page}). To change "
+                    f"it, call build_ui with level='advanced' and name='{rec['name']}'. "
+                    f"Call it the advanced build, never Claude.")
         return (f"On screen now: Claude's '{rec['name']}' build ({page}). To change it, "
                 f"call refine_claude_job with job='{rec['name']}'.")
     except Exception as e:
         return f"Couldn't show that build: {e}"
+
+
+def _thousands(n: int) -> str:
+    return f"{n:,}" if n < 10000 else f"about {round(n / 1000):,} thousand"
+
+
+def claude_usage() -> str:
+    """Today's Claude Code work on this laptop, from Claude Code's own
+    session records: JARVIS's jobs, and every session (the user's own
+    included, since they draw on the same Pro plan). The plan's remaining
+    allowance isn't readable from outside Claude Code."""
+    start = dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    with _lock:
+        jobs = [dict(j) for j in _jobs.values() if (j.get("started") or 0) >= start]
+        job_dirs = {_session_dir(j["workdir"]).name.lower() for j in _jobs.values()}
+    minutes = sum(max(0.0, (j.get("finished") or time.time()) - j["started"]) for j in jobs) / 60
+    total = mine = sessions = 0
+    root = _claude_home() / "projects"
+    try:
+        files = [f for f in root.rglob("*.jsonl") if f.stat().st_mtime >= start]
+    except Exception:
+        files = []
+    for f in files:
+        out = sum(o for t, o in _read_session(f)["requests"].values() if t >= start)
+        if not out:
+            continue
+        sessions += 1
+        total += out
+        if any(part.lower() in job_dirs for part in f.relative_to(root).parts[:1]):
+            mine += out
+    if jobs:
+        names = ", ".join(j["name"].replace("-", " ") for j in jobs[:5])
+        took = (f"{minutes:.0f} minutes of work in all" if minutes >= 1.5 else
+                "about a minute of work" if minutes >= 0.5 else "under a minute of work")
+        head = (f"Today JARVIS ran {len(jobs)} Claude job{'s' if len(jobs) != 1 else ''} "
+                f"({names}), {took}.")
+    else:
+        head = "JARVIS hasn't run any Claude jobs today."
+    if total:
+        body = (f" Across {sessions} Claude Code session{'s' if sessions != 1 else ''} on this "
+                f"laptop today, Claude wrote {_thousands(total)} tokens"
+                + (f", {_thousands(mine)} of them for JARVIS's jobs." if mine else "."))
+    else:
+        body = " No Claude Code session on this laptop has written anything today."
+    return (head + body + " How much of the Pro plan's allowance that leaves isn't readable "
+            "from outside Claude Code: its /usage screen, or the usage page in claude.ai's "
+            "settings, shows it.")
 
 
 def cancel_claude_job(job: str) -> str:
@@ -529,6 +838,9 @@ def cancel_claude_job(job: str) -> str:
     proc = rec.get("proc")
     if proc is not None:
         _kill(proc)
+    elif _alive(rec):                # left running by an earlier session
+        _kill_pid(rec["pid"])
+    _save_state()
     return f"Cancelled job #{rec['id']} '{rec['name']}'."
 
 
@@ -536,12 +848,14 @@ def register(reg) -> None:
     reg.add("delegate_to_claude",
             "Hand a BIG job to Claude — a much stronger builder and coder than "
             "you — running in the background on the user's Claude subscription. "
-            "Use it for detailed 3D models or scenes, full apps, simulations, "
-            "games, multi-file programs, data-analysis scripts: anything that "
-            "takes real engineering effort. It takes one to a few minutes and "
-            "the user is told automatically when it finishes, so say it's "
-            "underway and carry on talking. For a quick sketch or a simple "
-            "chart, use show_visual yourself instead — that's instant. If a "
+            "Use it for full apps, simulations, games, multi-file programs, "
+            "data-analysis scripts: anything that takes real engineering effort. "
+            "It takes one to a few minutes and the user is told automatically "
+            "when it finishes, so say it's underway and carry on talking. For a "
+            "UI, dashboard, HUD or visual page use build_ui instead (its "
+            "'advanced' level is the heavy version); use this for one only when "
+            "the user names Claude. For a quick sketch or a simple chart, use "
+            "show_visual yourself. If a "
             "detail that really matters is missing (size, style, purpose), ask "
             "one question first. Give Claude a complete, specific brief with "
             "everything the user said that matters.",
@@ -597,3 +911,11 @@ def register(reg) -> None:
             "Stop a running Claude job. Use for 'stop that build', 'cancel it'.",
             obj({"job": s("The job's name or number.")}, ["job"]),
             cancel_claude_job)
+
+    reg.add("claude_usage",
+            "How much Claude has been used today on this laptop: JARVIS's Claude "
+            "jobs (how many, how long) and the tokens every Claude Code session "
+            "wrote today. Use for 'how much Claude have I used today', 'check "
+            "today's Claude usage'. The Pro plan's remaining allowance itself "
+            "can't be read from here: say where the user can see it.",
+            obj({}), claude_usage)

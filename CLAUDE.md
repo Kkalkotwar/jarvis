@@ -28,12 +28,18 @@ session's log (hedged model requests, showing Claude builds, catching
 claims after read-only tools, fiction flagged as fiction). Phase 6 (voice
 and character: a new persona, "Sir" mostly and "Boss" now and then,
 greetings that fit the moment, the light "AI colour" on the voice, Kokoro
-as the offline backup voice; `core/greeting.py`, `core/voice_fx.py`) built,
-waiting for the user's live test.
-Voice loop, brain, memory and 52 tools all work. Heavy builds (detailed 3D scenes, apps, multi-file
-code) are handed off to Claude Code running on the user's Claude Pro plan —
-see `skills/claude_code.py`. Google and smart-home skills are written but
-ship disabled until the user does their one-time auth.
+as the offline backup voice; `core/greeting.py`, `core/voice_fx.py`) done:
+tested live and pushed by the user (10 Dec). Phase 7 (screens, maps and
+Google apps: `build_ui` with a local UI kit at detailed and advanced
+levels, `plan_route` on real map data, Google apps with and without
+sign-in, Claude jobs that survive JARVIS closing; `skills/ui_builder.py`,
+`skills/maps.py`, `skills/google_links.py`, `skills/google_services.py`,
+`ui/`) built, waiting for the user's live test.
+Voice loop, brain, memory and 56 tools all work (77 with Google signed in). Heavy builds (apps,
+multi-file code, the advanced UI level) are handed off to Claude Code
+running on the user's Claude Pro plan — see `skills/claude_code.py`. The
+signed-in Google tools and smart-home skills are written but ship disabled
+until the user does their one-time auth.
 
 **Latency is the overriding constraint** (the user, 2 Dec 2026: "We will not
 do anything on the cost of high latency"). Every feature is designed for the
@@ -80,7 +86,7 @@ mode when you're specifically changing voice code.
     └───┬────────┬───┘
         │        │ tool_use
         │   ┌────▼─────────┐
-        │   │ skills/*     │  52 tools, executed locally. Hard problems and
+        │   │ skills/*     │  56 tools, executed locally. Hard problems and
         │   └────┬─────────┘  long documents go to assistant.reasoning_models
         │        │ tool_result (fed back, loop continues), or a SpokenAnswer
         │        │ (solve_carefully already said it: the turn ends there)
@@ -110,8 +116,8 @@ mode when you're specifically changing voice code.
 
 | File | Responsibility |
 |---|---|
-| `jarvis.py` | Entry point. `main()` starts pywebview's event loop on the main thread first (a hidden placeholder window, then `webview.start(func=...)`) — all of JARVIS's real logic runs inside that `func` on a background thread pywebview manages, which is what lets `show_visual` create windows on demand without freezing anything. Also: the wake→listen→think→speak loop, the reminder watcher thread, `--setup` preflight (including Whisper's time per sentence), confirmation prompts, subtitles (`_show_spoken`), the cached "One moment" acknowledgements (`ACKS`: eight in English, `{addr}` / `{alt}` for the two address forms, played in a shuffled order), the start-up greeting (`_startup_greeting`, `core/greeting.py`), warm-ups when the user starts speaking and pauses (`_on_speech`, `_on_pause`, `_keep_voice_warm`), and the `[timing]` line counted from the end of speech. Interrupt by voice: `_think_and_speak` arms `self.guard` for the turn (thinking included); a barge-in holds the reply (`_on_barge`). `_hear_interruption` takes a word check's stop word (`guard.heard`) as the answer at once; otherwise it waits for JARVIS's voice to die away at the mic (`_wait_for_echo_tail`, 0.15 s after the barge-in), listens from just before the user started (the masked capture) and returns None for nothing, a filler, JARVIS's own words heard back (`own_words`), before the answer has started an aside ("Thank you."), or a stray word: one or two words that aren't a stop, with nothing said after JARVIS paused ("boy.", "Timing." from noises, 4 Dec): the reply then carries on (`speech.resume()`). Otherwise the turn is cancelled and `_after_interruption` decides: a stop request just stops; words carrying on a request nothing happened for yet join it (`Brain.retract_last_turn`); anything else is the next request. `say()` stops on a barge-in and leaves the audio (or the word check's text) for the next listen (`_take_lead_in`, `_listen_next`), so a yes said over a confirmation question counts; `confirm()` widens the word check to yes/no meanwhile (`Ears.word_accept`). In push mode ENTER, Space or Esc interrupt (`_key_pressed`); other typing is dropped. The HUD (`self.hud`, voice mode only; a disabled class-level one for tests that skip `__init__`) is told what happens at points that already exist: `idle` before waiting for the wake word, `listening` before each listen (notes "you cut in", "yes or no?"), `heard`, `thinking` when a turn starts, `tool` / `tool_done` (Brain's `on_tool` / `on_tool_done`), `subtitle` from `say()` and `_show_spoken`, `resume` after a false alarm or a question. |
-| `core/brain.py` | `Brain.think(text, on_text=None, on_tool=None, on_tool_done=None)` — the agentic loop. Builds the system prompt, calls Gemini, dispatches tools, feeds results back, returns spoken-ready text. With `on_text` (voice mode) it streams: every piece the user should hear goes to `on_text` as it arrives, including JARVIS's own replies for errors and declined steps. `on_tool(name, args)` comes just before a tool runs (the "One moment"), `on_tool_done(name, seconds)` after it (the HUD's spinner); a failing hook never breaks the turn. `cancel()` stops a turn when the user cuts in; `timing` records first text, total and per-tool seconds (printed as `[timing]`). Each turn hands tools `registry.speak` / `registry.cancelled`; a tool that returns a `SpokenAnswer` as the only call in its batch ends the turn (`_spoken_answer`), with no further model call. A reply that claims an action (`_CLAIMS`) in a turn with no tool call gets one quiet, unstreamed check (`CLAIM_CHECK`): the model acts, or its "OK" is dropped unspoken. Likewise when every tool the turn called only reads or looks up (`READ_ONLY_TOOLS`; `READ_ONLY_CHECK` names them): 8 Dec, read_file then "I have updated the visual display". `language` is the one reply language: `set_language_from()` switches it on a plain request before each turn (`core/language.py`), the brain registers a `set_reply_language` tool for switches only the model can infer, and the system prompt ends on `language.prompt_line()`; remembered facts about which language to speak are left out of the profile. `retract_last_turn()` takes back a turn cut off before anything was said or done (the user carried on talking), `cancelled` says whether the turn in progress was cut off. `PERSONA` at the top is the entire personality: since Phase 6 a calm, quick-witted British AI in its own words (never the films' lines), "Sir" most of the time and `user.address_sometimes` ("Boss") now and then, tone matched to the moment; a greeting due this turn (`core/greeting.py`, `self._greeting`) goes in the prompt and is recorded once the reply is out. |
+| `jarvis.py` | Entry point. `main()` starts pywebview's event loop on the main thread first (a hidden placeholder window, then `webview.start(func=...)`) — all of JARVIS's real logic runs inside that `func` on a background thread pywebview manages, which is what lets `show_visual` create windows on demand without freezing anything. Also: the wake→listen→think→speak loop, the reminder watcher thread, `--setup` preflight (including Whisper's time per sentence), confirmation prompts, subtitles (`_show_spoken`), the cached "One moment" acknowledgements (`ACKS`: eight in English, `{addr}` / `{alt}` for the two address forms, played in a shuffled order), the start-up greeting (`_startup_greeting`, `core/greeting.py`), warm-ups when the user starts speaking and pauses (`_on_speech`, `_on_pause`, `_keep_voice_warm`), and the `[timing]` line counted from the end of speech. Interrupt by voice: `_think_and_speak` arms `self.guard` for the turn (thinking included); a barge-in holds the reply (`_on_barge`). `_hear_interruption` takes a word check's stop word (`guard.heard`) as the answer at once; otherwise it waits for JARVIS's voice to die away at the mic (`_wait_for_echo_tail`, 0.15 s after the barge-in), listens from just before the user started (the masked capture) and returns None for nothing, a filler, JARVIS's own words heard back (`own_words`), before the answer has started an aside ("Thank you."), or a stray word: one or two words that aren't a stop, with nothing said after JARVIS paused ("boy.", "Timing." from noises, 4 Dec): the reply then carries on (`speech.resume()`). Otherwise the turn is cancelled and `_after_interruption` decides: a stop request just stops; words carrying on a request nothing happened for yet join it (`Brain.retract_last_turn`); anything else is the next request. `say()` stops on a barge-in and leaves the audio (or the word check's text) for the next listen (`_take_lead_in`, `_listen_next`), so a yes said over a confirmation question counts; `confirm()` widens the word check to yes/no meanwhile (`Ears.word_accept`). In push mode ENTER, Space or Esc interrupt (`_key_pressed`); other typing is dropped. The HUD (`self.hud`, voice mode only; a disabled class-level one for tests that skip `__init__`) is told what happens at points that already exist: `idle` before waiting for the wake word, `listening` before each listen (notes "you cut in", "yes or no?"), `heard`, `thinking` when a turn starts, `tool` / `tool_done` (Brain's `on_tool` / `on_tool_done`), `subtitle` from `say()` and `_show_spoken`, `resume` after a false alarm or a question. Since Phase 7: `start()` calls `claude_code.recover()` and `visuals.prewarm()`; finished builds are announced after the start-up greeting (`_greeted`), an advanced build as "the advanced build" (never Claude), one that finished while JARVIS was off as such; powering down mentions a build still running (`_builds_still_running`); `--google-signin`; `--setup` checks the UI kit's hashes, the router and the Google sign-in (`_check_screens_and_google`). |
+| `core/brain.py` | `Brain.think(text, on_text=None, on_tool=None, on_tool_done=None)` — the agentic loop. Builds the system prompt, calls Gemini, dispatches tools, feeds results back, returns spoken-ready text. With `on_text` (voice mode) it streams: every piece the user should hear goes to `on_text` as it arrives, including JARVIS's own replies for errors and declined steps. `on_tool(name, args)` comes just before a tool runs (the "One moment"), `on_tool_done(name, seconds)` after it (the HUD's spinner); a failing hook never breaks the turn. `cancel()` stops a turn when the user cuts in; `timing` records first text, total and per-tool seconds (printed as `[timing]`). Each turn hands tools `registry.speak` / `registry.cancelled` / `registry.user_text`; a tool that returns a `SpokenAnswer` as the only call in its batch ends the turn (`_spoken_answer`), with no further model call. A reply that claims an action (`_CLAIMS`) in a turn with no tool call gets one quiet, unstreamed check (`CLAIM_CHECK`): the model acts, or its "OK" is dropped unspoken. (Since 10 Dec `_CLAIMS` also knows the screen-building verbs, "Doing X ... now" and any `I am ...ing ... now` bar JARVIS's ordinary states; "I've ..." had never matched.) Likewise when every tool the turn called only reads or looks up (`READ_ONLY_TOOLS`; `READ_ONLY_CHECK` names them): 8 Dec, read_file then "I have updated the visual display". `language` is the one reply language: `set_language_from()` switches it on a plain request before each turn (`core/language.py`), the brain registers a `set_reply_language` tool for switches only the model can infer, and the system prompt ends on `language.prompt_line()`; remembered facts about which language to speak are left out of the profile. `retract_last_turn()` takes back a turn cut off before anything was said or done (the user carried on talking), `cancelled` says whether the turn in progress was cut off. `PERSONA` at the top is the entire personality: since Phase 6 a calm, quick-witted British AI in its own words (never the films' lines), "Sir" most of the time and `user.address_sometimes` ("Boss") now and then, tone matched to the moment; a greeting due this turn (`core/greeting.py`, `self._greeting`) goes in the prompt and is recorded once the reply is out. |
 | `core/background.py` | `run(label, work)` on a daemon thread; `work()` returns (what JARVIS says, what the brain is told). `pop_finished()` for `jarvis.py`'s `background_watcher`, which speaks between turns and calls `Brain.add_note()`; `wait()` for one-shot `--say`. |
 | `core/speech_stream.py` | `SentenceSplitter` — turns streamed text into speakable sentences (not at "Dr.", "3.5", "example.com"; line breaks cut at once). |
 | `core/voice_in.py` | `Ears` — wake word (openWakeWord), listening driven by streamed Silero VAD (`SileroStream` + the I/O-free `Endpointer`), Whisper transcription that starts speculatively at the first pause (`_Guess`), whose text also decides whether the pause ends the request (`sounds_unfinished`), `on_speech`/`on_pause` hooks, `last_timing`. All of it reads one microphone stream kept open for the session (`Mic`: tags JARVIS's own voice as echo, gives a pre-roll; `listening(since=)` replays every block after a time, echo or not). `Ears.guard` is the session's `EchoGuard`, fed every block from `prepare()` on (`_start_guard`, its own thread and its own Silero state, run on the masked signal); the guard's word checks run here (`_check_word` on a thread: `transcribe_word`, Whisper with no VAD filter, no prompt, temperature 0, and "sure" only at no-speech <= 0.45 and log-probability >= -1.2; `word_accept`, normally `is_stop_word`, decides). `listen(lead_in=, since=)` starts already recording from an interruption (`Endpointer.prime`); speech must follow within `voice.cut_in_confirm_seconds` (0.7) or it stops there, and `last_timing["confirmed"]` says which. Text checks for interruptions: `own_words`, `strip_own_words`, `is_stop_request` ("Let's stop.", "Can you stop?" too), `is_stop_word` (the word check: stop words near the start, with Whisper's mishearings of the user's "Stop."), `is_aside`, `is_filler`. |
@@ -126,13 +132,19 @@ mode when you're specifically changing voice code.
 | `core/consent.py` | Confirmations: `describe_action()` (what the question says, and what JARVIS says it won't do after a no), `parse_yes_no()` (reading a spoken or typed answer) and `wants_no_more_questions()` ("yes for everything", "don't ask me every time": `Jarvis.confirm` then approves that kind of step for the session, never deleting). |
 | `core/gemini.py` | Every Gemini call goes through `shared(cfg).generate()`: hard per-request timeout, failover from `assistant.model` along `assistant.fallback_models` on busy/quota/timeout errors, and a bench that skips a busy model for a few minutes (doubling while it stays busy). Raises `AllModelsBusy` (with a `.spoken()` sentence) only when every model failed. `stream()` on the main chain is hedged: when the newest model still waiting has sent nothing for `assistant.hedge_after_seconds` (6), the next model is asked too (at most two at once) and the first to answer wins; `_settle_losers` closes late answers and benches late failures. A bad request (400) stops further hedging but doesn't sink a model still answering. `warm_up()` wakes the connection in the background after an idle gap (it goes cold, see Gotchas); requests never wait for it. `generate()` / `stream()` take `models=` for another chain (`assistant.reasoning_models`; the bench is shared), and `long_request(seconds)` gives a call a longer deadline that Google actually honours (see Gotchas). One instance per process, shared by the brain, `look_at_screen`, `solve_carefully` and document drafting. |
 | `core/config.py` | `Config` (dotted lookup over `config.yaml` + `.env`, plus `cfg.models`, the main-then-fallbacks chain, and `cfg.address()`: how a line written in code addresses the user, `user.address_as` mostly and `user.address_sometimes` about `address_sometimes_share` of the time, Devanagari forms via `address_devanagari()`) and `path_is_allowed()`, the filesystem guardrail. |
-| `skills/registry.py` | `Registry` — collects tools, emits JSON-Schema tool descriptions for Gemini's function-calling, loads skill modules listed in `SKILL_MODULES` and enabled in `config.yaml`. Plus the `obj`/`s`/`num`/`integer`/`boolean`/`array` schema helpers, `SpokenAnswer` (a result the user already heard), and the per-turn `speak` / `cancelled` hooks the brain sets. |
+| `skills/registry.py` | `Registry` — collects tools, emits JSON-Schema tool descriptions for Gemini's function-calling, loads skill modules listed in `SKILL_MODULES` and enabled in `config.yaml`. Plus the `obj`/`s`/`num`/`integer`/`boolean`/`array` schema helpers, `SpokenAnswer` (a result the user already heard), and the per-turn `speak` / `cancelled` hooks and `user_text` (the user's own words this turn, for rules a tool enforces itself) the brain sets. |
+| `skills/visuals.py` | Pages in windows (Phase 7). `assemble()` makes any page self-contained: the error collector (`COLLECTOR`, first script: `window.__jv.errors`, failed scripts and stylesheets but not tiles), the kit's CSS and JS, and only the vendored libraries it uses (`libraries_used`: any mention of `jv-map` / `jv-scene` / `jv-chart`, `L.`, `THREE.`, `new Chart(`, or a CDN tag for them, which is then dropped), inlined; `</script` in a library is escaped. `save_page` writes `data/visuals/<name>.html` and the model's own source to `<name>.src.html` (what `read_visual` returns and what edits start from). One window per name (`_windows`): showing a name again reloads its window. `present()` shows a page and reads its errors back (`page_errors`: waits for the page's own id and `readyState`, then `PROBE_JS`; "shows nothing" counts); `open_hidden` + `reveal` check a page hidden first; `run_js` updates a live page; `prewarm()` keeps one hidden window ready (`_spare`). Pages load from `file://` URLs, not `html=`. `show_visual` (quick: the everyday model writes it, kit preloaded; `kit=False` shows a page exactly as built, e.g. Claude's). |
+| `skills/ui_builder.py` | `build_ui(request, name, level, title)` (Phase 7). Detailed (default): `_detailed` in the background (`core/background.py`) — the designer (`assistant.reasoning_models`, then the everyday models; `BUILDER` is the kit reference and the rules: honesty, SIMULATED tags, grid rows summing to 12) writes the page, it's loaded hidden, its errors go back to the designer once (`FIXER`), then it's revealed and announced. Changes start from the saved source. Advanced: `_advanced` starts a Claude Code job with `advanced=True` (`ADVANCED_BRIEF`; the simpler version beside it as `previous-version.html`); the user's rule is enforced against their own words (`ASKED_FOR_MORE` on `registry.user_text`): advanced only when they asked for more or the page already is advanced, and a page they call too simple shifts up even if the model forgot the level. |
+| `skills/maps.py` | `plan_route(origin, destination, via, vehicle, daily_km)` (Phase 7). At once: places (`find_place`: Open-Meteo's search shared with the weather, then Nominatim), the road route (`road_route`: Valhalla, motorcycle / motor_scooter costing obeys roads that ban two-wheelers; OSRM backup with a warning), `Line` (km along, distance off, ~60 km stretches), `_days`, the page (`PAGE`, built from the kit, no model) shown with Google Maps buttons per day. Background (`_enrich`): overnight town names (Nominatim, 1/s), elevation (Open-Meteo, 100 points), weather at the day ends, places per stretch (`places_in_piece`: an Overpass box query, two at a time on different servers, filtered by distance per kind, `thin_places` through towns) pushed live into the page (`jvRoute.*` via `visuals.run_js`), then `_summary` spoken (counts, the longest stretch with no fuel listed, day ends, weather). Cached in `data/routes/<key>.json`. `maps.places: google` uses `_google_places` (Places API searchAlongRoute, untested without a key). |
+| `skills/google_links.py` | `open_google(app, ...)` (Phase 7): Gmail compose, Calendar event template, Maps search and directions (two-wheeler mode), YouTube, Drive search, docs.new / sheets.new / slides.new / forms.new, meet.new, Translate, Keep, News, opened ready-filled in the browser (`link()` builds the URL). No sign-in; the user presses Send or Save. |
+| `skills/google_services.py` | The user's Google account (key `google`, off until signed in): Calendar (get, create, update in place with its own reminder, delete after looking it up), Gmail (list, read, draft, send), Tasks, Drive (search, read: Docs as text, Sheets as CSV; upload), Docs (`doc_requests`: simple Markdown to API requests, UTF-16 positions, lists grouped so numbering holds), Sheets (create from rows or CSV, read, append), Slides (title slide plus one per entry), `show_my_day` (a kit dashboard plus a summary). Sign-in only through `python jarvis.py --google-signin` (`sign_in`); a tool never opens a browser; `_credentials` checks the token before any import. `send_email`, `delete_calendar_event`, `drive_upload` are in `safety.confirm_before`. |
+| `ui/kit/` | `jarvis-kit.css` / `jarvis-kit.js`: the look (scoped to `jv-*` and `body.jv`) and the components (`jv-app`, `jv-grid`, `jv-panel`, `jv-stat`, `jv-gauge`, `jv-ring`, `jv-bar`, `jv-chart`, `jv-table`, `jv-list`/`jv-item`, `jv-timeline`/`jv-event`, `jv-log`, `jv-tabs`, `jv-radar`, `jv-wave`, `jv-scene` with presets, `jv-map`, `jv-clock`, `jv-countdown`) and helpers (`JV.ready`, `JV.tick`, `JV.scene`, ...). Custom elements without shadow DOM, set up once the document is parsed; component errors go to `window.__jv.errors`. `ui/vendor/`: three.js r128 (+ OrbitControls), Leaflet 1.9.4, Chart.js 4.4.1, each checked byte-for-byte on two CDNs (`ui/vendor/README.md`; `--setup` checks the hashes). |
 | `skills/reasoning.py` | `solve_carefully` — hard problems to `assistant.reasoning_models` at `reasoning_thinking` ("low"), streamed straight into the voice through `reg.speak`, returned as a `SpokenAnswer`. `speak_answer=false` returns the full working (LaTeX) for a next step such as a document; `check_with_code` adds Google's Python sandbox (~2 s). |
 | `skills/documents.py` | `create_document` (content: built at once; brief: drafted in the background by the reasoning models, `core/background.py`), `add_to_document`, `read_document`. A Markdown dialect (`FORMAT`) → python-docx: native Word equations (LaTeX → latex2mathml → Office's MML2OMML.XSL; pictures without Office), numbered equations, captioned tables and figures, charts (`chart_png`, also used by the data tools), figure slots, code, A4. Drafts get a "check all values" note, and charts whose numbers aren't in the brief become figure slots. "The document" is resolved by `_resolve()`: blank path = the newest entry in `data/documents.json` (every document JARVIS made or edited), a title or name matches those first; additions to a draft still being written are queued (`_pending`) and applied once it's saved; `section` inserts at the end of that section (`_section_end`); a file open in Word is closed there first (only with no unsaved changes) and reopened (`_release_from_word`), and read through Word when it's locked (`_read_via_word`). `fill_figure_slots` (background: the reasoning models plan a computed figure per empty slot, keyword fallback, charts only of the document's own numbers via `_chart_from_tables`) and `remove_figure` (renumbers captions and references; `_drop_unused_images`). Drafts: `_keep_charts_with_data` drops invented charts, `_slots_to_figures` turns empty slots into figures or removes them. |
 | `skills/figures.py` | Computed figures for documents (```figure blocks): a real 2D SIMP topology optimisation (`optimise`, presets caliper / bracket / cantilever / bridge / mbb, cached per problem) and from it `von_mises` (MPa for the load and thickness), `temperatures` (steady conduction, relative), convergence and an oblique 3D view (`_extruded`); the design-space schematic; flowcharts. `render(spec)`; `_from_caption` fills settings a caption states; `kind_for_caption` maps slot captions to kinds. Assumptions are printed on every figure. |
 | `skills/data_science.py` | `inspect_data`, `chart_data`, `quick_model` on CSV / Excel / JSON / Parquet. Tables cached by path and modification time; pandas / matplotlib / scikit-learn imported in a background thread 15 s after start-up. |
 | `skills/web.py` | Search through `web.search_order` (Tavily, Brave, Serper with keys; ddgs; Wikipedia) on one kept-open `requests.Session`; `search_papers` (OpenAlex, then arXiv); weather (Open-Meteo, then wttr.in); news; pages; definitions. |
-| `skills/claude_code.py` | Hands big jobs to Claude Code (`claude -p`) in background threads, on the user's Pro subscription. Each job gets a folder under `~/JarvisWorkspace`; job records and Claude session ids persist in `data/claude_jobs.json` so `refine_claude_job` can `--resume` a build days later. `jarvis.py`'s `claude_job_watcher` tells the brain the moment a job finishes (`Brain.add_note()`, `_job_note`: summary, folder, page), then, in the next gap between turns, opens its page and announces it. `check_claude_jobs` gives a finished build's folder and page (`page_of`: its `index.html`, else its newest `.html`) and says STILL RUNNING, not finished yet, for one that isn't; `show_claude_job(job="")` puts a finished build's page on screen (blank = the latest), so the model never searches for the files. |
+| `skills/claude_code.py` | Hands big jobs to Claude Code (`claude -p`) in background threads, on the user's Pro subscription. Each job gets a folder under `~/JarvisWorkspace`; job records and Claude session ids persist in `data/claude_jobs.json` so `refine_claude_job` can `--resume` a build days later. Since Phase 7 a record is saved the moment a job starts, with its `pid` and a session id chosen up front (`--session-id`), and `recover()` (called by `Jarvis.start`) watches a build still running from the last session (`_watch_orphan`), settles one that finished while JARVIS was off (`_settle`, from Claude Code's own session file: `session_info` / `_read_session` read `~/.claude/projects/<folder>/<id>.jsonl` for the brief, the final summary and per-request usage) and adopts workspace folders with no record (`_adopt_folders`); anything finished in the last day is announced. `advanced=True` jobs (build_ui's advanced level) are never called Claude to the user. `claude_usage` totals today's jobs and every Claude Code session's output tokens. `jarvis.py`'s `claude_job_watcher` tells the brain the moment a job finishes (`Brain.add_note()`, `_job_note`: summary, folder, page), then, in the next gap between turns, opens its page and announces it. `check_claude_jobs` gives a finished build's folder and page (`page_of`: its `index.html`, else its newest `.html`) and says STILL RUNNING, not finished yet, for one that isn't; `show_claude_job(job="")` puts a finished build's page on screen (blank = the latest), so the model never searches for the files. |
 | `skills/*.py` | The tools themselves. Each module exposes `register(reg)`. |
 | `tests/` | Sandbox tests that stub the Gemini client. Run these after any change. |
 
@@ -253,8 +265,22 @@ fake window that records what the page is sent (calls never wait on a slow
 page, bursts are merged, any text arrives intact as ASCII JSON, the
 waveform only while listening, "speaking" read from the speaker, a broken,
 missing or closed window), and a real-time turn that shows thinking, the
-tool's spinner, then speaking; `on_tool_done` in the loop. They take a few
-seconds each.
+tool's spinner, then speaking; `on_tool_done` in the loop. Since Phase 7:
+Claude jobs saved at start, settled or watched after a restart, folders
+adopted, today's usage (a fake `~/.claude`); pages assembled with only the
+libraries they use, one window per name, errors read back, a detailed build
+fixed once by a fake designer, the advanced level only on the user's own
+words; routes (fake Valhalla, OSRM, Overpass, Open-Meteo), places filtered
+and thinned, the spoken summary, plan_route cached; Google links, Docs
+requests (UTF-16 positions, grouped lists), Sheets rows, not-signed-in
+messages, my day; the 10 Dec claim phrasings in `test_loop.py`. They take a
+few seconds each.
+
+For pages on the real screen when the display is asleep (ImageGrab gives
+pure black), render the saved page with headless Edge:
+`msedge --headless=new --screenshot=out.png --window-size=1650,1080
+--virtual-time-budget=7000 file:///.../data/visuals/<name>.html` (WebGL,
+maps and charts all draw).
 
 For the HUD on the real screen, a throwaway script outside the repo that
 runs like `main()` (a hidden window, then `webview.start(func=...)`), opens
@@ -743,6 +769,56 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   capture. And when nothing more is said within 0.7 s of the pause,
   `Endpointer.prime(confirm_seconds=)` ends listening there (unconfirmed);
   one or two words that aren't a stop are then ignored as a stray noise.
+- **A spoken "yes" to a confirmation was lost, twice, and counted as no**
+  (11 Dec: deleting a calendar event). Microsoft's clips start with ~0.23 s
+  and end with ~0.85 s of silence, and listen() ignores the mic while a clip
+  plays and 0.25 s after (`ECHO_SECONDS`): for ~1.1 s after "Shall I go
+  ahead?" a quick answer went nowhere, the 5 s wait ran out, the re-ask had
+  the same tail. Three fixes. `voice_fx.trim` cuts clips to 0.05 s before
+  and `voice.sentence_gap_seconds` (0.3) after: the first word of every
+  reply comes ~0.18 s sooner and sentences no longer have ~0.85 s of dead
+  air between them (coloured clips only, i.e. `ai_filter` > 0).
+  `Jarvis._listen_for_answer` keeps the echo guard armed while waiting
+  (it knows what played, it doesn't guess from a tag): speech it confirms
+  is listened to from where it began (`listen(give_up=)`, then the cut-in
+  path), and with `guard.quiet_words` any loud sound of 0.1 s or more gets
+  a word check, voiced or not (the user's recorded "Stop." was never
+  steadily voiced and Silero gave it 0.27; that take is nearly all hiss and
+  Whisper hears nothing in it either; knocks, taps, typing and coughs all
+  came back empty). `parse_yes_no` drops a closing reason ("Yes, delete
+  it, I don't want it" was a no from its "don't"; "I don't want you to
+  delete it" still is one). Every answer is logged in
+  `data/confirmations.log` (what was heard, how it was read). The next
+  session: 11 of 13 heard the first time, two came back empty (then "I
+  said yes."); an empty answer's line now ends with what listen() saw
+  (Silero's best score, blocks taken as speech, echo blocks skipped) and
+  the word checks since the question (`Jarvis._unheard_note`).
+- **With no way to change a calendar event, every change was a delete and
+  a new event** (11 Dec, the first session with Google signed in): "move
+  it", "make it 10 am", "add the details", "set the reminder to 15
+  minutes" each asked "Shall I go ahead?" (7-13 s a turn) and recreated
+  it: 12 events made and 11 deleted for one meeting (Google's own list,
+  `showDeleted`). The reminder never changed, since an event's own
+  notification couldn't be set: JARVIS set its own spoken reminders
+  (one 15 minutes from *then*) and wrote "Reminder set for 15 minutes
+  before" into the notes. Now `update_calendar_event` patches in place
+  (a new start keeps the length; not gated), `reminder_minutes` sets the
+  event's own popup, and listings show each event's reminder (the
+  calendar's default too, from the list's `defaultReminders`). "A meeting
+  on Saturday" (said on Friday the 11th) went in on Sunday the 13th, and
+  JARVIS read back "Saturday" over a result saying "Sun 13 Dec": results
+  spell the day out, the prompt lists the next seven dates, and a date
+  that isn't the one weekday the user named is refused in code
+  (`_weekday_slip` on `registry.user_text`; not when they also name another
+  day, a date, "tomorrow", "next"...). A delete looks the event up first
+  (Registry `precheck`, run by `Brain._run_tool` before asking): nothing
+  there, no question (one was asked for a meeting already deleted); the
+  question names the event and its day. "I can still see it" was the
+  browser's page not yet refreshed: Google had it deleted a second after
+  the yes. And after only `get_calendar_events`, "I've updated it directly
+  now" went unchecked: the Google reading tools are in `READ_ONLY_TOOLS`.
+  Whisper heard "reminder" as "diameter" once, and the model moved the
+  meeting 15 minutes earlier.
 - **In push mode, any key used to interrupt.** Now only ENTER, Space or Esc
   do (`_key_pressed`); other typing in JARVIS's window is dropped.
 - **A busy model cost its whole 20 s deadline, and a shorter one won't
@@ -954,6 +1030,101 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   matplotlib ~1 s. `documents` and `data_science` import them on background
   threads 12 to 15 s after start-up, not during it (the voice and Whisper
   load then).
+- **A Claude job's record was only saved when it finished** (10 Dec). The
+  user closed JARVIS at 16:13; claude.exe carried on (children outlive the
+  process on Windows) and wrote a 51 KB HUD at 16:14:23, but the record, its
+  session id and the announcement were gone. Records are now saved at start
+  with the pid and a `--session-id` chosen up front, and `recover()` runs at
+  every start. Claude Code's own `~/.claude/projects/<path with every
+  non-alphanumeric as '-'>/<session>.jsonl` holds the brief (first user
+  record), the summary (last assistant text) and usage per request (an
+  assistant reply is stored once per content block, same `requestId`: count
+  each request once). Claude Code has no command that shows the Pro plan's
+  remaining allowance to a script (`/usage` is interactive only).
+- **The everyday model's pages were capped by its reply length**: 4,096
+  tokens, so the 10 Dec HUD was 12.7 KB, and "very, very nominal". Pages
+  now come from `build_ui`'s designer (the reasoning models, 16-19 s to
+  write, ~20-26 s to the screen, 166-288 lines with the kit) or, for more,
+  the advanced level.
+- **The first WebView2 window in a process takes seconds** (6.6 s, and 2.25
+  s in another run, from a hidden page); the next loaded a 974 KB page hidden
+  in 0.74 s and a tiny one in 0.37 s. A hidden window runs the page's
+  scripts and `evaluate_js` answers in ~10 ms, which is how errors are read
+  before a page is shown. `visuals.prewarm()` keeps one warm. Pages load
+  from `file://` URLs (inlined libraries make them ~1 MB; WebView2's
+  NavigateToString, behind `html=`, stops at 2 MB).
+- **The display may be asleep during a session** (an evening run): ImageGrab
+  then captures pure black even though the screen isn't locked. Headless
+  Edge renders saved pages instead (see Testing).
+- **A designer used a lit material with no lights**, so its "neural core"
+  was black lines; `JV.scene` adds soft default lights. It also wrote
+  "Kunal authenticated via FaceID", "BIOMETRIC AUTH" and a weather reading
+  into a HUD nobody gave data for: `BUILDER` names those cases outright
+  (models follow concrete examples better than general rules) and wants
+  SIMULATED tags on made-up panels. And it left a hole in the grid: rows
+  must add up to 12.
+- **A page that creates components in script needs their library too.**
+  The route page made its elevation `jv-chart` with `createElement`, so a
+  `<jv-chart` test found nothing and Chart.js wasn't inlined: any mention
+  counts now.
+- **CARTO's basemaps answer "API KEY REQUIRED"** (10 Dec, from a local page),
+  though a plain request got a tile. **OpenStreetMap's own tiles came back
+  "Access blocked: App is not following the tile usage policy"** in JARVIS's
+  window (11 Dec, the user's first route; a `file://` page sends no Referer),
+  though headless Edge got them, so a test there proves nothing. OpenTopoMap
+  didn't answer from here. Every layer is Esri now (`World_Dark_Gray_Base` +
+  reference labels, `World_Street_Map`, `World_Topo_Map`, `World_Imagery`),
+  and `BUILDER` tells designers to use jv-map's layers, not their own.
+- **The free OSRM servers can't avoid motorways**: `exclude=` (toll,
+  motorway, both) is refused on router.project-osrm.org and
+  routing.openstreetmap.de alike. Valhalla (valhalla1.openstreetmap.de) in
+  motorcycle mode obeys `motorcycle=no`: Mumbai-Pune kept to the old NH4
+  through Lonavala (147 km), while its car mode took the expressway, which
+  bans two-wheelers (Samruddhi Mahamarg does too). 0.5 s, faster than OSRM.
+- **OpenStreetMap's place servers are slow and flaky from here.** One query
+  around a 150 km route: 33 s on maps.mail.ru, a timeout on overpass-api.de;
+  kumi's mirror was down ("No such file or directory ... osm3s_osm_base")
+  and private.coffee's backends answered that at random. Busy servers often
+  refuse first (429 "too many requests", 502, an empty error page) and
+  answer the same query seconds later, so each server rests briefly and is
+  tried again. A 60 km box took 14-36 s; two at a time on different servers
+  took Mumbai-Nashik's places from 105 s to 43 s. A box around a city
+  holds hundreds of hospitals (613 on that route), hence `thin_places`.
+  OSM also misses many Indian pumps and dhabas, which the page and the
+  summary say, with Google Maps buttons per day for Google's listings.
+- **"Build your UI, the best UI" went straight to the advanced level**, and
+  in a replay the model claimed "I am spinning up an advanced HUD" or "I am
+  initiating the interface build now" with no tool call at all. `build_ui`
+  now checks the level against the user's own words (`registry.user_text`),
+  and `_CLAIMS` catches those forms; `"i (have|'ve)"` had never matched
+  "I've". A claimed build that's caught costs two more model hops (~10 s
+  turn), still better than nothing built.
+- **The model wrote "Sir, just a quick note..." into the user's email to
+  their brother.** The email tools now say to write in the user's own
+  first-person voice.
+- **A Google sign-in in "Testing" mode expires after 7 days, and "Publish
+  app" is greyed out** (11 Dec) until Branding has a homepage, a privacy
+  policy link and an authorised domain. A Testing app blocks every account
+  not under Audience → Test users ("Access blocked: JARVIS has not completed
+  the Google verification process", 403 access_denied, a page that never
+  redirects back, so `run_local_server` waited forever: now
+  `timeout_seconds=300` and `BLOCKED_HELP`). So the README has the user add
+  their account as a test user; `sign_in` records the time
+  (`data/google_signin.json`), `--setup` shows the date to sign in again by,
+  and a refresh refused after 7 days (`RefreshError`, invalid_grant) becomes
+  `NotSignedIn` with the command, not a crash. The unverified-app warning is
+  expected either way. Signing in is only ever `--google-signin`: a tool that
+  opened a browser mid-turn would block the turn. `_credentials()` checks
+  for the token before importing Google's libraries (the tests stub the
+  `google` package, and it's faster).
+- **A day of builds uses up the designer's free tier**: after this phase's
+  tests, `--setup` showed gemini-3-flash-preview at 429 and the newer flash
+  models busy (503/504). `build_ui` then falls back to the everyday models.
+- **Time to first word with the new tools couldn't be pinned down**: 30
+  replies per set, medians 1.24 s (53 tools), 1.74 s (57) and 1.50 s (77,
+  with Google), so the biggest set was faster than the middle one, and
+  Gemini was busy throughout (8-15 s outliers in every set). Re-measure on
+  a quiet day.
 
 ---
 
@@ -962,16 +1133,36 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
 The user chose the order on 2 Dec 2026: Phase 3 work tools (done), then
 Phase 4 interrupt by voice (section 2 below, done), Phase 5 the HUD
 (section 4, done). On 10 Dec they chose the next round: Phase 6 voice and
-character (below, built), Phase 7 know who's talking (local speaker
-recognition; only the owner's voice approves gated tools), Phase 8 people
-and guests (people cards, a guest tool tier enforced in code, gender and
-age from stored details rather than guessed from the voice), Phase 9
-proactive alerts (section 3, moved after identity so it never reads the
-user's reminders out in front of a guest), Phase 10 a sci-fi HUD. Each
-phase gets one commit and push after the user has tested it. The user plans
-each phase before any code: present the plan and its open choices first.
+character (below, done), then, after testing it, inserted Phase 7 screens,
+maps and Google apps (below, built); then Phase 8 know who's talking (local
+speaker recognition; only the owner's voice approves gated tools), Phase 9
+people and guests (people cards, a guest tool tier enforced in code, gender
+and age from stored details rather than guessed from the voice), Phase 10
+proactive alerts (section 3, after identity so it never reads the user's
+reminders out in front of a guest), Phase 11 a sci-fi HUD. Each phase gets
+one commit and push after the user has tested it. The user plans each phase
+before any code: present the plan and its open choices first.
 
-### Voice and character — BUILT (Phase 6, Dec 2026)
+### Screens, maps and Google apps — BUILT (Phase 7, Dec 2026)
+From the 10 Dec log: a HUD "very, very nominal" (the everyday model's
+4,096-token cap), a trip map drawn as an SVG with invented fuel stops, a
+Claude build lost when JARVIS closed. The user's choices (10 Dec): all
+Google apps (Maps, no-sign-in links, Calendar / Gmail / Tasks, Drive / Docs
+/ Sheets / Slides); places from OpenStreetMap now with Google's Places API
+ready for a key; Detailed by default and, when they ask for more, the
+advanced build, announced as "shifting to advanced functionalities for the
+advanced UI" without ever mentioning Claude. Measured: a detailed HUD in
+20-26 s to the screen (designer 15-19 s), no errors after the fixes; route
+on screen in 4.8 s, all places on Mumbai-Nashik in 43 s; recovery at
+start-up 0.01 s, `claude_usage` 0.6-0.7 s over 70 MB of session logs. Live
+through the real brain: the six requests from the log chose build_ui (then
+the advanced level on "still very nominal"), claude_usage, plan_route
+(motorbike), open_google and show_visual. Not done: the Google tools
+against the real account (waiting for the user's credentials.json), the
+Google Places path (no key), a long trip (Pune-Nagpur) end to end, and a
+quiet-day re-measure of first-word latency.
+
+### Voice and character — DONE (Phase 6, Dec 2026)
 The user's choices (10 Dec): Ryan stays the voice; the light "AI colour"
 (`core/voice_fx.py`, `voice.ai_filter: 0.6`); Kokoro as the offline backup
 instead of the Windows voice; "mostly Sir, Boss now and then"
@@ -1041,7 +1232,7 @@ before the new request goes (the turn's history is shared). A voiced cough
 may duck JARVIS for half a second now and then (6 of 36 in the closed
 loop); a false barge-in costs a pause of under a second.
 
-### 3. Proactive mode (Phase 9)
+### 3. Proactive mode (Phase 10)
 A background thread that occasionally asks the model "anything worth saying?"
 with system state, calendar and memory in context, and speaks only if the
 answer is genuinely useful. Battery low, meeting in ten minutes, it's 2am.

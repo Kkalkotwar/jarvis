@@ -394,9 +394,26 @@ def _ai_colour():
     out = voice_fx.colour_file(p, 0.6)
     back = voice_fx.decode(out, sr)
     out.unlink(missing_ok=True)
-    assert out == p and abs(len(back) - len(x)) < sr // 100, (out, len(back))
-    return f"same length and peak, the room rings on briefly ({ring:.3f}), a WAV in and out"
+    # The second of quiet after the tone is cut to the 0.3 s pause (plus the room's ring).
+    assert out == p and sr * 1.25 < len(back) < sr * 1.45, (out, len(back) / sr)
+    return (f"same peak, the room rings on briefly ({ring:.3f}), a WAV in and out, "
+            f"{len(x) / sr:.1f} s -> {len(back) / sr:.2f} s")
 check("AI colour: a light room and sheen, nothing lost", _ai_colour)
+def _trim_silence():
+    from core import voice_fx
+    sr = voice_fx.SR
+    rng = np.random.default_rng(1)
+    hiss = lambda s: rng.normal(0, 1e-4, int(s * sr)).astype(np.float32)   # an MP3's quiet isn't zero
+    t = np.arange(sr) / sr
+    words = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    clip = np.concatenate([hiss(0.23), words, hiss(0.86)])     # Microsoft's head and tail (11 Dec)
+    y = voice_fx.trim(clip, sr, tail=0.3)
+    head = np.argmax(np.abs(y) > 0.01) / sr                 # silence before the first word
+    tail = np.argmax(np.abs(y[::-1]) > 0.01) / sr           # ... and after the last
+    assert 0.04 <= head <= 0.06 and 0.29 <= tail <= 0.32, (head, tail)
+    assert len(voice_fx.trim(np.zeros(sr, np.float32))) == sr          # all quiet: left alone
+    return f"{len(clip) / sr:.2f} s -> {len(y) / sr:.2f} s: {head:.2f} s before the words, {tail:.2f} s after"
+check("voice clips: the silent start and end are cut (a quick 'yes' is heard)", _trim_silence)
 def _render_colour_and_backup():
     from core import voice_fx
     from core.voice_out import Speaker
@@ -409,10 +426,10 @@ def _render_colour_and_backup():
     real_colour = voice_fx.colour_file
     spk._render_raw = plain
     try:
-        voice_fx.colour_file = lambda src, s: (coloured.append(s), src)[1]
+        voice_fx.colour_file = lambda src, s, *gap: (coloured.append(s), src)[1]
         out = spk.render("Hello.", base)
         assert coloured == [0.6] and out.exists(), coloured
-        def broken(src, s):
+        def broken(src, s, *gap):
             raise RuntimeError("no decoder")
         voice_fx.colour_file = broken
         out = spk.render("Hello again.", base)         # the effect fails: the plain clip plays
@@ -875,7 +892,7 @@ def _preroll_skips_jarvis():
     assert abs(mic.level(0.15) - 0.2) < 1e-6, mic.level(0.15)
     return "the half second before listening is kept, minus JARVIS's voice and echo"
 check("mic stays open: pre-roll without JARVIS's own voice", _preroll_skips_jarvis)
-def _listen_script(levels, delay, words=None, pace=0.002, max_listen=15.0):
+def _listen_script(levels, delay, words=None, pace=0.002, max_listen=15.0, give_up=None):
     """Run Ears.listen() on scripted mic blocks (0.5 = speech, 0.0 = quiet)
     with a fake Whisper that takes `delay` seconds and reports how many
     speech blocks it was given (or `words(n)`, the text it 'heard' for n
@@ -901,7 +918,20 @@ def _listen_script(levels, delay, words=None, pace=0.002, max_listen=15.0):
             hold["cb"](_blk(level), 1024, None, None)
             time.sleep(pace)
     _th.Thread(target=feed, daemon=True).start()
-    return ears.listen(), calls, pauses, ears.last_timing
+    return ears.listen(give_up=give_up), calls, pauses, ears.last_timing
+def _give_up():
+    t = time.perf_counter()
+    text, calls, _p, _t = _listen_script([0.0] * 400, 0.0, pace=0.01,
+                                          give_up=lambda: time.perf_counter() > t + 0.3)
+    took = time.perf_counter() - t
+    assert text == "" and not calls and took < 1.5, (text, calls, took)
+    # Once someone is talking, give_up() no longer counts: the answer is heard out.
+    t2 = time.perf_counter()
+    text, calls, _p, _t = _listen_script([0.0] * 5 + [0.5] * 20 + [0.0] * 45, 0.0, pace=0.02,
+                                          give_up=lambda: time.perf_counter() > t2 + 0.35)
+    assert text == "20 speech blocks", text
+    return f"nobody talking: gave up after {took:.2f}s (not the 5 s wait); talking: heard out"
+check("listen: give_up() ends a wait nobody spoke in", _give_up)
 def _guess_used():
     text, calls, pauses, timing = _listen_script([0.0] * 5 + [0.5] * 20 + [0.0] * 45, 0.2)
     assert text == "20 speech blocks" and len(calls) == 1, (text, calls)
@@ -999,7 +1029,12 @@ import jarvis as jv
 for said, want in (("yeah?", True), ("yeah, sure.", True), ("okay", True), ("Ok.", True),
                    ("go for it", True), ("no problem, go ahead", True), ("y", True),
                    ("no", False), ("okay, no, wait", False), ("don't", False),
-                   ("n", False), ("", None), ("hmm", None)):
+                   ("n", False), ("", None), ("hmm", None),
+                   # 11 Dec: the reason isn't the answer ("delete that lunch, I don't want it")
+                   ("Yes, delete it, I don't want it.", True), ("Yeah I don’t need it anymore.", True),
+                   ("Delete it.", True), ("Haan, kar do.", True), ("Nahi.", False),
+                   ("I don't want you to delete it.", False), ("I don't want to delete it.", False),
+                   ("No, I don't want it.", False), ("Yes. Don't.", False), ("I don't want it.", None)):
     check(f"yes/no: {said!r} -> {want}", lambda s=said, w=want: _expect(jv.parse_yes_no(s), w))
 check("confirm question: run_python with purpose", lambda: _expect(
     jv.describe_action("run_python", {"code": "x", "purpose": "install the python-docx package."}),
@@ -1619,6 +1654,126 @@ def _turn_word_check_stop():
     return "the word check heard 'Stop.': the reply stops at once, no second transcription"
 check("voice turn: a stop word from the word check stops the reply", _turn_word_check_stop)
 
+
+class _AnswerGuard:
+    """Just enough of EchoGuard for _listen_for_answer."""
+    def __init__(self):
+        self.heard, self.barged, self.armed, self.quiet_words = None, _th.Event(), False, False
+        self.on_barge = "the reply's own"
+
+    def arm(self):
+        self.armed, self.heard = True, None
+        self.barged.clear()
+
+    def disarm(self):
+        self.armed = False
+
+    def capture(self):
+        return np.ones(4000, dtype="float32"), 12.5
+
+
+class _AnswerEars:
+    """listen() that hears nothing itself (the quick 'Yes' it missed) until
+    give_up(); with a lead-in, the answer."""
+    def __init__(self, answer=""):
+        self.calls, self.answer = [], answer
+
+    def listen(self, lead_in=None, since=None, give_up=None):
+        self.calls.append({"lead_in": lead_in is not None, "since": since})
+        if lead_in is not None:
+            return self.answer
+        end = time.perf_counter() + 5.0                   # wait_for_speech
+        while time.perf_counter() < end:
+            if give_up is not None and give_up():
+                return ""
+            time.sleep(0.01)
+        return ""
+
+
+def _answer_setup(answer=""):
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    j.guard, j.ears, j._lead_in = _AnswerGuard(), _AnswerEars(answer), None
+    seen = {}
+    real_listen = j.ears.listen
+    def listen(**kw):
+        seen["quiet_words"], seen["on_barge"] = j.guard.quiet_words, j.guard.on_barge
+        return real_listen(**kw)
+    j.ears.listen = listen
+    return j, seen
+
+
+def _answer_word_check():
+    j, seen = _answer_setup()
+    _th.Timer(0.2, lambda: setattr(j.guard, "heard", "Yes.")).start()
+    t = time.perf_counter()
+    out = j._listen_for_answer()
+    took = time.perf_counter() - t
+    assert out == "Yes." and took < 1.0, (out, took)
+    assert seen == {"quiet_words": True, "on_barge": None}, seen      # armed for short words, no pause
+    assert not j.guard.armed and not j.guard.quiet_words and j.guard.on_barge == "the reply's own"
+    return f"the word check's 'Yes.' ended listening after {took:.2f}s (not the 5 s wait)"
+check("yes/no answer: a short 'Yes.' Silero misses comes from the word check", _answer_word_check)
+
+
+def _answer_guard_speech():
+    j, _seen = _answer_setup("Yes, go ahead.")
+    _th.Timer(0.2, j.guard.barged.set).start()
+    out = j._listen_for_answer()
+    assert out == "Yes, go ahead." and len(j.ears.calls) == 2, (out, j.ears.calls)
+    assert j.ears.calls[1] == {"lead_in": True, "since": 12.5}, j.ears.calls
+    return "speech the guard confirmed while listen() still ignored the mic: heard from its start"
+check("yes/no answer: a quick yes right after the question isn't lost", _answer_guard_speech)
+
+
+def _answer_unheard_note():
+    """11 Dec: two of thirteen answers came back empty ("I said yes." next).
+    The log now says what listen() and the word checks made of that wait."""
+    import types as _t
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    tmp = Path(tempfile.mkdtemp())
+    j.cfg = _t.SimpleNamespace(data_dir=tmp)
+    j._answer_since = time.time() - 1
+    j.ears = _t.SimpleNamespace(
+        last_timing={"best": 0.41, "speech_blocks": 1, "echo_blocks": 9, "confirmed": True},
+        word_log=[(time.time() - 60, "Stop.", True, True),            # an earlier question's
+                  (time.time(), "Yes.", False, False)])
+    j._log_answer("delete the calendar event Lunch", "", None)
+    j._log_answer("delete the calendar event Lunch", "Yes.", True)
+    lines = (tmp / "confirmations.log").read_text(encoding="utf-8").splitlines()
+    assert lines[0].endswith("unclear\tlisten: best 0.41, 1 speech blocks, 9 echo blocks skipped; "
+                             "word checks: 'Yes.' unsure"), lines[0]
+    assert lines[1].endswith("heard: 'Yes.'\tyes"), lines[1]
+    ep = Endpointer(lambda b: float(b[0]), 0.064, 1.0, 5.0, 60.0)
+    for score in (0.2, 0.62, 0.3):
+        ep.feed(np.full(1024, score, dtype="float32"))
+    assert (round(ep.best, 2), ep.hits) == (0.62, 1), (ep.best, ep.hits)
+    return lines[0].split("\t", 4)[-1]
+check("yes/no answer: an empty one is logged with what was heard meanwhile", _answer_unheard_note)
+
+
+def _quiet_word_rule():
+    """A loud, unvoiced 0.25 s sound (like the user's recorded "Stop.") gets
+    a word check only while a yes/no answer is awaited; a click never does."""
+    from core.echo import EchoGuard
+    rng = np.random.default_rng(5)
+    def run(quiet, burst_s):
+        g = EchoGuard(state_file=None)
+        g.learn_noise([rng.normal(0, 10 ** (-55 / 20), 16000).astype("float32")])
+        checks = []
+        g.on_check = lambda audio: checks.append(len(audio))
+        g.arm()
+        g.quiet_words = quiet
+        sig = rng.normal(0, 10 ** (-55 / 20), 3 * 16000).astype("float32")
+        a = 16000
+        sig[a:a + int(burst_s * 16000)] += rng.normal(0, 10 ** (-25 / 20), int(burst_s * 16000)).astype("float32")
+        for i in range(len(sig) // 1024):
+            g.feed(100.0 + (i + 1) * 1024 / 16000, sig[i * 1024:(i + 1) * 1024])
+        return len(checks)
+    word_q, word_n, click_q = run(True, 0.25), run(False, 0.25), run(True, 0.02)
+    assert word_q == 1 and word_n == 0 and click_q == 0, (word_q, word_n, click_q)
+    return "loud 0.25 s sound: checked while awaiting yes/no, ignored otherwise; a 20 ms click: never"
+check("echo guard: short loud sounds get a word check while a yes/no is awaited", _quiet_word_rule)
+
 print("\n=== HUD (Phase 5: core/hud.py, a fake window) ===")
 import json as _json
 import re as _re
@@ -1825,7 +1980,7 @@ cc._STATE_FILE = _tmp / "jobs.json"
 FAKE_OK = ("import json, pathlib, time; time.sleep(1); pathlib.Path('index.html').write_text('<h1>cube</h1>'); "
            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
            "'result': 'Built a **glowing** cube.', 'session_id': 'sess-123'}))")
-cc.build_command = lambda exe, task, resume=None: [exe, "-c", FAKE_OK]
+cc.build_command = lambda exe, task, resume=None, **kw: [exe, "-c", FAKE_OK]
 check("delegate starts job", lambda: cc.delegate_to_claude("build a cube", name="Test Cube"))
 check("second job refused while busy", lambda: _assert(
     "busy" in cc.delegate_to_claude("another"), "not refused"))
@@ -1900,7 +2055,7 @@ check("delegate with a known name continues its session", lambda: _assert(
 # should start fresh in the same folder rather than fail.
 FAKE_GONE = ("import sys; sys.stderr.write('No conversation found with session ID: sess-123'); "
              "sys.exit(1)")
-cc.build_command = lambda exe, task, resume=None: [exe, "-c", FAKE_GONE if resume else FAKE_OK]
+cc.build_command = lambda exe, task, resume=None, **kw: [exe, "-c", FAKE_GONE if resume else FAKE_OK]
 cc.refine_claude_job("test cube", "make it blue")
 cc.wait_for_jobs(60)
 _fresh = cc.pop_finished()
@@ -1910,18 +2065,194 @@ check("expired session -> fresh start in the same folder", lambda: _assert(
 
 FAKE_LIMIT = ("import json; print(json.dumps({'type': 'result', 'subtype': 'error', "
               "'is_error': True, 'result': 'Claude usage limit reached. Resets at 5pm.'}))")
-cc.build_command = lambda exe, task, resume=None: [exe, "-c", FAKE_LIMIT]
+cc.build_command = lambda exe, task, resume=None, **kw: [exe, "-c", FAKE_LIMIT]
 cc.delegate_to_claude("anything", name="limited")
 cc.wait_for_jobs(60)
 _failed = cc.pop_finished()
 check("usage limit reported plainly", lambda: _assert(
     _failed[0]["status"] == "failed" and "usage limit" in _failed[0]["result"], _failed))
 
+print("\n=== Phase 7: Claude jobs survive JARVIS closing ===")
+# 10 Dec: a HUD build finished a minute after JARVIS was closed; its record
+# was only ever saved on finish, so it was lost (no session, no announcement).
+_real_build = _orig[1]
+def _session_chosen_up_front():
+    cmd = _real_build("claude", "build it", None, session_id="1234-abcd")
+    assert cmd[cmd.index("--session-id") + 1] == "1234-abcd", cmd
+    resumed = _real_build("claude", "change it", "old-sess", session_id="old-sess")
+    assert "--session-id" not in resumed and resumed[resumed.index("--resume") + 1] == "old-sess"
+    return "new jobs get --session-id; resumed ones keep --resume"
+check("the session id is chosen when the job starts", _session_chosen_up_front)
+
+FAKE_SLOW = ("import json, pathlib, time; time.sleep(1.5); pathlib.Path('index.html').write_text('<h1>x</h1>'); "
+             "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Built.'}))")
+_cmds = []
+cc.build_command = lambda exe, task, resume=None, **kw: _cmds.append(kw) or [exe, "-c", FAKE_SLOW]
+def _saved_at_start():
+    cc.delegate_to_claude("build a hud", name="saved early")
+    time.sleep(0.5)
+    data = json.loads(cc._STATE_FILE.read_text(encoding="utf-8"))
+    rec = max(data["jobs"].values(), key=lambda j: j["id"])
+    assert rec["status"] == "running" and rec["pid"] and rec["session_id"], rec
+    assert _cmds[-1].get("session_id") == rec["session_id"], (_cmds, rec)
+    cc.wait_for_jobs(60)
+    done = cc.pop_finished()
+    assert done[0]["session_id"] == rec["session_id"], done      # kept: no id in the output
+    return f"on disk while running, with pid {rec['pid']} and its session id"
+check("a job's record is saved the moment it starts", _saved_at_start)
+
+_home = Path(tempfile.mkdtemp())                     # a fake ~/.claude
+_real_home = cc._claude_home
+cc._claude_home = lambda: _home
+def _fresh_ws() -> Path:
+    """Each recovery check gets its own workspace: recover() adopts every
+    folder in it that has no record."""
+    ws = Path(tempfile.mkdtemp(dir=_tmp))
+    cc._workspace_root = lambda: ws
+    cc._jobs.clear()
+    cc._finished.clear()
+    return ws
+def _fake_session(workdir, sid, task, result, outs, when=None):
+    """A Claude Code session file shaped like the real ones (10 Dec)."""
+    when = when or dt_mod.datetime.now(dt_mod.timezone.utc)
+    folder = cc._session_dir(workdir)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = when.isoformat().replace("+00:00", "Z")
+    lines = [{"type": "queue-operation", "content": task, "sessionId": sid},
+             {"type": "user", "timestamp": stamp, "message": {"role": "user", "content": task}}]
+    for i, out in enumerate(outs):
+        # One reply is stored once per content block, with the same requestId.
+        for block in ("thinking", "text"):
+            lines.append({"type": "assistant", "timestamp": stamp, "requestId": f"req{i}",
+                          "message": {"content": [{"type": block, "text": result if block == "text" else ""}],
+                                      "usage": {"output_tokens": out}}})
+    lines.append({"type": "cost-state", "sessionId": sid})
+    (folder / f"{sid}.jsonl").write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+import datetime as dt_mod
+
+def _finished_while_off():
+    wd = _fresh_ws() / "hud-while-off"
+    wd.mkdir()
+    started = time.time() - 120
+    (wd / "index.html").write_text("<h1>hud</h1>")
+    _fake_session(wd, "sess-off", "Build an advanced HUD", "I built the **HUD** with a 3D core.", [900])
+    cc._jobs[41] = {"id": 41, "name": "hud-while-off", "task": "Build an advanced HUD",
+                    "workdir": str(wd), "kind": "workspace", "resume": None,
+                    "session_id": "sess-off", "status": "running", "result": "", "visual": None,
+                    "started": started, "finished": None, "pid": 999999, "advanced": True}
+    cc._save_state()
+    cc._jobs.clear()
+    cc._load_state()                                   # a new JARVIS starts
+    assert cc._jobs[41]["status"] == "interrupted" and not cc.running_jobs(), cc._jobs[41]
+    cc.recover()
+    job = cc._jobs[41]
+    assert job["status"] == "done" and job["while_off"] and job["visual"].endswith("index.html"), job
+    assert job["result"] == "I built the HUD with a 3D core.", job["result"]
+    announced = cc.pop_finished()
+    assert [j["id"] for j in announced] == [41], announced
+    return "settled from its folder and session file, and announced"
+check("a build that finished while JARVIS was off is picked up", _finished_while_off)
+
+def _still_running_after_restart():
+    wd = _fresh_ws() / "still-going"
+    wd.mkdir()
+    cc._jobs[42] = {"id": 42, "name": "still-going", "task": "x", "workdir": str(wd),
+                    "kind": "workspace", "resume": None, "session_id": "s42",
+                    "status": "interrupted", "unsettled": True, "result": "", "visual": None,
+                    "started": time.time() - 30, "finished": None, "pid": 4242}
+    alive = {"v": True}
+    real_alive = cc._alive
+    cc._alive = lambda job: alive["v"]
+    try:
+        cc.recover()
+        assert cc._jobs[42]["status"] == "running" and cc.running_jobs(), cc._jobs[42]
+        assert "busy" in cc.delegate_to_claude("another job"), "a second job started"
+        (wd / "index.html").write_text("<h1>done</h1>")
+        alive["v"] = False                             # its process ends
+        for _ in range(50):
+            if cc._jobs[42]["status"] != "running":
+                break
+            time.sleep(0.1)
+        job = cc._jobs[42]
+        assert job["status"] == "done" and not job["while_off"], job
+        assert [j["id"] for j in cc.pop_finished()] == [42]
+    finally:
+        cc._alive = real_alive
+    return "watched until its process ended, then announced like any job"
+check("a build still running after a restart is watched, not lost", _still_running_after_restart)
+
+def _adopted():
+    ws = _fresh_ws()
+    wd = ws / "jarvis-advanced-hud"
+    wd.mkdir()
+    (wd / "index.html").write_text("<h1>adopted</h1>")
+    _fake_session(wd, "78845200", "Build an extremely advanced HUD", "I built the HUD.", [500, 700])
+    old = ws / "old-build"
+    old.mkdir()
+    (old / "index.html").write_text("<h1>old</h1>")
+    os.utime(old / "index.html", (time.time() - 5 * 86400,) * 2)
+    cc.recover()
+    jobs = {j["name"]: j for j in cc._jobs.values()}
+    hud = jobs["jarvis-advanced-hud"]
+    assert hud["session_id"] == "78845200" and hud["task"] == "Build an extremely advanced HUD", hud
+    assert hud["status"] == "done" and hud["visual"].endswith("index.html"), hud
+    announced = [j["name"] for j in cc.pop_finished()]
+    assert "jarvis-advanced-hud" in announced and "old-build" not in announced, announced
+    assert "jarvis-advanced-hud" in cc._STATE_FILE.read_text(encoding="utf-8")
+    return "recorded with its brief and session (refine works); only recent ones announced"
+check("a workspace folder with no record is adopted", _adopted)
+
+def _usage_today():
+    out = cc.claude_usage()
+    # 900 + 500 + 700 tokens in sessions written today (each request counted once).
+    assert "2,100 tokens" in out and "/usage" in out, out
+    yesterday = dt_mod.datetime.now(dt_mod.timezone.utc) - dt_mod.timedelta(days=2)
+    _fake_session(Path(tempfile.mkdtemp()) / "other", "s-old", "old", "old", [99999], when=yesterday)
+    assert "2,100 tokens" in cc.claude_usage(), cc.claude_usage()
+    return out[:120] + "..."
+check("today's Claude usage, from Claude Code's own session records", _usage_today)
+
+def _advanced_wording():
+    said, notes = [], []
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    j.cfg = cfg
+    j.brain = types.SimpleNamespace(add_note=notes.append)
+    j.say = said.append
+    real_show = cc.show_claude_job
+    cc.show_claude_job = lambda job: "On screen now"
+    try:
+        j.announce_job({"id": 7, "name": "jarvis-hud", "status": "done", "result": "It glows.",
+                        "workdir": "w", "visual": "w/index.html", "advanced": True})
+        j.announce_job({"id": 8, "name": "solar-map", "status": "done", "result": "Done.",
+                        "workdir": "w", "visual": None, "while_off": True})
+    finally:
+        cc.show_claude_job = real_show
+    assert "advanced build of the jarvis hud is ready" in said[0] and "Claude" not in said[0], said
+    assert "finished while I was offline" in said[1], said
+    assert "never Claude" in notes[0], notes
+    return said[0]
+check("advanced builds are announced without naming Claude", _advanced_wording)
+
+def _quit_mentions_running_build():
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    j.registry = types.SimpleNamespace(loaded=["claude_code"])
+    real = cc.running_jobs
+    cc.running_jobs = lambda: [{"name": "jarvis-hud"}]
+    try:
+        line = j._builds_still_running()
+    finally:
+        cc.running_jobs = real
+    assert "jarvis hud build is still going" in line, line
+    return line.strip()
+check("powering down mentions a build still running", _quit_mentions_running_build)
+cc._claude_home = _real_home
+
 cc.find_claude, cc.build_command, cc._workspace_root, cc._STATE_FILE, _saved_jobs = _orig
 cc._jobs.clear()
 cc._jobs.update(_saved_jobs)
 import shutil as _sh
 _sh.rmtree(_tmp, ignore_errors=True)
+_sh.rmtree(_home, ignore_errors=True)
 
 print("\n=== Phase 3: background tasks ===")
 from core import background as bg
@@ -2473,6 +2804,831 @@ def _labels():
     return got
 check("error labels: a certificate failure isn't '[SSL' or 'busy'", _labels)
 
+print("\n=== Phase 7: UI builder (fake windows, fake designer) ===")
+import re as _re
+from skills import visuals as vz
+from skills import ui_builder as ub
+
+
+class _FakeEvents:
+    def __init__(self):
+        self.closed = self
+
+    def __iadd__(self, fn):
+        return self
+
+
+class _FakeWindow:
+    """Stands in for a pywebview window: records what it's told, and answers
+    the error probe from the page it 'shows' (a page containing BROKEN
+    reports an error, EMPTY shows nothing)."""
+    made: list = []
+
+    def __init__(self, title, url, hidden):
+        self.title, self.url, self.hidden, self.calls = title, url, hidden, []
+        self.events = _FakeEvents()
+        _FakeWindow.made.append(self)
+
+    def load_url(self, url):
+        self.url = url
+        self.calls.append("load")
+
+    def show(self):
+        self.hidden = False
+        self.calls.append("show")
+
+    def set_title(self, t):
+        self.title = t
+
+    def restore(self):
+        pass
+
+    def destroy(self):
+        self.calls.append("destroy")
+
+    def evaluate_js(self, _js):
+        from urllib.parse import unquote, urlparse
+        text = Path(unquote(urlparse(self.url).path).lstrip("/")).read_text(encoding="utf-8")
+        page_id = _re.search(r"id:'([0-9a-f]+)'", text)
+        body = text.split("</head>")[-1]
+        return json.dumps({"id": page_id.group(1) if page_id else None, "ready": "complete",
+                           "errors": ["ReferenceError: oops is not defined"] if "BROKEN" in body else [],
+                           "content": 0 if "EMPTY" in body else 5})
+
+
+_fake_webview = types.ModuleType("webview")
+_fake_webview.create_window = lambda title, url=None, html=None, hidden=False, **kw: _FakeWindow(title, url, hidden)
+_real_webview = sys.modules.get("webview")
+sys.modules["webview"] = _fake_webview
+_vis_dir = Path(tempfile.mkdtemp())
+_real_vis_dir = vz._visuals_dir
+vz._visuals_dir = lambda: _vis_dir
+vz._windows.clear()
+vz._spare.clear()
+
+
+def _assembled():
+    page = vz.assemble('<jv-app title="T"><jv-chart type="bar" labels=\'["a"]\' series=\'[1]\'></jv-chart></jv-app>'
+                       '<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>', "T")
+    assert vz.libraries_used('<jv-chart>') == ["chart"], vz.libraries_used('<jv-chart>')
+    # Each library's own header (the kit's comments name all three).
+    assert ("Chart.js v4.4.1" in page and "a JS library for interactive maps" not in page
+            and "Three.js Authors" not in page), "libs"
+    assert "cdn.jsdelivr" not in page, "CDN tag left in"
+    head = page.split("<head>", 1)[1]
+    assert head.lstrip().startswith('<meta charset="utf-8"><script>window.__jv={errors:[]'), head[:80]
+    # Collector, Chart.js, kit: an unescaped "</script" inside one would end its tag early.
+    assert page.count("</script>") == 3, page.count("</script>")
+    lib_dir, real_ui = Path(tempfile.mkdtemp()), vz.UI_DIR
+    (lib_dir / "lib.js").write_text('var s = "</script>";', encoding="utf-8")
+    vz.UI_DIR = lib_dir
+    try:
+        assert vz._asset.__wrapped__("lib.js") == 'var s = "<\\/script>";'
+    finally:
+        vz.UI_DIR = real_ui
+    assert vz.assemble("<h1>x</h1>", kit=False) == "<h1>x</h1>"
+    three = vz.assemble("<jv-scene preset='globe'></jv-scene>")
+    assert "Three.js Authors" in three and "Chart.js v4.4.1" not in three
+    return f"chart page {len(page) // 1024} KB: only Chart.js inlined, CDN tag dropped, error collector first"
+check("pages carry the kit and only the libraries they use", _assembled)
+
+
+def _fences():
+    assert vz.strip_fences("```html\n<div>x</div>\n```") == "<div>x</div>"
+    assert vz.strip_fences("Here is your page:\n<!doctype html><html></html>").startswith("<!doctype")
+    return "markdown fences and chatter removed"
+check("a model's page is cleaned of fences and chatter", _fences)
+
+
+def _one_window_per_name():
+    _FakeWindow.made.clear()
+    first = vz.show_visual("<jv-app title='A'><jv-panel title='p'>hi</jv-panel></jv-app>", "A", "dash")
+    second = vz.show_visual("<jv-app title='A'><jv-panel>BROKEN</jv-panel></jv-app>", "A", "dash")
+    assert len(_FakeWindow.made) == 1 and "load" in _FakeWindow.made[0].calls, _FakeWindow.made
+    assert first.startswith("Displayed") and "ReferenceError" in second, (first, second)
+    return "the second showing reloaded the same window; its error came back: " + second[:60]
+check("show_visual: one window per name, errors reported back", _one_window_per_name)
+
+
+class _FakeDesigner:
+    def __init__(self, *pages):
+        self.pages, self.prompts = list(pages), []
+
+    def generate(self, contents, config, models=None):
+        self.prompts.append(contents)
+        return types.SimpleNamespace(text=self.pages.pop(0)), "fake-designer"
+
+
+GOOD = ("<jv-app title='Ops'><jv-grid cols='12'><jv-panel title='Core' span='12'><jv-gauge value='5'></jv-gauge>"
+        + "<jv-stat label='Load' value='42'></jv-stat>" * 6 + "</jv-panel></jv-grid></jv-app>")
+
+
+def _detailed_fixes_once():
+    _FakeWindow.made.clear()
+    llm = _FakeDesigner("```html\n" + GOOD.replace("Core", "BROKEN") + "\n```", GOOD)
+    spoken, note = ub._detailed("ops-board", "Ops Board", "An ops board.", None, llm=llm)
+    w = _FakeWindow.made[-1]
+    assert spoken == "the Ops Board is on screen." and not w.hidden, (spoken, w.hidden)
+    assert "after fixing" in note and "ReferenceError" in note and "build_ui(name='ops-board'" in note, note
+    assert len(llm.prompts) == 2 and "reported" in llm.prompts[1][-1].parts[0].text, llm.prompts
+    assert "BROKEN" not in vz.source_path("ops-board").read_text(encoding="utf-8")
+    assert vz.read_visual("ops-board").startswith("<jv-app"), "read_visual should give the source"
+    return note[:110]
+check("detailed build: checked hidden, fixed once by the designer, then shown", _detailed_fixes_once)
+
+
+def _change_uses_saved_source():
+    llm = _FakeDesigner(GOOD.replace("Ops", "Ops v2"))
+    ub._detailed("ops-board", "Ops Board", "Make the title say v2.", ub._previous("ops-board"), llm=llm)
+    prompt = llm.prompts[0][0]
+    assert "The page as it is now" in prompt and "<jv-gauge" in prompt and "v2" in prompt, prompt[:200]
+    assert len([w for w in _FakeWindow.made if not w.hidden]) >= 1
+    return "the designer got the current page plus the change"
+check("changing a page starts from its saved source", _change_uses_saved_source)
+
+
+def _build_ui_returns_at_once():
+    started = []
+    real_run = ub.background.run
+    ub.background.run = lambda label, work: started.append(label) or 1
+    try:
+        out = ub.build_ui("A mission dashboard with three panels.", name="Mission Board")
+        again = ub.build_ui("Same again.", name="mission board")
+    finally:
+        ub.background.run = real_run
+        ub._building.clear()
+    assert started == ["Mission Board display"] and "being built" in out and "already being built" in again, (started, out, again)
+    assert "Claude" not in out
+    return out[:90]
+check("build_ui returns at once; the same page isn't started twice", _build_ui_returns_at_once)
+
+
+def _advanced_never_says_claude():
+    from skills import claude_code as cc
+    ws = Path(tempfile.mkdtemp())
+    real = (cc.find_claude, cc._workspace_root, cc._start, cc._find)
+    started = []
+    cc.find_claude = lambda: "claude"
+    cc._workspace_root = lambda: ws
+    cc._find = lambda ref: None
+    cc._start = lambda task, name, workdir, kind, resume=None, advanced=False: started.append(
+        (task, name, workdir, advanced)) or "Started the advanced build."
+    try:
+        out = ub.build_ui("Make the ops board far more advanced and cinematic.", name="ops-board", level="advanced")
+    finally:
+        cc.find_claude, cc._workspace_root, cc._start, cc._find = real
+    task, name, workdir, advanced = started[0]
+    assert advanced and name == "ops-board" and "ADVANCED UI build" in task, started
+    assert (workdir / "previous-version.html").is_file() and "previous-version.html" in task
+    return "handed over with advanced=True and the simpler version beside it"
+check("advanced level: the heavy builder, flagged so it's never called Claude", _advanced_never_says_claude)
+
+
+def _advanced_message():
+    from skills import claude_code as cc
+    tmp = Path(tempfile.mkdtemp())
+    real = (cc.find_claude, cc.build_command, cc._STATE_FILE, dict(cc._jobs))
+    cc.find_claude = lambda: sys.executable
+    cc.build_command = lambda exe, task, resume=None, **kw: [exe, "-c", "print('{}')"]
+    cc._STATE_FILE = tmp / "jobs.json"
+    cc._jobs.clear()
+    try:
+        out = cc._start("x", "adv-test", tmp, kind="workspace", advanced=True)
+        cc.wait_for_jobs(30)
+        cc.pop_finished()
+    finally:
+        cc.find_claude, cc.build_command, cc._STATE_FILE, saved = real
+        cc._jobs.clear()
+        cc._jobs.update(saved)
+    assert "shifting to advanced functionalities" in out and "Never mention Claude" in out, out
+    return out[:100]
+check("the advanced build tells the model what to say", _advanced_message)
+
+
+def _auto_advanced_for_advanced_pages():
+    from skills import claude_code as cc
+    real_find, real_adv = cc._find, ub._advanced
+    calls = []
+    cc._find = lambda ref: {"name": "hud", "kind": "workspace", "advanced": True, "status": "done"}
+    ub._advanced = lambda handle, request, previous: calls.append(handle) or "advanced"
+    try:
+        out = ub.build_ui("Make the reactor red.", name="hud")
+    finally:
+        cc._find, ub._advanced = real_find, real_adv
+    assert out == "advanced" and calls == ["hud"], (out, calls)
+    return "a change to an advanced page goes back to the advanced builder"
+check("changing an advanced page keeps it advanced", _auto_advanced_for_advanced_pages)
+
+
+def _advanced_only_when_asked():
+    """The user's rule: detailed by default, advanced when they ask for more.
+    Live (10 Dec), 'build your UI, the best UI' went straight to advanced."""
+    real = (ub._reg, ub._advanced, ub.background.run)
+    went = []
+    ub._advanced = lambda handle, request, previous: went.append(("advanced", handle)) or "advanced"
+    ub.background.run = lambda label, work: went.append(("detailed", label)) or 1
+    try:
+        ub._reg = types.SimpleNamespace(user_text="Can we build your UI, the best UI? Sci-fi, please.")
+        out = ub.build_ui("A sci-fi HUD.", name="hud-rule", level="advanced")
+        ub._building.clear()
+        assert went[-1][0] == "detailed" and "didn't ask for the advanced one" in out, (went, out)
+        ub._reg = types.SimpleNamespace(user_text="This still looks very, very simple. I want advanced features.")
+        vz.source_path("hud-rule").write_text("<jv-app></jv-app>", encoding="utf-8")   # the detailed one exists
+        ub.build_ui("Far richer.", name="hud-rule")                                # model forgot the level
+        assert went[-1] == ("advanced", "hud-rule"), went
+        ub._reg = types.SimpleNamespace(user_text="")                               # no brain: trust the level
+        ub.build_ui("x", name="other-page", level="advanced")
+        assert went[-1] == ("advanced", "other-page"), went
+    finally:
+        ub._reg, ub._advanced, ub.background.run = real
+        ub._building.clear()
+    return "'the best UI' -> detailed; 'still very simple' on a built page -> advanced, even unasked"
+check("advanced only when the user asks for more (their words, not the model's)", _advanced_only_when_asked)
+
+check("list_visuals hides sources and the warm-up page", lambda: _assert(
+    ".src" not in vz.list_visuals() and "_blank" not in vz.list_visuals() and "ops-board" in vz.list_visuals(),
+    vz.list_visuals()))
+
+vz._visuals_dir = _real_vis_dir
+vz._windows.clear()
+if _real_webview is not None:
+    sys.modules["webview"] = _real_webview
+else:
+    sys.modules.pop("webview", None)
+_sh.rmtree(_vis_dir, ignore_errors=True)
+
+print("\n=== Phase 7: real maps (fake router, Overpass and Open-Meteo) ===")
+from skills import maps as mp
+
+# A straight test road going north, 0.01 degrees (~1.1 km) a point.
+_ROAD = [(18.50 + i * 0.01, 73.85) for i in range(0, 101)]
+
+
+def _polyline_round_trip():
+    enc = mp.encode_polyline(_ROAD[:5], precision=6)
+    back = mp.decode_polyline(enc, precision=6)
+    assert all(abs(a[0] - b[0]) < 1e-6 and abs(a[1] - b[1]) < 1e-6 for a, b in zip(back, _ROAD[:5])), back
+    line = mp.Line(_ROAD)
+    km, off = line.nearest((19.0, 73.86))
+    assert 109 < line.total < 113 and 54 < km < 57 and 1.0 < off < 1.1, (line.total, km, off)
+    pieces = line.pieces(30)
+    assert len(pieces) == 4 and pieces[0][0] == 0 and pieces[-1][1] == len(line.thin), pieces
+    return f"{line.total:.1f} km road, a place 1.05 km off it at km {km:.0f}, {len(pieces)} stretches"
+check("route geometry: polylines, km along, distance off, stretches", _polyline_round_trip)
+
+
+class _Resp:
+    def __init__(self, data, ctype="application/json", status=200):
+        self._data, self.status_code = data, status
+        self.headers = {"content-type": ctype}
+        self.text = data if isinstance(data, str) else json.dumps(data)
+
+    def json(self):
+        return self._data
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+def _valhalla_then_backup():
+    real_post, real_get = mp._session.post, mp._session.get
+    shape = mp.encode_polyline(_ROAD, precision=6)
+    trip = {"trip": {"legs": [{"shape": shape, "maneuvers": [
+        {"street_names": ["Old NH4"], "length": 80.0}, {"street_names": ["NH48"], "length": 31.0}]}],
+        "summary": {"length": 111.2, "time": 4 * 3600}}}
+    mp._session.post = lambda url, json=None, timeout=0, **kw: _Resp(trip)
+    try:
+        r = mp.road_route([_ROAD[0], _ROAD[-1]], "motorbike")
+        assert r["router"] == "Valhalla" and r["roads"][0] == ("Old NH4", 80.0) and len(r["coords"]) == 101, r["roads"]
+        mp._session.post = lambda *a, **k: (_ for _ in ()).throw(ConnectionError("down"))
+        mp._session.get = lambda url, params=None, timeout=0, **kw: _Resp({"code": "Ok", "routes": [
+            {"distance": 111000, "duration": 7200, "geometry": {"coordinates": [[p[1], p[0]] for p in _ROAD]}}]})
+        b = mp.road_route([_ROAD[0], _ROAD[-1]], "motorbike")
+        assert b["router"] == "OSRM" and "two-wheelers are banned" in b["warning"], b.get("warning")
+    finally:
+        mp._session.post, mp._session.get = real_post, real_get
+    return "Valhalla's motorcycle route with its main roads; OSRM backup warns about banned roads"
+check("road routes: Valhalla first, OSRM backup with a warning for bikes", _valhalla_then_backup)
+
+
+def _places_filtered_and_thinned():
+    line = mp.Line(_ROAD)
+    els = [{"type": "node", "id": 1, "lat": 18.60, "lon": 73.855, "tags": {"amenity": "fuel", "brand": "HP"}},
+           {"type": "node", "id": 2, "lat": 18.60, "lon": 73.95, "tags": {"amenity": "fuel"}},          # 10 km off
+           {"type": "node", "id": 3, "lat": 18.70, "lon": 73.851, "tags": {"place": "village"}},         # no name
+           {"type": "way", "id": 4, "center": {"lat": 18.80, "lon": 73.86}, "tags": {"natural": "water", "name": "Lake X"}}]
+    els += [{"type": "node", "id": 100 + i, "lat": 18.91 + i * 0.001, "lon": 73.851,    # km 45.5-46.4
+             "tags": {"amenity": "hospital", "name": f"H{i}"}} for i in range(9)]
+    real = mp._overpass
+    mp._overpass = lambda bbox, first=0: els
+    try:
+        got = mp.places_in_piece(line, 0, len(line.thin))
+    finally:
+        mp._overpass = real
+    kinds = [p["kind"] for p in got]
+    assert kinds.count("fuel") == 1 and got[0]["detail"] == "HP" and "village" not in kinds, got
+    assert kinds.count("water") == 1 and kinds.count("hospital") == 2, kinds     # 9 in one 5 km stretch -> 2
+    return f"{len(got)} kept: far-off fuel and a nameless village dropped, 9 hospitals in 5 km thinned to 2"
+check("places: only near the road, named, and thinned through towns", _places_filtered_and_thinned)
+
+
+def _summary_warns_of_gaps():
+    plan = {"km": 300, "provider": "OpenStreetMap", "days": [{"day": 1, "end": "Jalna"}, {"day": 2, "end": "Nagpur"}],
+            "weather": [{"max": 31, "rain": 10}, {"max": 33, "rain": 40}],
+            "places": [{"kind": "fuel", "km": 20}, {"kind": "fuel", "km": 140}, {"kind": "food", "km": 30}]}
+    out = mp._summary(plan)
+    assert "2 fuel stations" in out and "no fuel for 160 kilometres" in out and "Day 1 ends at Jalna" in out, out
+    assert "40 percent chance of rain" in out
+    return out[:100]
+check("the spoken summary flags long gaps with no fuel listed", _summary_warns_of_gaps)
+
+
+def _plan_route_end_to_end():
+    tmp = Path(tempfile.mkdtemp())
+    saved = {}
+    patches = {
+        "find_place": lambda n: {"A": (18.5, 73.85, "Alpha, State, India"), "B": (19.5, 73.85, "Beta, State, India")}[n],
+        "road_route": lambda pts, v: {"coords": _ROAD, "km": 111.2, "hours": 4.0, "roads": [("Old NH4", 80.0)],
+                                      "router": "Valhalla"},
+        "_town_near": lambda lat, lon: "Midtown",
+        "_elevation": lambda line: {"km": [0, 111], "m": [500, 600], "climb": 100, "highest": 600,
+                                    "highest_km": 111, "lowest": 500},
+        "_weather": lambda spots: [{"place": "Alpha", "date": "2026-12-11", "max": 30, "min": 18, "rain": 0, "sky": "clear sky"}],
+        "places_in_piece": lambda line, lo, hi, server=0: [{"id": f"n{lo}", "kind": "fuel", "name": "Pump", "lat": line.thin[lo][0],
+                                                             "lon": 73.85, "km": line.thin_km[lo], "off": 0.1, "detail": ""}],
+        "_cache_file": lambda key: tmp / f"{key}.json",
+        "_place_search": lambda name: [],
+        "_nominatim": lambda q: [],
+    }
+    real = {k: getattr(mp, k) for k in patches}
+    real_vis = (mp.visuals.save_page, mp.visuals.present, mp.visuals.run_js, mp.background.run)
+    started = []
+    for k, v in patches.items():
+        setattr(mp, k, v)
+    mp.visuals.save_page = lambda name, html, title, kit=True, keep_source=True: saved.setdefault(name, []).append(html) or tmp / "p.html"
+    mp.visuals.present = lambda name, path, title, wait_errors=True: []
+    pushed = []
+    mp.visuals.run_js = lambda name, js: pushed.append(js)
+    mp.background.run = lambda label, work: started.append(work) or 1
+    try:
+        first = mp.plan_route("A", "B", vehicle="bike", daily_km=60)
+        assert "111 km by motorbike" in first and "two-wheelers are banned" in first and "2 days" in first, first
+        assert "travelmode=two-wheeler" in first and started, first
+        page = saved["route-alpha-beta"][0]
+        assert '"route": [[18.5, 73.85]' in page and "</script" not in page.split("const D = ")[1].split(";\n")[0], "page data"
+        spoken, note = started[0]()
+        assert "fuel stations" in spoken and "Day 1 ends at Midtown" in spoken, spoken
+        assert any("addPlaces" in js for js in pushed) and any("setElevation" in js for js in pushed), pushed[:3]
+        again = mp.plan_route("A", "B", vehicle="bike", daily_km=60)
+        assert len(started) == 1 and "on the map" in again, again                 # cached: no second fetch
+    finally:
+        for k, v in real.items():
+            setattr(mp, k, v)
+        mp.visuals.save_page, mp.visuals.present, mp.visuals.run_js, mp.background.run = real_vis
+        _sh.rmtree(tmp, ignore_errors=True)
+    return first[:120]
+check("plan_route: route on screen at once, places after, then cached", _plan_route_end_to_end)
+
+
+def _misheard_places():
+    def om(name, country, code, pop=None, fc="PPL", admin1="", lat=0.0, lon=0.0):
+        return {"name": name, "country": country, "country_code": code, "population": pop,
+                "feature_code": fc, "admin1": admin1, "latitude": lat, "longitude": lon}
+    searches = {   # shaped like Open-Meteo's real answers on 11 Dec
+        "Kune": [om("Xinyuan", "China", "CN", 282718, "PPLA3"), om("Kunē", "Ethiopia", "ET"),
+                 om("Kūne", "India", "IN", None, "PPL", "Maharashtra", 18.75, 73.38),
+                 om("Kune", "Japan", "JP")],
+        "Nakura": [om("Naqāreh", "Iran", "IR"), om("Nagura", "Japan", "JP")],
+        "Nashik": [om("Nashik", "India", "IN", 1486053, "PPLA2", "Maharashtra", 20.0, 73.8)],
+        "Kanpur": [om("Kanpur", "India", "IN", 2920067, "PPLA2", "Uttar Pradesh", 26.5, 80.3)],
+        "Lisbon": [om("Lisbon", "Portugal", "PT", 517802, "PPLC"), om("Lisbon", "United States", "US")],
+        "Paris": [om("Paris", "France", "FR", 2138551, "PPLC")],
+    }
+    noms = {"Lonavala, India": [
+                {"name": "Lonavala", "addresstype": "railway", "lat": "1", "lon": "1", "display_name": "Lonavala station"},
+                {"name": "Lonavala", "addresstype": "town", "lat": "18.75", "lon": "73.40",
+                 "display_name": "Lonavala, Mawal Subdistrict, Pune, Maharashtra, India"}],
+            "Lisbon, India": [{"name": "Lisbon", "addresstype": "road", "lat": "1", "lon": "1",
+                               "display_name": "Lisbon, Shastri Nagar Lane 2"}]}
+    finds = {"Pune, India": (18.52, 73.86, "Pune, Maharashtra, India"),
+             "Nagpur, India": (21.15, 79.09, "Nagpur, Maharashtra, India"),
+             "Kune, Maharashtra": (18.75, 73.38, "Kūne, Maharashtra, India")}
+    patches = {"_place_search": lambda n: searches.get(n, []), "_nominatim": lambda q: noms.get(q, []),
+               "find_place": lambda n: finds.get(n), "usual_places": lambda: ["Pune", "Nagpur"],
+               "_home_country": lambda: "India",
+               "road_route": lambda pts, v: (_ for _ in ()).throw(AssertionError("routed"))}
+    real = {k: getattr(mp, k) for k in patches}
+    for k, v in patches.items():
+        setattr(mp, k, v)
+    try:
+        hit, note = mp.resolve_place("Kune", True)
+        assert hit[2].startswith("Pune") and "Heard 'Kune'" in note and "'Kune, Maharashtra'" in note, (hit, note)
+        hit, note = mp.resolve_place("Nakura", True)                   # 11 Dec: a town in Iran
+        assert hit[2].startswith("Nagpur") and "Nakura" in note, (hit, note)
+        hit, note = mp.resolve_place("Nakhpur", True)                  # nothing by that name anywhere
+        assert hit[2].startswith("Nagpur"), hit
+        hit, note = mp.resolve_place("Kanpur", True)                   # sounds like Nagpur, but a big city
+        assert hit[2].startswith("Kanpur") and not note, (hit, note)
+        assert mp.resolve_place("Nashik", True)[0][2].startswith("Nashik")
+        assert mp.resolve_place("Lonavala", True)[0][:2] == (18.75, 73.40)     # the town, not the station
+        assert mp.resolve_place("Kune, Maharashtra", True)[0][2].startswith("Kūne")   # said precisely
+        hit, note = mp.resolve_place("Lisbon", True)                   # a lane in India doesn't count
+        assert hit is None and "Portugal" in note and "'Lisbon, Portugal'" in note, (hit, note)
+        assert not mp._at_home("Paris", "India") and mp._at_home("Kune", "India")
+        assert mp.resolve_place("Paris", False)[0] is not None          # a trip abroad stays abroad
+        out = mp.plan_route("Pune", "Lisbon", vehicle="bike")
+        assert "Couldn't find 'Lisbon' in India" in out, out            # asked, nothing drawn
+    finally:
+        for k, v in real.items():
+            setattr(mp, k, v)
+    return "Kune -> Pune, Nakura / Nakhpur -> Nagpur, Kanpur and Lonavala kept, Lisbon asked"
+check("plan_route: misheard places become the user's usual ones, never a village abroad", _misheard_places)
+
+print("\n=== Phase 7: Google apps (fake browser, fake Google services) ===")
+from skills import google_links as gl
+from skills import google_services as gs
+
+
+def _links():
+    url, what = gl.link("gmail_compose", to="a@b.com", subject="Trip plan", body="See you")
+    assert url.startswith("https://mail.google.com/mail/?") and "su=Trip+plan" in url and "to=a%40b.com" in url, url
+    url, _ = gl.link("calendar_event", subject="Ride", start="2026-12-12T06:30", end="2026-12-12T18:00")
+    assert "dates=20261212T063000%2F20261212T180000" in url and "text=Ride" in url, url
+    url, _ = gl.link("maps_directions", origin="Pune", destination="Nagpur", mode="bike")
+    assert "travelmode=two-wheeler" in url and "destination=Nagpur" in url, url
+    url, _ = gl.link("translate", query="good morning", language="Hindi")
+    assert "tl=hi" in url and "text=good%20morning" in url, url
+    assert gl.link("nonsense")[0] == "" and "calendar_event" in gl.link("nonsense")[1]
+    assert gl.link("calendar_event", subject="x")[0] == ""            # no start time
+    opened = []
+    real = gl.webbrowser.open
+    gl.webbrowser.open = lambda u, new=0: opened.append(u) or True
+    try:
+        out = gl.open_google("gmail_compose", to="a@b.com", subject="Hi", body="x")
+    finally:
+        gl.webbrowser.open = real
+    assert opened and "nothing was sent" in out, out
+    return out
+check("Google links: the apps open ready-filled, nothing sent or saved", _links)
+
+
+def _doc_markdown():
+    reqs = gs.doc_requests("# Plan\nIntro with **bold** 😀 text\n- one\n- two\n1. first\n2. second\nEnd", 1)
+    assert reqs[0]["insertText"]["text"].startswith("Plan\nIntro with bold 😀 text\none\n"), reqs[0]
+    heads = [r for r in reqs if "updateParagraphStyle" in r]
+    assert heads[0]["updateParagraphStyle"]["paragraphStyle"]["namedStyleType"] == "HEADING_1"
+    lists = [r["createParagraphBullets"] for r in reqs if "createParagraphBullets" in r]
+    assert [l["bulletPreset"] for l in lists] == ["BULLET_DISC_CIRCLE_SQUARE", "NUMBERED_DECIMAL_ALPHA_ROMAN"], lists
+    # "Plan\n" is 5 units; "Intro with " 11 more: bold starts at 1 + 5 + 11.
+    bold = next(r["updateTextStyle"]["range"] for r in reqs if "updateTextStyle" in r)
+    assert bold == {"startIndex": 17, "endIndex": 21}, bold
+    # "Intro with bold 😀 text" is 23 UTF-16 units (the emoji is two), plus its
+    # newline: the first bullet starts at 1 + 5 + 24 and the list spans two lines.
+    assert lists[0]["range"] == {"startIndex": 30, "endIndex": 38}, lists[0]["range"]
+    return "headings, one bulleted and one numbered list, bold, UTF-16 positions"
+check("Google Docs: simple Markdown becomes the right API requests", _doc_markdown)
+
+
+def _sheet_rows():
+    assert gs._rows('[{"day": 1, "km": 350}, {"day": 2, "km": 362}]') == [["day", "km"], [1, 350], [2, 362]]
+    assert gs._rows("a, b\n1, 2") == [["a", "b"], ["1", "2"]]
+    return "JSON objects get a header row; plain lines are split by commas"
+check("Google Sheets: rows from JSON or plain text", _sheet_rows)
+
+
+def _not_signed_in():
+    real = gs._token_path
+    gs._token_path = lambda: Path(tempfile.mkdtemp()) / "token.json"
+    gs._services.clear()
+    try:
+        out = gs.get_calendar_events()
+        out2 = gs.create_google_doc("x", "y")
+    finally:
+        gs._token_path = real
+    assert "--google-signin" in out and "--google-signin" in out2, (out, out2)
+    return out
+check("Google tools without a sign-in say how to sign in (no browser pops up)", _not_signed_in)
+
+
+def _sign_in_blocked():
+    import contextlib
+    import io
+    import types as _t
+
+    class _TimeoutError(Exception):
+        pass
+
+    class _Flow:
+        @classmethod
+        def from_client_secrets_file(cls, path, scopes):
+            return cls()
+
+        def run_local_server(self, **kw):
+            assert kw.get("timeout_seconds"), kw          # never waits forever
+            raise _TimeoutError("Timed out waiting for response from authorization server")
+
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / "credentials.json").write_text("{}", encoding="utf-8")
+    flow_mod = _t.ModuleType("google_auth_oauthlib.flow")
+    flow_mod.InstalledAppFlow = _Flow
+    saved = {k: sys.modules.get(k) for k in ("google_auth_oauthlib", "google_auth_oauthlib.flow")}
+    sys.modules["google_auth_oauthlib"] = _t.ModuleType("google_auth_oauthlib")
+    sys.modules["google_auth_oauthlib.flow"] = flow_mod
+    real = gs._creds_path, gs._token_path
+    gs._creds_path, gs._token_path = (lambda: tmp / "credentials.json"), (lambda: tmp / "token.json")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            out = gs.sign_in()
+    finally:
+        gs._creds_path, gs._token_path = real
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    assert "Access blocked" in printed.getvalue(), printed.getvalue()
+    assert "Publish app" in out and "Test users" in out and "Timed out" in out, out
+    assert not (tmp / "token.json").exists()
+    return out[:90] + "..."
+check("Google sign-in blocked or timed out: says how to fix it (Publish app / Test users)", _sign_in_blocked)
+
+
+def _sign_in_ran_out():
+    import types as _t
+
+    class RefreshError(Exception):
+        pass
+
+    class _Creds:
+        valid, expired, refresh_token = False, True, "r"
+
+        def has_scopes(self, scopes):
+            return True
+
+        def refresh(self, request):
+            raise RefreshError("invalid_grant: Token has been expired or revoked.")
+
+    class _CredClass:
+        @staticmethod
+        def from_authorized_user_file(path, scopes):
+            return _Creds()
+
+    mods = {
+        "google.auth": _t.ModuleType("google.auth"),
+        "google.auth.transport": _t.ModuleType("google.auth.transport"),
+        "google.auth.transport.requests": _t.ModuleType("google.auth.transport.requests"),
+        "google.auth.exceptions": _t.ModuleType("google.auth.exceptions"),
+        "google.oauth2": _t.ModuleType("google.oauth2"),
+        "google.oauth2.credentials": _t.ModuleType("google.oauth2.credentials"),
+    }
+    mods["google.auth.transport.requests"].Request = lambda: None
+    mods["google.auth.exceptions"].RefreshError = RefreshError
+    mods["google.oauth2.credentials"].Credentials = _CredClass
+    saved = {k: sys.modules.get(k) for k in mods}
+    sys.modules.update(mods)
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / "token.json").write_text("{}", encoding="utf-8")
+    real = gs._token_path, gs._signin_path
+    gs._token_path, gs._signin_path = (lambda: tmp / "token.json"), (lambda: tmp / "google_signin.json")
+    try:
+        try:
+            gs._credentials()
+            raise AssertionError("an expired sign-in passed")
+        except gs.NotSignedIn as e:
+            out = str(e)
+        assert gs.signed_in_at() == 0.0                       # no record yet
+        (tmp / "google_signin.json").write_text('{"signed_in": 1765400000.0}', encoding="utf-8")
+        assert gs.signed_in_at() == 1765400000.0
+    finally:
+        gs._token_path, gs._signin_path = real
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    assert "7 days" in out and "--google-signin" in out, out
+    return out
+check("Google sign-in run out after 7 days (Testing): says so, not a crash", _sign_in_ran_out)
+
+
+class _Call:
+    def __init__(self, result, log, name):
+        self.result, self.log, self.name = result, log, name
+
+    def execute(self):
+        self.log.append(self.name)
+        return self.result
+
+
+def _doc_created():
+    log, sent = [], []
+
+    class Docs:
+        def documents(self):
+            return self
+
+        def create(self, body):
+            return _Call({"documentId": "DOC123"}, log, "create")
+
+        def batchUpdate(self, documentId, body):
+            sent.append(body["requests"])
+            return _Call({}, log, "batchUpdate")
+    gs._services["docs"] = Docs()
+    try:
+        out = gs.create_google_doc("Trip", "# Day 1\n- Fuel at km 40", open_it=False)
+    finally:
+        gs._services.clear()
+    assert log == ["create", "batchUpdate"] and "DOC123/edit" in out, (log, out)
+    assert sent[0][0]["insertText"]["location"] == {"index": 1}, sent[0][0]
+    return out
+check("Google Docs: created, then written in one batch", _doc_created)
+
+
+def _my_day():
+    real = (gs._events, gs._messages, gs._tasks)
+    import skills.visuals as _v
+    real_v = (_v.save_page, _v.present)
+    pages = []
+    later = (dt_mod.datetime.now().astimezone() + dt_mod.timedelta(hours=2)).replace(microsecond=0)
+    gs._events = lambda days=1, query="", start=None: [{"id": "e1", "title": "Design review", "start": later.isoformat(),
+                                                        "time": later.strftime("%a %d %b, %I:%M %p"), "location": "", "link": ""}]
+    gs._messages = lambda q, n: [{"id": "m1", "from": "Asha", "subject": "Tickets", "snippet": "Booked", "date": ""}]
+    gs._tasks = lambda show_completed=False: [{"id": "t1", "title": "Service the bike", "due": "2000-01-01", "notes": "", "done": False}]
+    _v.save_page = lambda name, html, title, kit=True, keep_source=True: pages.append(html) or Path("x.html")
+    _v.present = lambda name, path, title, wait_errors=True: []
+    try:
+        out = gs.show_my_day()
+    finally:
+        gs._events, gs._messages, gs._tasks = real
+        _v.save_page, _v.present = real_v
+    assert "On screen" in out and "Design review" in out and "Asha" in out and "Service the bike" in out, out
+    assert '"Design review"' in pages[0] and "</script" not in pages[0].split("const D = ")[1].split(";\n")[0]
+    return out[:110]
+check("my day: calendar, inbox and tasks on one screen, summarised", _my_day)
+
+
+# The 11 Dec calendar session: every change was a delete (asked about) plus
+# a new event, the reminder never changed, and "Saturday" became Sunday.
+from core import consent as _consent
+
+_today = dt_mod.date.today()
+_sat = _today + dt_mod.timedelta(days=(5 - _today.weekday()) % 7 or 7)
+_sun = _sat + dt_mod.timedelta(days=1)
+
+
+def _at(day, h, m=0):
+    return dt_mod.datetime.combine(day, dt_mod.time(h, m)).astimezone().isoformat()
+
+
+def _ev(i, title, day, h, m=0, minutes=60, reminders=None):
+    start = dt_mod.datetime.combine(day, dt_mod.time(h, m))
+    return {"id": i, "summary": title, "start": {"dateTime": _at(day, h, m)},
+            "end": {"dateTime": (start + dt_mod.timedelta(minutes=minutes)).astimezone().isoformat()},
+            "reminders": reminders or {"useDefault": True}}
+
+
+class _FakeCalendar:
+    def __init__(self, items):
+        self.items, self.calls = items, []
+
+    def events(self):
+        return self
+
+    def list(self, **kw):
+        self.calls.append(("list", kw))
+        return _Call({"items": [dict(i) for i in self.items],
+                      "defaultReminders": [{"method": "popup", "minutes": 30}]}, [], "list")
+
+    def patch(self, calendarId, eventId, body):
+        self.calls.append(("patch", eventId, body))
+        return _Call({}, [], "patch")
+
+    def insert(self, calendarId, body):
+        self.calls.append(("insert", body))
+        return _Call({}, [], "insert")
+
+    def delete(self, calendarId, eventId):
+        self.calls.append(("delete", eventId))
+        return _Call({}, [], "delete")
+
+
+def _with_calendar(items, said, work):
+    import types as _t
+    fake = _FakeCalendar(items)
+    gs._services["calendar"] = fake
+    real_reg = gs._reg
+    gs._reg = _t.SimpleNamespace(user_text=said)
+    try:
+        return work(fake), fake
+    finally:
+        gs._services.clear()
+        gs._reg = real_reg
+
+
+def _calendar_update():
+    jarvis = _ev("e1", "Meeting with friend about Jarvis", _sat, 9, 45)
+    # "make it 10 am and the reminder 15 minutes": one patch, length kept, no delete
+    out, fake = _with_calendar([jarvis], "move the Jarvis meeting to 10 and set the reminder to 15 minutes",
+                               lambda f: gs.update_calendar_event("Jarvis meeting", start_iso=f"{_sat}T10:00",
+                                                                  reminder_minutes=15))
+    patch = [c for c in fake.calls if c[0] == "patch"]
+    assert len(patch) == 1 and not [c for c in fake.calls if c[0] in ("delete", "insert")], fake.calls
+    body = patch[0][2]
+    assert body["start"]["dateTime"].startswith(f"{_sat}T10:00") and body["end"]["dateTime"].startswith(f"{_sat}T11:00"), body
+    assert body["reminders"] == {"useDefault": False, "overrides": [{"method": "popup", "minutes": 15}]}, body
+    assert "Saturday" in out and "10:00 am to 11:00 am" in out and "reminder 15 minutes before" in out, out
+    # details only: nothing else is sent
+    out2, fake = _with_calendar([jarvis], "add that it's with my friend",
+                                lambda f: gs.update_calendar_event("Meeting with friend about Jarvis",
+                                                                   description="With Asha, about JARVIS"))
+    assert fake.calls[-1] == ("patch", "e1", {"description": "With Asha, about JARVIS"}), fake.calls
+    assert "9:45 am to 10:45 am" in out2 and "the calendar's default" in out2, out2
+    out3, _f = _with_calendar([jarvis], "", lambda f: gs.update_calendar_event("Jarvis"))
+    assert out3.startswith("Nothing to change"), out3
+    # two "Meeting"s: asks which, the date picks one; an exact title beats a partial one
+    two = [_ev("a", "Meeting", _sat, 10), _ev("b", "Meeting", _sun, 10)]
+    out4, fake = _with_calendar(two, "", lambda f: gs.update_calendar_event("Meeting", start_iso=f"{_sun}T12:00"))
+    assert out4.startswith("Several events match") and not [c for c in fake.calls if c[0] == "patch"], out4
+    _out, fake = _with_calendar(two, "", lambda f: gs.update_calendar_event("Meeting", date=str(_sun),
+                                                                             start_iso=f"{_sun}T12:00"))
+    assert fake.calls[-1][:2] == ("patch", "b"), fake.calls
+    _out, fake = _with_calendar([jarvis, _ev("m", "Meeting", _sun, 10)], "",
+                                lambda f: gs.update_calendar_event("Meeting", reminder_minutes=10))
+    assert fake.calls[-1][:2] == ("patch", "m"), fake.calls
+    listed, _f = _with_calendar([jarvis, _ev("m", "Meeting", _sun, 10, reminders={
+        "useDefault": False, "overrides": [{"method": "popup", "minutes": 15}]})], "",
+        lambda f: gs.get_calendar_events(3))
+    assert "reminder 30 minutes before, the calendar's default" in listed and "reminder 15 minutes before" in listed, listed
+    return out
+
+
+check("calendar: a move or a new reminder changes the event in place (no delete, length kept)", _calendar_update)
+
+
+def _calendar_weekday():
+    said = "Okay, can you do one thing? Just add a meeting on Saturday in my calendar."
+    out, fake = _with_calendar([], said, lambda f: gs.create_calendar_event("Meeting", f"{_sun}T10:00"))
+    assert out.startswith("NOT DONE") and str(_sat) in out and "Sunday" in out, out
+    assert not [c for c in fake.calls if c[0] == "insert"], fake.calls
+    out2, fake = _with_calendar([], said, lambda f: gs.create_calendar_event("Meeting", f"{_sat}T10:00",
+                                                                             reminder_minutes=15))
+    body = [c for c in fake.calls if c[0] == "insert"][0][1]
+    assert body["reminders"]["overrides"] == [{"method": "popup", "minutes": 15}], body
+    assert out2.startswith("Added 'Meeting': Saturday") and "reminder 15 minutes before" in out2, out2
+    for other in ("move my Saturday meeting to the 15th", "move it to Sunday instead of Saturday",
+                  "Saturday, no, make it tomorrow", "set it for next Saturday"):
+        o, _f = _with_calendar([], other, lambda f: gs.create_calendar_event("Meeting", f"{_sun}T10:00"))
+        assert o.startswith("Added"), (other, o)
+    o, _f = _with_calendar([_ev("e1", "Meeting", _sat, 12)], "move the meeting to Saturday at 10",
+                           lambda f: gs.update_calendar_event("Meeting", start_iso=f"{_sun}T10:00"))
+    assert o.startswith("NOT DONE"), o
+    return out
+
+
+check("calendar: 'on Saturday' never lands on a Sunday (the user's own words are checked)", _calendar_weekday)
+
+
+def _calendar_delete_lookup():
+    lunch = _ev("L1", "Lunch", _sat, 13)
+    out, _f = _with_calendar([], "", lambda f: gs.find_event_to_delete("Meeting"))
+    assert isinstance(out, str) and out.startswith("No event called 'Meeting'"), out
+    found, _f = _with_calendar([lunch], "", lambda f: gs.find_event_to_delete("lunch"))
+    assert found["event_id"] == "L1" and "Saturday" in found["about"], found
+    said = _consent.describe_action("delete_calendar_event", {"event": "lunch", **found})
+    assert said.startswith("delete the calendar event Lunch, Saturday") and "1:00 pm to 2:00 pm" in said, said
+    out, fake = _with_calendar([lunch], "", lambda f: gs.delete_calendar_event("lunch", **found))
+    assert fake.calls == [("delete", "L1")] and out.startswith("Deleted Lunch, Saturday"), (fake.calls, out)
+    # through the brain: nothing found -> not asked; found -> asked about that one event
+    asked, ran = [], []
+    real = reg.get("delete_calendar_event")
+    reg.add("delete_calendar_event", "test", {"type": "object", "properties": {}, "required": []},
+            lambda **kw: ran.append(kw) or "Deleted.",
+            precheck=lambda event, **_: ("No event called 'x'." if event == "x"
+                                         else {"event_id": "L1", "about": "Lunch, Saturday"}))
+    try:
+        bb = brain_mod.Brain(cfg, reg, mem, confirm_fn=lambda n, a: asked.append(a) or True)
+        none = bb._run_tool("delete_calendar_event", {"event": "x"})
+        done = bb._run_tool("delete_calendar_event", {"event": "lunch"})
+        no = brain_mod.Brain(cfg, reg, mem, confirm_fn=lambda n, a: False)
+        declined = no._run_tool("delete_calendar_event", {"event": "lunch"})
+    finally:
+        if real:
+            reg._tools["delete_calendar_event"] = real
+        else:
+            reg._tools.pop("delete_calendar_event", None)
+    assert none == "No event called 'x'." and len(asked) == 1 and asked[0]["about"] == "Lunch, Saturday", (none, asked)
+    assert done == "Deleted." and ran == [{"event": "lunch", "event_id": "L1", "about": "Lunch, Saturday"}], ran
+    assert declined == brain_mod.DECLINED and no._asked[1]["about"] == "Lunch, Saturday", no._asked
+    return said
+
+
+check("calendar: a delete looks first (nothing there, no question) and names the event it asks about",
+      _calendar_delete_lookup)
+check("confirmations name what a Google action does", lambda: _assert(
+    _consent.describe_action("send_email", {"to": "a@b.com", "subject": "Trip"})
+    == "send an email to a@b.com about Trip from your Gmail", _consent.describe_action("send_email", {"to": "a@b.com", "subject": "Trip"})))
+
 print("\n=== brain wiring (no API call) ===")
 b = brain_mod.Brain(cfg, reg, mem, confirm_fn=lambda n, p: False)
 reg.add("_spoken_test", "Test tool whose answer was already spoken.",
@@ -2487,6 +3643,10 @@ check("no way to ask (no confirm_fn) means gated tools never run", lambda: _asse
 sp = b.system_prompt()
 assert cfg.user_name in sp and "chai" in sp.lower(), "profile not injected"
 print(f"  PASS  system prompt built, {len(sp)} chars, memory injected")
+_next_sat = f"Saturday {_sat}" if (_sat - dt_mod.date.today()).days <= 7 else ""
+check("system prompt lists the next seven days with their dates (11 Dec: Saturday became the 13th)",
+      lambda: _assert(_next_sat in sp and f"{(dt_mod.date.today() + dt_mod.timedelta(days=1)):%A %Y-%m-%d}" in sp
+                      and f"{dt_mod.date.today():%A %Y-%m-%d}" not in sp, sp[sp.find("next seven"):][:260]))
 check("confirm gate blocks", lambda: b._run_tool("delete_file", {"path": "~/Desktop/x"}))
 check("unknown tool", lambda: b._run_tool("nope", {}))
 check("bad args", lambda: b._run_tool("calculate", {"wrong": 1}))

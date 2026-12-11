@@ -40,19 +40,47 @@ cases to the load cases section", "the images are missing" (it fills any
 empty figure slots) and "remove figure 5" all work on the document you're
 working on.
 
-**Shows you things.** "Show me a rotating 3D cube" — it writes real HTML/JS
-(Three.js, Chart.js, whatever fits) and opens it in its own window, live.
-Everything it builds is saved, so "make it red" or "widen the wingspan"
-refines the existing thing instead of starting over — even days later, in a
-completely new session.
+**Builds you screens.** "Build me a mission dashboard", "make your own
+interface, sci-fi": a designer model writes a full page with JARVIS's own UI
+kit (panels, gauges, live charts, 3D scenes, maps, a radar, the glowing HUD
+look) in the background, usually in 20 to 30 seconds, while you carry on
+talking. It checks the page for errors before you see it, and shows it in its
+own window. Say "this looks too simple" or ask for something more advanced
+and it shifts to its advanced builder (a few minutes) and puts the richer
+version in the same window. "Make the title red" changes the page you have.
+A small chart or shape it just draws on the spot. Everything is saved, so
+you can refine it days later.
 
-**Hands the big jobs to Claude.** "Build me a detailed 3D spaceship" or
-"write me a budget app" goes to Claude Code, running on your Claude Pro
-plan, so there's no extra cost. It works in the background, so you can keep
-talking, and JARVIS tells you when it's done and opens anything visual it
-built. "Make the wings longer" picks up the same Claude session, so it
-edits the existing build rather than starting over. Builds live in
-`~/JarvisWorkspace`.
+**Plans real trips on a real map.** "Plan my bike ride from Pune to Nagpur,
+with fuel, food and hospitals": the actual road route (on a motorbike or
+scooter it keeps off expressways, where two-wheelers are banned), distance
+and riding time, a day-by-day split with the overnight town, an elevation
+profile, the weather along the way, and real petrol pumps, places to eat,
+hospitals, water, villages and places to stay, each with its kilometre mark.
+Street, terrain and satellite maps. The route is up in a few seconds; the
+places fill in over a minute or so, and JARVIS tells you what it found
+("no fuel listed for 70 km after Jalna"). The places come from
+OpenStreetMap, which misses many pumps and dhabas in India, so every day of
+the trip has buttons that open Google Maps for fuel, food and hotels near
+that stop.
+
+**Works with your Google apps.** With no setup at all, it opens them in your
+browser already filled in: a Gmail draft, a Calendar event, Maps directions,
+YouTube, Drive, a new Doc, Sheet or Meet, Translate, and you press Send or
+Save. Sign in once (see "Giving JARVIS your Google account") and it acts in
+them itself: reads and sends mail, manages your calendar and tasks, finds and
+reads Drive files, writes Google Docs, Sheets and Slides, and puts "your day"
+(calendar, inbox, tasks) on screen.
+
+**Hands the big jobs to Claude.** "Write me a budget app" goes to Claude Code,
+running on your Claude Pro plan, so there's no extra cost. It works in the
+background, so you can keep talking, and JARVIS tells you when it's done and
+opens anything visual it built. "Make the wings longer" picks up the same
+Claude session, so it edits the existing build rather than starting over.
+Builds live in `~/JarvisWorkspace`. A build still running when you close
+JARVIS carries on, and JARVIS picks it up the next time it starts. "How much
+Claude have I used today?" totals what its jobs, and every Claude Code
+session on this laptop, used today.
 
 **Draws you things.** Image generation for concept art, textures and
 reference images (needs billing enabled on your Gemini API project — the
@@ -79,11 +107,11 @@ next week. It also keeps a searchable transcript of every conversation.
 **Nags you.** Reminders and timers that it speaks aloud when they're due,
 even mid-conversation.
 
-**Optional, once you set them up:** Google Calendar and Gmail, and smart-home
-control over lights, fans, AC and TV.
+**Optional, once you set them up:** your Google account (above), and
+smart-home control over lights, fans, AC and TV.
 
-That's 52 tools it can chain together on its own. Ask for something that takes
-four steps and it'll just do the four steps.
+That's 56 tools it can chain together on its own, 77 with Google signed in.
+Ask for something that takes four steps and it'll just do the four steps.
 
 ---
 
@@ -314,26 +342,50 @@ loud and wait for a spoken "yes".
 
 ---
 
-## Giving JARVIS your calendar and email
+## Giving JARVIS your Google account
 
-Optional, ~10 minutes, and worth it — this is what turns it from a gadget into
-an assistant.
+Optional, ~10 minutes, free, no card. Without it, JARVIS still opens your
+Google apps ready-filled in the browser; with it, it acts in them itself.
+Use the personal Google account whose mail and calendar it should use.
 
-1. Go to [console.cloud.google.com](https://console.cloud.google.com), make a
-   new project.
-2. **APIs & Services → Library** → enable **Google Calendar API** and
-   **Gmail API**.
-3. **APIs & Services → OAuth consent screen** → choose External, fill in the
-   basics, and add your own Gmail address under **Test users**.
-4. **Credentials → Create Credentials → OAuth client ID → Desktop app.**
-   Download the JSON.
-5. Rename it to `credentials.json` and put it in the `data/` folder.
-6. In `config.yaml`, set `skills: google: true`.
-7. Run JARVIS. A browser opens once to approve. Google will warn you the app
-   isn't verified — that's expected, it's your own app. Click through.
+1. Go to [console.cloud.google.com](https://console.cloud.google.com), choose
+   **New project**, name it `JARVIS`, **Create**.
+2. **APIs & Services → Library**: enable **Google Calendar API**, **Gmail
+   API**, **Google Tasks API**, **Google Drive API**, **Google Docs API**,
+   **Google Sheets API** and **Google Slides API**.
+3. **Google Auth Platform → Get started**: app name `JARVIS`, your email,
+   audience **External**, **Create**.
+4. **Audience → Test users → Add users**: add the Google account you'll
+   sign in with, **Save**. While the app is in "Testing", only accounts on
+   that list can sign in, and Google ends the sign-in every 7 days
+   (`--setup` shows the date to sign in again by). **Publish app** would
+   remove the 7-day limit, but Google greys it out until the Branding page
+   has a homepage, a privacy policy link and an authorised domain, so the
+   test-user list is the quick way.
+5. **Clients → Create client → Desktop app → Create → Download JSON**, and
+   save it as `data\credentials.json` in the jarvis folder. (`data/` is never
+   committed to git.)
+6. In a terminal: `python jarvis.py --google-signin`. A browser opens once;
+   Google warns that it "hasn't verified this app": that's expected for your
+   own app, so choose **Advanced → Go to JARVIS** and allow it. The sign-in
+   is kept in `data/token.json`, on this laptop only.
+7. In `config.yaml`, set `skills: google: true`, and run
+   `python jarvis.py --setup`: it should say "Google account signed in".
 
-Then: *"what's on my calendar tomorrow"*, *"any unread email from my
-professor"*, *"put lunch with Riya on Saturday at one"*.
+**"Access blocked: JARVIS has not completed the Google verification
+process" (Error 403: access_denied)** means the account you signed in with
+isn't on the test-user list (step 4). Add exactly that account under
+**Google Auth Platform → Audience → Test users**, save, and run
+`python jarvis.py --google-signin` again. Ignore the **Settings → Advanced
+settings** page: those claims are for websites that use "Sign in with
+Google", not for JARVIS.
+
+Then: *"what's my day look like"* (calendar, inbox and tasks on screen),
+*"any unread email from my professor"*, *"put lunch with Riya on Saturday at
+one"*, *"add 'service the bike' to my tasks"*, *"find the budget sheet in my
+Drive"*, *"make a Google Doc of the trip plan"*, *"turn this table into a
+Google Sheet"*. Sending an email, deleting an event and uploading a file
+always ask for your yes first.
 
 ---
 
@@ -524,11 +576,19 @@ skills/                  <- everything JARVIS can DO
   knowledge.py         remember / recall / forget
   reminders.py         reminders and timers
   code.py              writes and runs Python
-  visuals.py           3D scenes, charts and UIs in their own window
+  visuals.py           pages in their own window: the kit, error checks
+  ui_builder.py        build_ui: detailed (designer model) / advanced builds
+  maps.py              plan_route: real routes and the places along them
+  google_links.py      opens Google apps ready-filled (no sign-in)
+  google_services.py   your Google account: Calendar, Gmail, Tasks, Drive,
+                       Docs, Sheets, Slides, "my day"
   imagery.py           image generation
   claude_code.py       hands big builds to Claude Code (your Pro plan)
   smart_home.py        Home Assistant
-  google_services.py   Calendar + Gmail
+
+ui/
+  kit/                 JARVIS's UI kit: the look and the jv-* components
+  vendor/              three.js, Leaflet, Chart.js, stored here (offline)
 ```
 
 **Adding a new ability** is deliberately easy. Write a function, describe it,
@@ -573,6 +633,12 @@ you'd rather nothing ever leave the machine and are fine with slower
 replies, `core/brain.py` can be pointed back at a local Ollama model
 instead — ask if you want that reverted.
 
+Route maps send the places you name to free map services (Valhalla and
+OpenStreetMap's servers for the route and places, Open-Meteo for elevation
+and weather, Nominatim for town names), the way a map website would. Your
+Google sign-in stays in `data/token.json` on this laptop; JARVIS talks to
+your Google account directly, nothing goes through anyone else.
+
 When JARVIS hands a job to Claude, the brief goes to Anthropic through
 Claude Code, under your Claude account. Those jobs can only read and write
 files inside their own folder in `~/JarvisWorkspace`, and they can't run
@@ -593,11 +659,16 @@ not casually.
 Done so far: streaming replies (it starts talking as soon as its first
 sentence is written), the work tools (documents, hard problems, data
 science, research and search), talking over it (it stops and listens, the
-way the real one does), and the HUD (the card in the corner). Next, in
-this order:
+way the real one does), the HUD (the card in the corner), its voice and
+character, and screens, maps and your Google apps. Next, in this order:
 
+- **Knowing who's talking** — it recognises your voice (on the laptop, never
+  uploaded), and only your voice can approve the risky steps.
+- **People and guests** — it knows who your people are, and treats a guest
+  as a guest.
 - **Proactive JARVIS** — a background loop that speaks up unprompted: battery
   low, a meeting in ten minutes, it's 2am and you're still working.
+- **A sci-fi HUD** — the card in the corner grows into a full interface.
 - **Phone access** — expose it over your local network so you can talk to the
   same assistant, with the same memory, from anywhere in the house.
 

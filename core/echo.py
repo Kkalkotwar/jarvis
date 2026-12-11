@@ -108,6 +108,12 @@ BARGE_BOTH = 4               # ... to barge in
 WORD_VOICED = 4              # an unconfirmed sound with this many steady voiced frames
 WORD_RUN = 3                 # (a run of this many) gets a word check
 WORD_END_FRAMES = 10         # 160 ms under the bound: the sound has ended
+# Waiting for a yes or no with nothing playing (quiet_words): any sound this
+# loud for this long gets a word check, voiced or not. The user's recorded
+# "Stop." was 20-26 dB over the room for ~0.25 s but never steadily voiced
+# (periodicity 0.34-0.81) and Silero gave it 0.27: neither rule saw it.
+QUIET_WORD_DB = 10.0
+QUIET_WORD_FRAMES = 6        # ~0.1 s; a knock or a key is 1-3 frames
 EVENT_MAX_SECONDS = 1.5      # a sound this long is judged even if it goes on
 CONFIRM_SECONDS = 0.6        # ducked: barge in within this, or the volume comes back
 CHECK_SECONDS = 3.0          # a word check that takes longer than this is dropped
@@ -216,6 +222,7 @@ class EchoGuard:
         self.on_barge = None
         self.on_check = None
         self.armed = False
+        self.quiet_words = False                  # a yes/no question waits: QUIET_WORD_*
         self.barged = threading.Event()
         self.barged_at = 0.0                      # perf_counter() of the last barge-in
         self.heard: str | None = None             # what a word check heard (that barge-in)
@@ -466,8 +473,10 @@ class EchoGuard:
         if score > K1 and not blind:
             if ev is None:
                 ev = self._ev = {"start": f, "last": f, "voiced": 0, "both": 0, "run": 0,
-                                 "checked": False}
+                                 "loud": 0, "checked": False}
             ev["last"] = f
+            if score > QUIET_WORD_DB:
+                ev["loud"] += 1
         if ev is not None and steady_voice:
             ev["voiced"] += 1
             ev["run"] = max(ev["run"], self._vrun)
@@ -501,7 +510,9 @@ class EchoGuard:
             if f > self._deadline:
                 self._release(f)
         if (ended and self.stage in ("idle", "ducked") and not ev["checked"]
-                and ev["voiced"] >= WORD_VOICED and ev["run"] >= WORD_RUN):
+                and ((ev["voiced"] >= WORD_VOICED and ev["run"] >= WORD_RUN)
+                     or (self.quiet_words and not playing
+                         and ev["loud"] >= QUIET_WORD_FRAMES))):
             ev["checked"] = True
             if self.stage == "idle":
                 self._set_onset(ev["start"])

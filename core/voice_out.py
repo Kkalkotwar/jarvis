@@ -184,6 +184,8 @@ class Speaker:
         self.enabled = bool(cfg.get("voice.enabled", True))
         # The "AI colour" (core/voice_fx.py): 0 = off.
         self.fx = max(0.0, float(cfg.get("voice.ai_filter", 0) or 0))
+        # Silence kept after each sentence (voice_fx.trim, on coloured clips).
+        self.gap = max(0.0, float(cfg.get("voice.sentence_gap_seconds", 0.3)))
         # The offline backup when Microsoft's voices don't answer: Kokoro
         # (voice.backup_voice: kokoro), loaded by prepare_extras(); Windows'
         # own voice if it's missing or not loaded yet.
@@ -391,7 +393,7 @@ class Speaker:
             try:
                 from core import voice_fx
 
-                return voice_fx.colour_file(out, self.fx)
+                return voice_fx.colour_file(out, self.fx, getattr(self, "gap", 0.3))
             except Exception as e:
                 self.warn(f"the AI colour failed ({type(e).__name__}: {e}); plain voice",
                           key="fx")
@@ -486,7 +488,8 @@ class Speaker:
             try:
                 from core import voice_fx
 
-                return voice_fx.colour_bytes(audio, out.with_suffix(".wav"), self.fx), True
+                return voice_fx.colour_bytes(audio, out.with_suffix(".wav"), self.fx,
+                                             getattr(self, "gap", 0.3)), True
             except Exception as e:
                 self.warn(f"the AI colour failed ({type(e).__name__}: {e}); plain voice",
                           key="fx")

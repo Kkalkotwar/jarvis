@@ -1,0 +1,3 @@
+# Vendored libraries stay byte-for-byte as published (ui/vendor/README.md
+# lists their SHA-256, and --setup checks them): no line-ending conversion.
+ui/vendor/** -text

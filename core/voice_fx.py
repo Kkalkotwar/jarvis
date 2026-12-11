@@ -132,22 +132,48 @@ def write_wav(path: Path, x: np.ndarray, sr: int = SR) -> Path:
     return path
 
 
-def colour_bytes(audio: bytes, out: Path, strength: float) -> Path:
+HEAD_KEEP = 0.05     # seconds of silence kept before the first word
+
+
+def trim(x: np.ndarray, sr: int = SR, tail: float = 0.3, floor_db: float = -40.0) -> np.ndarray:
+    """Cut the silence Microsoft's clips start and end with: 0.23 s before
+    the first word and 0.83-0.89 s after the last (11 Dec). The start
+    delayed every reply's first word; the end was dead air between
+    sentences, and the mic is ignored while a clip plays (and 0.25 s after),
+    so a quick "Yes" to "Shall I go ahead?" was never heard. Keeps HEAD_KEEP
+    before and `tail` after (the room's decay included)."""
+    if len(x) == 0:
+        return x
+    hop = max(1, sr // 100)
+    n = len(x) // hop
+    if n == 0:
+        return x
+    env = np.sqrt(np.mean(np.square(x[:n * hop].reshape(n, hop)), axis=1))
+    loud = np.nonzero(env > env.max() * 10 ** (floor_db / 20))[0]
+    if len(loud) == 0:
+        return x
+    a = max(0, loud[0] * hop - int(HEAD_KEEP * sr))
+    b = min(len(x), (loud[-1] + 1) * hop + int(max(0.0, tail) * sr))
+    return x[a:b]
+
+
+def colour_bytes(audio: bytes, out: Path, strength: float, tail: float = 0.3) -> Path:
     """Colour an encoded clip held in memory (Microsoft's MP3) and write it
-    as the WAV `out`. Straight from memory: writing the MP3 and reading it
-    back cost ~20 ms more a sentence here (the security software checks a
-    file written and reopened at once)."""
+    as the WAV `out`, its silent start and end trimmed. Straight from
+    memory: writing the MP3 and reading it back cost ~20 ms more a sentence
+    here (the security software checks a file written and reopened at once)."""
     import io
 
-    return write_wav(out, colour(decode(io.BytesIO(audio), SR), SR, strength))
+    return write_wav(out, trim(colour(decode(io.BytesIO(audio), SR), SR, strength), SR, tail))
 
 
-def colour_file(src: Path, strength: float) -> Path:
+def colour_file(src: Path, strength: float, tail: float = 0.3) -> Path:
     """Colour a rendered clip (MP3 or WAV): writes `src` as a .wav beside it
-    (replacing a WAV source) and returns that path."""
+    (replacing a WAV source), its silent start and end trimmed, and returns
+    that path."""
     samples = decode(src, SR)
     out = src.with_suffix(".wav")
-    write_wav(out, colour(samples, SR, strength))
+    write_wav(out, trim(colour(samples, SR, strength), SR, tail))
     if out != src:
         src.unlink(missing_ok=True)
     return out

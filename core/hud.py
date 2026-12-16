@@ -143,7 +143,7 @@ class Hud:
         self.speaking = speaking    # () -> True while JARVIS's voice is playing
         self._factory = window_factory
         self._lock = threading.Lock()
-        self._view = {"state": "starting", "note": "", "tool": "", "you": "", "reply": ""}
+        self._view = {"state": "starting", "note": "", "tool": "", "you": "", "who": "", "reply": ""}
         self._version = 0
         self._wake = threading.Event()
         self._closed = threading.Event()
@@ -177,7 +177,12 @@ class Hud:
         self._set(state="listening", note=note)
 
     def heard(self, text: str) -> None:
-        self._set(you=_clip(text, 240), note="")
+        self._set(you=_clip(text, 240), note="", who="")
+
+    def voice(self, who: str) -> None:
+        """Whose voice that was (Phase 8): "you", "guest" or "unsure", shown
+        as a small mark in place of "You:"; "" for none (no voiceprint)."""
+        self._set(who=who if who in ("you", "guest", "unsure") else "")
 
     def thinking(self) -> None:
         """A turn has started: the last reply is cleared."""
@@ -518,6 +523,12 @@ body.busy .tool{display:flex}
 canvas{width:100%;height:20px;display:block}
 .you{font-size:13px;color:#8fb8c8;white-space:nowrap;overflow:hidden;
   text-overflow:ellipsis;min-height:18px}
+.who{display:none;font-size:10px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;
+  padding:1px 6px;margin-right:6px;border-radius:8px;vertical-align:1px}
+.who.you,.who.guest,.who.unsure{display:inline-block}
+.who.you{color:#04212c;background:#3fd6ff}
+.who.guest{color:#2a1600;background:var(--amber)}
+.who.unsure{color:#cfe6ee;background:#35505c}
 .reply{font-size:15px;line-height:1.3;color:#f2fbff;min-height:39px;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 </style></head>
@@ -538,7 +549,7 @@ canvas{width:100%;height:20px;display:block}
       <div class="tool"><i></i><span id="tool"></span></div>
     </div>
     <canvas id="wave" width="640" height="40"></canvas>
-    <div class="you" id="you"></div>
+    <div class="you"><span class="who" id="who"></span><span id="you"></span></div>
     <div class="reply" id="reply"></div>
   </div>
 </div>
@@ -565,7 +576,9 @@ canvas{width:100%;height:20px;display:block}
       set("state",LABELS[v.state]||v.state);
       set("note",v.note?"· "+v.note:"");
       set("tool",v.tool||"");
-      set("you",v.you?"You: "+v.you:"");
+      var who=document.getElementById("who"),mark=v.you?(v.who||""):"";
+      who.className="who "+mark; set("who",{you:"you",guest:"guest",unsure:"?"}[mark]||"");
+      set("you",v.you?(mark?"":"You: ")+v.you:"");
       set("reply",v.reply||"");
       if(v.state!=="listening"){levels.fill(0);document.documentElement.style.setProperty("--lvl",0);draw();}
     }

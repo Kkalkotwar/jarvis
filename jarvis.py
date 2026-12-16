@@ -45,7 +45,7 @@ except Exception:                       # not installed, or Python < 3.10
 from core.brain import Brain          # noqa: E402
 from core.config import Config        # noqa: E402
 from core import greeting             # noqa: E402
-from core.consent import describe_action, parse_yes_no, wants_no_more_questions  # noqa: E402
+from core.consent import Declined, describe_action, parse_yes_no, wants_no_more_questions  # noqa: E402
 from core.hud import Hud              # noqa: E402
 from core.speech_stream import SentenceSplitter  # noqa: E402
 from core.memory import Memory        # noqa: E402
@@ -166,6 +166,11 @@ def exit_intent(text: str, name: str = "jarvis") -> str | None:
 # ======================================================================
 class Jarvis:
     hud = Hud(enabled=False)        # replaced in __init__ (tests build Jarvis without it)
+    # Know who's talking (Phase 8): set in __init__ once the owner has enrolled.
+    voice = None                    # core.speaker.VoiceID
+    _pending_voice = None           # who said what was just heard (Ears.take_voice)
+    _turn_voice = None              # ... for the turn in progress (handle())
+    _answer_voice = None            # ... for the last answer to a confirmation
 
     def __init__(self, text_mode: bool = False):
         self.cfg = Config()
@@ -203,6 +208,25 @@ class Jarvis:
             if self.cfg.get("voice.streaming", True):
                 self.speech = SpeechQueue(self.speaker)
                 self.speech.on_start = self._show_spoken
+            # Know who's talking (Phase 8, core/speaker.py): once the owner
+            # has enrolled, every request is checked against their voiceprint
+            # (after Whisper, while Gemini thinks), and only their voice
+            # approves the steps that ask first (confirm()). Everything else
+            # works for anyone.
+            if self.cfg.get("speaker.enabled", True):
+                try:
+                    from core.speaker import VoiceID
+
+                    voice = VoiceID(self.cfg)
+                    if voice.ready:
+                        self.voice = self.ears.voice_id = voice
+                        print(f"  voice ID      : on (enrolled {voice.enrolled_at}, "
+                              f"{len(voice.learned)} turns learned since)")
+                    else:
+                        print("  voice ID      : not enrolled, so risky steps take anyone's yes "
+                              "(python jarvis.py --enrol-voice)")
+                except Exception as e:
+                    print(f"  voice ID      : unavailable ({e})")
         # The HUD (Phase 5, core/hud.py): a card on top of the screen showing
         # what's happening. Voice mode only. Its calls below never wait; the
         # waveform reads the open mic stream, "speaking" the speaker's flag.
@@ -313,8 +337,23 @@ class Jarvis:
         """What the user says next: over the last say() if they cut in."""
         lead = self._take_lead_in()
         if lead.get("heard"):
+            self._pending_voice = self._voice_of(word=True)
             return lead["heard"]
-        return self.ears.listen(**lead) or ""
+        text = self.ears.listen(**lead) or ""
+        self._pending_voice = self._voice_of()
+        return text
+
+    def _voice_of(self, word: bool = False, judge: bool = True) -> dict | None:
+        """Who said what was just heard (Phase 8): from listen(), or from
+        the word check when that's where the words came from. The check
+        starts now, after Whisper, and runs while Gemini thinks. An answer
+        to a confirmation isn't judged here (judge=False): _owner_approves
+        judges it, on its own, when it's needed. None without voice ID."""
+        take = getattr(self.ears, "word_voice" if word else "take_voice", None)
+        try:
+            return take(judge=judge) if take is not None and self.voice is not None else None
+        except Exception:
+            return None
 
     # JARVIS's voice reaches the mic ~0.09 s after it pauses (core/echo.py).
     ECHO_TAIL_SECONDS = 0.15
@@ -341,9 +380,18 @@ class Jarvis:
         needs a clear yes. An unclear answer gets asked once more, then
         counts as no, said out loud so a cancelled step is never a surprise.
         "Yes for everything" / "don't ask me every time" approves that kind
-        of step until JARVIS restarts (never deleting)."""
+        of step until JARVIS restarts (never deleting).
+
+        With a voiceprint (Phase 8) only the owner's voice approves: a
+        request in someone else's voice is refused at once, politely ("That
+        one needs Sir's voice"), and a yes must be the owner's on its own
+        (_owner_approves): the question asks for "yes, go ahead", long
+        enough to tell who said it. Typed answers are trusted: whoever is at
+        the keyboard. "Yes for everything" skips the question only for a
+        request that was itself clearly the owner's (_blanket_covers)."""
         action = describe_action(tool_name, args)
-        if tool_name in self._approved:
+        request = self._request_verdict()      # None without voice ID
+        if tool_name in self._approved and self._blanket_covers(request):
             print(f"  [confirm] {action}: approved for this session")
             return True
         if self.text_mode or not self.ears:
@@ -357,6 +405,10 @@ class Jarvis:
             self.speech.wait_idle()     # let the streamed sentences finish first
         if self.brain.cancelled:        # the user cut in meanwhile: nothing to ask
             return False
+        if request is not None and request.who == "not_you":
+            print(f"  [voice id] {request.describe()}: not the owner's voice, so no")
+            self.voice.log("refused", request, action)
+            return self._needs_owner(action)
         self._confirming.set()
         # A quick "yes" or "no" said over the question is a short word the
         # guard checks with Whisper: let that count as well as stop words.
@@ -364,16 +416,21 @@ class Jarvis:
         accept = getattr(self.ears, "word_accept", None)
         self.ears.word_accept = lambda t: parse_yes_no(t) is not None or is_stop_word(t)
         try:
+            # With a voiceprint, ask for an answer long enough to tell who
+            # gave it: a lone "Yes." never approves by itself (_owner_approves).
+            ask = f"That will {action}. Shall I go ahead?" + (
+                " If so, say: yes, go ahead." if self.voice is not None else "")
             for attempt in range(2):
                 self._answer_since = time.time()     # word checks over the question count too
-                self.say(f"That will {action}. Shall I go ahead?" if attempt == 0
-                         else "Sorry, was that a yes or a no?")
+                self.say(ask if attempt == 0 else "Sorry, was that a yes or a no?")
                 self.hud.listening("yes or no?")
                 reply = self._listen_for_answer()    # a yes said over the question counts
                 print(f"  [you] {reply}")
                 answer = parse_yes_no(reply)
                 self._log_answer(action, reply, answer)
                 if answer is not None:
+                    if answer:
+                        answer = self._owner_approves(action)
                     if answer:
                         self._maybe_stop_asking(tool_name, reply)
                     return answer
@@ -384,6 +441,114 @@ class Jarvis:
             self.hud.resume()
             if accept is not None:
                 self.ears.word_accept = accept
+
+    # -- Know who's talking (Phase 8) -----------------------------------
+    def _request_verdict(self, wait: float = 1.0):
+        """Whose voice asked for this turn (a speaker.Verdict), or None: no
+        voice ID, or nothing to judge. A request made cutting in over JARVIS
+        is never taken as someone else's: JARVIS's voice under it lowers the
+        owner's score (0.16-0.36 on the raw mic, 4 Dec recordings)."""
+        turn = self._turn_voice
+        if self.voice is None or not turn or turn.get("verdict") is None:
+            return None
+        try:
+            verdict = turn["verdict"].result(timeout=wait)
+        except Exception:
+            return None
+        return self._as_heard(verdict, turn.get("cut_in"))
+
+    @staticmethod
+    def _as_heard(verdict, cut_in: bool):
+        if cut_in and verdict.who == "not_you":
+            from dataclasses import replace
+
+            return replace(verdict, who="unsure")
+        return verdict
+
+    def _follow_voice(self, text: str) -> None:
+        """Once the request's voice is judged (started after Whisper, done
+        while Gemini thinks): the HUD's mark, data/speaker.log, and learning
+        from a confident turn (never from a cut-in, which has JARVIS's voice
+        under it)."""
+        turn = self._turn_voice
+        if self.voice is None or not turn or turn.get("verdict") is None:
+            return
+        cut_in = bool(turn.get("cut_in"))
+
+        def judged(future) -> None:
+            try:
+                verdict = self._as_heard(future.result(), cut_in)
+                self.hud.voice(verdict.label)
+                self.voice.log("request" + (" (cut in)" if cut_in else ""), verdict, text)
+                if not cut_in:
+                    self.voice.consider(verdict)
+            except Exception as e:      # never let this break a turn
+                print(f"  [voice id] {e}")
+
+        turn["verdict"].add_done_callback(judged)
+
+    def _blanket_covers(self, request) -> bool:
+        """Whether "yes for everything" skips the question for this request.
+        No voiceprint: always, as before. With one, only for a request that
+        is itself proof of the owner's voice (listened to normally, at the
+        approval bar): on 16 Dec a guest's request scored 0.38, just under
+        "you", and a blanket approval asks nothing more."""
+        if self.voice is None:
+            return True
+        return (not (self._turn_voice or {}).get("cut_in")
+                and self.voice.approves_request(request))
+
+    def _owner_approves(self, action: str):
+        """A yes was heard: was it the owner's? With no voiceprint, yes.
+        Only the answers count, never the request. Judged together, the
+        owner's long request outweighed anyone's short "yes" to it, so
+        another person's yes to the owner's request passed as the owner's
+        (16 Dec). So the answer must be the owner's on its own, and long
+        enough to tell (VoiceID.approves): a lone "Yes." never is. Not sure:
+        once more, "yes, go ahead", judged with the first answer (unless that
+        one had JARVIS's voice under it). Not the owner, or still not sure:
+        a polite no (_needs_owner)."""
+        if self.voice is None:
+            return True
+        first = self._answer_voice or {}
+        answers = [first["audio"]] if first.get("audio") is not None else []
+        verdict = self.voice.approves(*answers)
+        self.voice.log("approve", verdict, action)
+        print(f"  [voice id] the answer: {verdict.describe()}")
+        if verdict.who == "you":
+            return True
+        if verdict.who == "not_you" and not first.get("cut_in"):
+            return self._needs_owner(action)
+        self._answer_since = time.time()
+        self.say("To be sure it's you, please say: yes, go ahead.")
+        self.hud.listening("say 'yes, go ahead'")
+        reply = self._listen_for_answer()
+        print(f"  [you] {reply}")
+        said = parse_yes_no(reply)
+        self._log_answer(action, reply, said)
+        if not said:
+            return Declined(f"Understood. I won't {action}." if said is False
+                            else f"I didn't catch a yes, so I won't {action}.")
+        if first.get("cut_in"):         # JARVIS's voice under it: only the new one
+            answers = []
+        more = self._answer_voice or {}
+        if more.get("audio") is not None:
+            answers.append(more["audio"])
+        verdict = self.voice.approves(*answers)
+        self.voice.log("approve again", verdict, action)
+        print(f"  [voice id] the answers: {verdict.describe()}")
+        if verdict.who == "you":
+            return True
+        return self._needs_owner(action, sure=verdict.who == "not_you")
+
+    def _needs_owner(self, action: str, sure: bool = True) -> Declined:
+        """The polite no (the user's choice, 11 Dec: "That one needs Sir's
+        voice"). Said to whoever asked, so it names the owner rather than
+        calling the speaker Sir."""
+        owner = self.cfg.address_as[:1].upper() + self.cfg.address_as[1:]
+        if sure:
+            return Declined(f"That one needs {owner}'s voice, so I won't {action}.")
+        return Declined(f"I couldn't be sure that was {owner}'s voice, so I won't {action}.")
 
     def _listen_for_answer(self) -> str:
         """The answer to a yes/no question. 11 Dec: a spoken yes to deleting
@@ -396,25 +561,33 @@ class Jarvis:
         a short loud sound gets its word check (Whisper; word_accept takes
         yes/no here). Its barge-in must not pause the reply still to come."""
         lead = self._take_lead_in()
+        self._answer_voice = None           # whose answer it was (Phase 8, _owner_approves)
         if lead.get("heard"):
+            self._answer_voice = self._voice_of(word=True, judge=False)
             return lead["heard"]
         guard = self._arm_guard()
         if guard is None:
-            return self.ears.listen(**lead) or ""
+            text = self.ears.listen(**lead) or ""
+            self._answer_voice = self._voice_of(judge=False)
+            return text
         on_barge, guard.on_barge = guard.on_barge, None
         guard.quiet_words = True
         try:
             text = self.ears.listen(**lead, give_up=lambda: guard.heard is not None
                                     or guard.barged.is_set()) or ""
             if text:
+                self._answer_voice = self._voice_of(judge=False)
                 return text
             if guard.heard:
                 print(f"  [word check] {guard.heard}")
+                self._answer_voice = self._voice_of(word=True, judge=False)
                 return guard.heard
             if guard.barged.is_set():       # speech listen() didn't take: from its start
                 audio, since = guard.capture()
                 guard.disarm()
-                return self.ears.listen(lead_in=audio, since=since) or ""
+                text = self.ears.listen(lead_in=audio, since=since) or ""
+                self._answer_voice = self._voice_of(judge=False)
+                return text
             return ""
         finally:
             guard.quiet_words = False
@@ -676,12 +849,14 @@ class Jarvis:
         if heard:
             self.guard.disarm()
             print("  ● you cut in")
+            self._pending_voice = self._voice_of(word=True)
             return heard
         self._wait_for_echo_tail()
         audio, since = self.guard.capture()
         self.guard.disarm()
         print("  ● listening (you cut in)...")
         text = self.ears.listen(lead_in=audio, since=since) or ""
+        self._pending_voice = self._voice_of()
         confirmed = (getattr(self.ears, "last_timing", None) or {}).get("confirmed", True)
         acks = [t for ready in self._acks.values() for t, _ in ready]
         said = " ".join(spoken[-3:] + acks)       # what JARVIS was saying around then
@@ -745,6 +920,9 @@ class Jarvis:
             parts.append(f"model {t['first_text']:.1f}s to first words")
         if t.get("tools"):
             parts.append("tools: " + ", ".join(f"{n} {s:.1f}s" for n, s in t["tools"]))
+        voice = self._request_verdict(wait=0.2)
+        if voice is not None:
+            parts.append(f"voice: {voice.describe()} ({voice.ms:.0f} ms)")
         print(f"   [timing] {' · '.join(parts)}")
 
     # ------------------------------------------------------------------
@@ -872,6 +1050,8 @@ class Jarvis:
 
         # Kept now: a confirmation's yes/no would overwrite ears.last_timing.
         self._turn_heard = dict(self.ears.last_timing) if self.ears else {}
+        self._turn_voice, self._pending_voice = self._pending_voice, None
+        self._follow_voice(text)
         if self.speech:
             self._interruption = None
             self._think_and_speak(text)
@@ -920,6 +1100,8 @@ class Jarvis:
             self.speaker.prepare_extras()   # AI colour imports, Kokoro backup later
             self.speaker.warm_up()   # the first render in a process takes ~6 s
         self.ears.prepare()          # mic (kept open from now on), Silero, Whisper
+        if self.voice is not None:
+            self.voice.warm()        # the voiceprint model, loaded and run once
         threading.Thread(target=self._prepare_acks, daemon=True, name="acks").start()
 
         mode = self.cfg.get("wake_word.mode", "openwakeword")
@@ -1224,6 +1406,50 @@ def _check_voice(cfg: Config) -> None:
     _check_barge_in(cfg)
     _check_whisper(cfg)
     _check_hud(cfg)
+
+
+def _check_speaker(cfg: Config) -> None:
+    """Know who's talking (Phase 8): the model, the voiceprint, the time a
+    check takes. Not enrolled isn't a fault: risky steps then take anyone's
+    yes, as before."""
+    if not cfg.get("speaker.enabled", True):
+        print("    note  voice ID is off (speaker.enabled)")
+        return
+    from core import speaker as sp
+
+    name = str(cfg.get("speaker.model", sp.DEFAULT_MODEL))
+    path = sp.model_path(cfg, name)
+    if not path.exists():
+        print(f"    note  voice ID not set up: python jarvis.py --enrol-voice downloads the "
+              f"model ({sp.MODELS.get(name, {}).get('mb', 30):.0f} MB) and records your "
+              f"voiceprint; until then risky steps take anyone's yes")
+        return
+    want = sp.MODELS.get(name, {}).get("sha256")
+    if want and sp._sha256(path) != want:
+        print(f"    MISSING the voiceprint model {path.name} is damaged: delete it and run "
+              f"python jarvis.py --enrol-voice")
+        return
+    voice = sp.VoiceID(cfg)
+    try:
+        import numpy as np
+
+        audio = np.random.default_rng(1).normal(0, 0.05, sp.SAMPLE_RATE * 3).astype("float32")
+        emb = voice.embedder()
+        emb(audio)                                  # the first run is the slow one
+        t0 = time.perf_counter()
+        emb(audio)
+        ms = (time.perf_counter() - t0) * 1000
+    except Exception as e:
+        print(f"    MISSING the voiceprint model doesn't run: {e}")
+        return
+    if voice.enrolled is None:
+        print(f"    note  voice ID model ready ({ms:.0f} ms a 3 s check), but no voiceprint "
+              f"yet: python jarvis.py --enrol-voice")
+        return
+    print(f"    ok    voice ID on: enrolled {voice.enrolled_at} ({len(voice.enrolled)} lines), "
+          f"{len(voice.learned)} turns learned since; {ms:.0f} ms a 3 s check; "
+          f"you from {voice.accept:.2f}, not you below {voice.reject:.2f}; a yes approves "
+          f"from {voice.approve:.2f} over {voice.approve_seconds:.1f} s on its own")
 
 
 def _check_voice_extras(cfg: Config) -> None:
@@ -1566,6 +1792,10 @@ def preflight() -> None:
     except Exception as e:
         print(f"    note  couldn't query audio devices: {e}")
     _check_voice(cfg)
+    try:
+        _check_speaker(cfg)
+    except Exception as e:
+        print(f"    note  couldn't check voice ID: {e}")
 
     print("\n  Checking skills...")
     mem = Memory(cfg.data_dir / "jarvis.db")
@@ -1592,10 +1822,18 @@ def main() -> None:
     ap.add_argument("--say", type=str, default="", help="run one command and exit")
     ap.add_argument("--google-signin", action="store_true",
                     help="approve JARVIS's access to your Google account (once)")
+    ap.add_argument("--enrol-voice", action="store_true",
+                    help="record your voiceprint, so only your voice approves risky steps (~1 min)")
+    ap.add_argument("--check-voice", action="store_true",
+                    help="say a few things and see whose voice JARVIS thinks it is")
     args = ap.parse_args()
 
     if args.setup:
         preflight()
+        return
+    if args.enrol_voice or args.check_voice:
+        from core import enrol
+        (enrol.enrol if args.enrol_voice else enrol.check)(Config())
         return
     if args.google_signin:
         from skills import google_services

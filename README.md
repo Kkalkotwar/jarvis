@@ -107,6 +107,12 @@ next week. It also keeps a searchable transcript of every conversation.
 **Nags you.** Reminders and timers that it speaks aloud when they're due,
 even mid-conversation.
 
+**Knows your voice.** Once you've recorded your voiceprint (a minute, see
+below), only your voice can approve the risky steps it asks about first:
+deleting, sending email, running code. Anyone else gets a polite "That one
+needs Sir's voice". Everything else works for anyone, as before. The check
+runs on your laptop while JARVIS waits for its model, so it adds no wait.
+
 **Optional, once you set them up:** your Google account (above), and
 smart-home control over lights, fans, AC and TV.
 
@@ -405,6 +411,39 @@ Then: *"lights to thirty percent"*, *"turn the AC to twenty-four"*,
 
 ---
 
+## Teaching JARVIS your voice
+
+```bash
+python jarvis.py --enrol-voice     # about a minute, once
+```
+
+It downloads a small voice model once (26 MB), then asks you to read six
+lines close to the laptop, repeat three after it from across the room, and
+say a few short answers ("Yes.", "Stop."). Only the voiceprint is kept
+(`data/voiceprint.npz`, a few hundred numbers); the recordings are not.
+
+From then on every request is checked against it: **you**, **not you**,
+or **not sure**. Only the steps JARVIS asks about first need your voice:
+
+- someone else asks: "That one needs Sir's voice, so I won't delete it."
+- your yes has to be yours on its own: someone else saying "yes" to *your*
+  request doesn't count. A quick "Yes." is too short to tell anyone by, so
+  JARVIS asks "Shall I go ahead? If so, say: yes, go ahead." If it still
+  isn't sure, it asks once more, then says no politely.
+- "Yes for everything" (Python, terminal) skips the question only when the
+  request itself was clearly in your voice.
+- typing in text mode is always trusted: whoever is at the keyboard.
+
+It keeps learning your voice from requests where it was sure it was you,
+so a cold or another room doesn't throw it. The HUD shows a small "you" or
+"guest" beside what it heard.
+
+To try it with someone else's voice: `python jarvis.py --check-voice`
+(each thing said gets "you" or "not you" and its score). Enrol again any
+time; the new voiceprint replaces the old one.
+
+---
+
 ## When something misbehaves
 
 **It doesn't hear the wake word.** Raise `sensitivity` to 0.8. Check the right
@@ -648,6 +687,12 @@ on one of your own project folders always asks for your yes first.
 Your memory database is a plain file at `data/jarvis.db`. It never leaves your
 machine. Delete it and JARVIS forgets everything.
 
+Your voiceprint (`data/voiceprint.npz`) is made and checked on your laptop
+too; no voice is uploaded for it. Each decision is noted in
+`data/speaker.log` (the score and the first words heard), so a wrong call
+can be traced. Delete `voiceprint.npz` and risky steps take anyone's yes
+again.
+
 It can run shell commands and delete files. The `confirm_before` list and
 `allowed_paths` in `config.yaml` are your seatbelt — loosen them deliberately,
 not casually.
@@ -660,10 +705,9 @@ Done so far: streaming replies (it starts talking as soon as its first
 sentence is written), the work tools (documents, hard problems, data
 science, research and search), talking over it (it stops and listens, the
 way the real one does), the HUD (the card in the corner), its voice and
-character, and screens, maps and your Google apps. Next, in this order:
+character, screens, maps and your Google apps, and knowing your voice
+(only you approve the risky steps). Next, in this order:
 
-- **Knowing who's talking** — it recognises your voice (on the laptop, never
-  uploaded), and only your voice can approve the risky steps.
 - **People and guests** — it knows who your people are, and treats a guest
   as a guest.
 - **Proactive JARVIS** — a background loop that speaks up unprompted: battery

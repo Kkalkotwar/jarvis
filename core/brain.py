@@ -19,7 +19,7 @@ from google.genai import types
 from core import gemini, greeting, language
 from core.config import known_folders
 from core.language import LANGUAGES
-from core.consent import describe_action
+from core.consent import Declined, describe_action
 from skills.registry import SpokenAnswer
 
 # Tool results for a "no" at the confirmation prompt, and for any other call
@@ -345,7 +345,11 @@ class Brain:
                 if isinstance(found, dict):
                     args = {**args, **found}
             self._asked = (name, dict(args))
-            if self.confirm_fn is None or not self.confirm_fn(name, dict(args)):
+            self._declined_words = None
+            answer = None if self.confirm_fn is None else self.confirm_fn(name, dict(args))
+            if not answer:
+                if isinstance(answer, Declined) and str(answer).strip():
+                    self._declined_words = str(answer)     # said instead of "Understood, ..."
                 return DECLINED
 
         try:
@@ -596,7 +600,8 @@ class Brain:
                 # A "no" ends the request, and JARVIS says what didn't happen
                 # itself. Left to the model, a declined delete was announced
                 # as "deleted as you requested" and the file was still there.
-                return self._end_turn(f"Understood, {self.cfg.address()}. I won't "
+                return self._end_turn(getattr(self, "_declined_words", None) or
+                                      f"Understood, {self.cfg.address()}. I won't "
                                       f"{describe_action(*declined)}.")
             if len(call_parts) == 1 and isinstance(out, SpokenAnswer):
                 return self._spoken_answer(out, emit)

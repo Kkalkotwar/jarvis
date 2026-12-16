@@ -624,6 +624,16 @@ class Ears:
         # yes/no while it asks a question.
         self.word_accept = is_stop_word
         self.word_log: deque = deque(maxlen=20)   # (time, text, sure, accepted) per word check
+        # Know who's talking (Phase 8, core/speaker.py): jarvis.py sets
+        # voice_id once the owner has enrolled. listen() keeps the audio it
+        # heard, and take_voice() starts the check on it once Whisper is
+        # done: run beside Whisper it cost Whisper 35-70 ms (15 Dec), while
+        # after it, it fills the wait for Gemini, when the CPU is idle.
+        # last_word_audio: what the last accepted word check heard.
+        self.voice_id = None
+        self.last_audio: np.ndarray | None = None
+        self.last_cut_in = False
+        self.last_word_audio: np.ndarray | None = None
         self.cut_in_confirm = float(cfg.get("voice.cut_in_confirm_seconds", 0.7))
         self.guard = None
         if cfg.get("voice.barge_in", True):
@@ -734,6 +744,8 @@ class Ears:
             log = getattr(self, "word_log", None)
             if log is not None:
                 log.append((time.time(), text, sure, accepted))
+            if accepted:
+                self.last_word_audio = audio    # whose "Stop." / "Yes." was it?
             if guard is not None:
                 guard.word_checked(text, accepted)
 
@@ -940,6 +952,7 @@ class Ears:
         request waits no longer than before: its text was needed at that
         point anyway. One recording lasts at most voice.max_listen_seconds."""
         self.last_timing = {}
+        self.last_audio, self.last_cut_in = None, False
         self.mic.start()
         speculating = self.speculate_after > 0
         patient = max(self.silence_seconds, self.unfinished_silence) if speculating \
@@ -997,6 +1010,8 @@ class Ears:
                     guess = _Guess(ep.last_speech, self.transcribe, ep.audio())
 
         audio = ep.audio()
+        if audio is not None and len(audio) >= SAMPLE_RATE * 0.3:
+            self.last_audio, self.last_cut_in = audio, cut_in     # for take_voice()
         if audio is None or len(audio) < SAMPLE_RATE * 0.3:
             # What it did hear, for data/confirmations.log when an answer is lost.
             self.last_timing = {"confirmed": ep.confirmed, "best": round(ep.best, 2),
@@ -1011,6 +1026,27 @@ class Ears:
                             "guessed": guessed, "held": held,
                             "seconds": len(audio) / SAMPLE_RATE, "confirmed": ep.confirmed}
         return text
+
+    def take_voice(self, judge: bool = True) -> dict | None:
+        """Who said what the last listen() heard: {"verdict": a Future of
+        a speaker.Verdict (None with judge=False: an answer, judged later
+        with its request), "audio", "cut_in"}. Handed over once (None
+        without voice ID or audio), so a later request can't pick up a
+        stale one. The check starts here, after Whisper (see __init__)."""
+        audio, self.last_audio = self.last_audio, None
+        if audio is None or self.voice_id is None:
+            return None
+        return {"verdict": self.voice_id.submit(audio) if judge else None,
+                "audio": audio, "cut_in": self.last_cut_in}
+
+    def word_voice(self, judge: bool = True) -> dict | None:
+        """The same for a request or answer the word check heard (a quick
+        "Stop." or "Yes." over JARVIS): its short audio."""
+        audio, self.last_word_audio = self.last_word_audio, None
+        if audio is None or self.voice_id is None:
+            return None
+        return {"verdict": self.voice_id.submit(audio) if judge else None,
+                "audio": audio, "cut_in": True}
 
     @staticmethod
     def _notify(callback) -> None:

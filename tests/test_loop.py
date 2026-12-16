@@ -167,6 +167,29 @@ assert out == f"Understood, {ADDR}. I won't permanently delete thing.txt.", out
 assert Path("~/Desktop").expanduser().exists() or True
 print("  PASS  delete_file asked first and was blocked on 'no'")
 
+# Phase 8: a no from someone who isn't the owner comes with its own words,
+# said instead of "Understood, Sir..." (a guest isn't Sir), and the turn
+# still ends there, with the model never told otherwise.
+from core.consent import Declined
+_guest_no = "That one needs Sir's voice, so I won't permanently delete thing.txt."
+b.confirm_fn = lambda name, preview: (confirmed["asked"].append(name), Declined(_guest_no))[1]
+SCRIPT[:] = [
+    FakeResponse([call_part("delete_file", {"path": "~/Desktop/thing.txt"})]),
+    FakeResponse([text_part("Deleted it.")]),
+]
+n_calls = len(CALLS)
+out = b.think("delete that file")
+b.confirm_fn = confirm
+assert out == _guest_no, out
+assert len(CALLS) == n_calls + 1, "the model was asked again after the refusal"
+SCRIPT[:] = [
+    FakeResponse([call_part("delete_file", {"path": "~/Desktop/thing.txt"})]),
+    FakeResponse([text_part("Left it alone.")]),
+]
+out = b.think("delete that file")
+assert out == f"Understood, {ADDR}. I won't permanently delete thing.txt.", out
+print("  PASS  a refusal for someone else's voice is said as it is, then the plain no again")
+
 print("\n=== 3. tool that raises is reported, not fatal ===")
 SCRIPT[:] = [
     FakeResponse([call_part("read_file", {"path": "/etc/shadow"})]),

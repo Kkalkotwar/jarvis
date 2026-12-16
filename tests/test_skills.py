@@ -167,6 +167,10 @@ def _startup_lines():
     m.conn.close()
     return f"{line!r}, then {again[0][0]!r} after a restart"
 check("greetings: start-up line, then no greeting in the first reply", _startup_lines)
+try:
+    (cfg.data_dir / "greet.db").unlink(missing_ok=True)
+except OSError:
+    pass
 
 print("\n=== registry ===")
 reg = Registry(cfg, mem)
@@ -270,6 +274,18 @@ check("read_file", lambda: call("read_file", path="~/Desktop/jarvis_test.txt"))
 check("list_files", lambda: call("list_files", folder="~/Desktop"))
 check("find_files", lambda: call("find_files", folder="~/Desktop", name_contains="jarvis"))
 check("delete_file", lambda: call("delete_file", path="~/Desktop/jarvis_test.txt"))
+def _delete_read_only_folder():
+    # OneDrive marks synced folders read-only; Windows then refuses rmdir.
+    import stat as _st, tempfile as _tf
+    top = Path(_tf.mkdtemp(prefix="jarvis_ro_"))
+    (top / "sub").mkdir()
+    (top / "sub" / "a.txt").write_text("x")
+    for q in (top / "sub" / "a.txt", top / "sub", top):
+        os.chmod(q, _st.S_IREAD)
+    out = call("delete_file", path=str(top))
+    assert out.startswith("Deleted") and not top.exists(), out
+    return out
+check("delete_file removes a read-only folder (OneDrive)", _delete_read_only_folder)
 check("run_shell", lambda: call("run_shell", command="echo hi"))
 check("smart home unconfigured msg", lambda: __import__("skills.smart_home", fromlist=["x"]).list_devices())
 
@@ -2273,12 +2289,10 @@ print("\n=== Phase 3: documents ===")
 import re
 import shutil as _shutil
 import skills.documents as docs
-# A fresh folder per run: the repo sits in OneDrive, which can hold a folder
-# for a while after it's emptied, so deleting the last run's may fail.
-for _old in cfg.data_dir.glob("_test_docs*"):
-    _shutil.rmtree(_old, ignore_errors=True)
-_docdir = cfg.data_dir / f"_test_docs_{os.getpid()}"
-_docdir.mkdir(parents=True, exist_ok=True)
+# In the temp folder, not data/: the repo sits in OneDrive, which marks the
+# folders it has synced read-only, and rmtree then fails on them ("Access is
+# denied"); ignore_errors hid that and ~60 empty folders piled up by Dec.
+_docdir = Path(tempfile.mkdtemp(prefix="jarvis_docs_"))
 # Never open Word, never close a document in it, never touch the real list
 # of recent documents.
 _doc_hooks = docs.open_file, docs._release_from_word, docs._docs_file
@@ -3628,6 +3642,349 @@ check("calendar: a delete looks first (nothing there, no question) and names the
 check("confirmations name what a Google action does", lambda: _assert(
     _consent.describe_action("send_email", {"to": "a@b.com", "subject": "Trip"})
     == "send an email to a@b.com about Trip from your Gmail", _consent.describe_action("send_email", {"to": "a@b.com", "subject": "Trip"})))
+
+print("\n=== Phase 8: know who's talking (voiceprint, confirmations, HUD mark) ===")
+from core import speaker as vid
+from core.consent import Declined
+import types as _types
+
+# Fake voices: the owner a 200 Hz tone, a guest a 1500 Hz one, and a voice
+# between them (mostly the guest's). The fake model's "embedding" is the RMS
+# of each in the audio, so scores come out 1.0, ~0 and ~0.29, and audio
+# judged together mixes in proportion to how long each voice spoke.
+_OWNER_HZ, _GUEST_HZ = 200.0, 1500.0
+def _tone(hz, seconds, amp=0.6, pad=0.5):
+    t = np.arange(int(seconds * 16000)) / 16000
+    z = np.random.default_rng(int(hz)).normal(0, 1e-4, int(pad * 16000)).astype("float32")
+    return np.concatenate([z, (amp * np.sin(2 * np.pi * hz * t)).astype("float32"), z])
+def _mixed(seconds):
+    a, b = _tone(_OWNER_HZ, seconds, 0.3), _tone(_GUEST_HZ, seconds, 1.0)
+    return (a + b).astype("float32")
+def _fake_embed(x):
+    power = np.abs(np.fft.rfft(x)) ** 2
+    f = np.fft.rfftfreq(len(x), 1 / 16000)
+    v = np.sqrt(np.array([power[(f > 100) & (f < 300)].sum(),
+                          power[(f > 1300) & (f < 1700)].sum(), 1e-9 * len(x)]))
+    return (v / np.linalg.norm(v)).astype("float32")
+def _voice_id(tmp=None, enrol=True, **over):
+    tmp = tmp or Path(tempfile.mkdtemp(prefix="jarvis_voice_"))
+    c = _types.SimpleNamespace(data_dir=tmp, get=lambda k, d=None: over.get(k, cfg.get(k, d)))
+    v = vid.VoiceID(c, embedder=_fake_embed)
+    if enrol and v.enrolled is None:
+        v.enrol([_tone(_OWNER_HZ, 2.0) for _ in range(4)])
+    return v, tmp
+
+def _fbank_is_kaldis():
+    """The vectorised filterbank against Kaldi's steps done one frame at a
+    time: DC offset, pre-emphasis, window, 512-point power spectrum, the
+    triangular mel filters, log; then each feature's mean taken out."""
+    x = np.random.default_rng(0).normal(0, 0.1, 8000).astype("float32")
+    got = vid.fbank(x, "hamming", 32768.0)
+    n = 1 + (8000 - 400) // 160
+    assert got.shape == (n, 80), got.shape
+    mel = lambda f: 1127 * np.log(1 + np.asarray(f) / 700)       # noqa: E731
+    lo, hi = mel(20), mel(8000)
+    d = (hi - lo) / 81
+    m = mel(np.arange(256) * 16000 / 512)
+    W = np.zeros((80, 256))
+    for b in range(80):
+        left, centre, right = lo + b * d, lo + (b + 1) * d, lo + (b + 2) * d
+        for k, mm in enumerate(m):
+            if left < mm < right:
+                W[b, k] = (mm - left) / (centre - left) if mm <= centre else (right - mm) / (right - centre)
+    win = 0.54 - 0.46 * np.cos(2 * np.pi * np.arange(400) / 399)
+    rows = []
+    for i in range(n):
+        fr = x[i * 160: i * 160 + 400].astype(np.float64) * 32768
+        fr = fr - fr.mean()
+        fr = np.concatenate([[fr[0] - 0.97 * fr[0]], fr[1:] - 0.97 * fr[:-1]])
+        p = np.abs(np.fft.rfft(fr * win, 512)) ** 2
+        rows.append(np.log(np.maximum(W @ p[:256], np.finfo(np.float32).eps)))
+    want = np.array(rows)
+    want -= want.mean(axis=0)
+    err = float(np.abs(got - want).max())
+    assert err < 2e-3, err
+    return f"{n} frames x 80, largest difference {err:.1e}"
+check("voice ID: the filterbank follows Kaldi's steps exactly", _fbank_is_kaldis)
+
+def _speech_only():
+    _v, with_room = vid.speech_only(_tone(_OWNER_HZ, 1.0, pad=0.5))
+    _v, all_speech = vid.speech_only(_tone(_OWNER_HZ, 1.0, pad=0.0))
+    assert 0.95 <= with_room <= 1.1 and all_speech >= 0.95, (with_room, all_speech)
+    return f"1 s of speech in 2 s of audio: {with_room:.2f} s kept; all speech: {all_speech:.2f} s kept"
+check("voice ID: the room before and after the words is left out", _speech_only)
+
+def _verdicts():
+    bare, _t = _voice_id(enrol=False)
+    assert not bare.ready and bare.check(_tone(_OWNER_HZ, 2)).who == vid.OFF
+    v, tmp = _voice_id()
+    got = {name: v.check(a) for name, a in (
+        ("owner", _tone(_OWNER_HZ, 2.0)), ("guest", _tone(_GUEST_HZ, 2.0)),
+        ("between", _mixed(2.0)), ("short guest", _tone(_GUEST_HZ, 0.6)),
+        ("short owner", _tone(_OWNER_HZ, 0.6)))}
+    want = {"owner": "you", "guest": "not_you", "between": "unsure",
+            "short guest": "unsure", "short owner": "you"}
+    assert {k: g.who for k, g in got.items()} == want, {k: g.describe() for k, g in got.items()}
+    together = v.check(_tone(_OWNER_HZ, 2.0), _mixed(0.6))
+    assert together.who == "you" and together.seconds > 2.4, together.describe()
+    again = vid.VoiceID(v.cfg, embedder=_fake_embed)            # saved and read back
+    assert again.ready and np.allclose(again.enrolled, v.enrolled)
+    other = vid.VoiceID(_types.SimpleNamespace(
+        data_dir=tmp, get=lambda k, d=None: "another_model" if k == "speaker.model" else cfg.get(k, d)),
+        embedder=_fake_embed)
+    assert not other.ready, "a voiceprint from another model was used"
+    return ", ".join(f"{k} {g.who} {g.score:+.2f}" for k, g in got.items())
+check("voice ID: you / not you / not sure, and nothing short is 'not you'", _verdicts)
+
+def _learning():
+    v, tmp = _voice_id()
+    sure = vid.Verdict("you", 0.9, 3.0, vec=np.array([1, 0, 0], "float32"))
+    assert v.consider(sure)
+    for weak in (vid.Verdict("you", 0.45, 3.0, vec=sure.vec),       # you, but not sure enough
+                 vid.Verdict("you", 0.9, 1.5, vec=sure.vec),        # too short
+                 vid.Verdict("not_you", 0.1, 3.0, vec=sure.vec)):
+        assert not v.consider(weak), weak
+    drift = vid.Verdict("you", 0.9, 3.0, vec=np.array([0, 1, 0], "float32"))
+    for _ in range(100):
+        v.consider(drift)
+    assert len(v.learned) == v.MAX_LEARNED, len(v.learned)
+    kept = float(np.dot(v.voiceprint(), v.enrolled.mean(axis=0)))
+    assert kept >= 0.70, kept                       # learning never takes more than half
+    time.sleep(0.8)                                 # the queued save
+    again = vid.VoiceID(v.cfg, embedder=_fake_embed)
+    assert len(again.learned) == v.MAX_LEARNED, len(again.learned)
+    v.log("request", sure, "delete the old drafts")
+    line = (tmp / "speaker.log").read_text(encoding="utf-8").splitlines()[-1]
+    assert "\trequest\tyou\t0.900\t3.0 s\t" in line, line
+    return f"learned only confident long turns; {len(v.learned)} kept, enrolment still {kept:.2f} of it"
+check("voice ID: learns from confident turns only, and never more than half", _learning)
+
+class _VoiceEars:
+    """listen() hands back scripted answers with their audio, as Ears does."""
+    def __init__(self, voice, answers):
+        self.voice, self.answers, self.listened = voice, list(answers), 0
+        self.last_timing, self.word_log, self._audio = {}, [], None
+    def listen(self, **_kw):
+        self.listened += 1
+        text, self._audio = self.answers.pop(0) if self.answers else ("", None)
+        return text
+    def take_voice(self, judge=True):
+        a, self._audio = self._audio, None
+        return None if a is None else {"verdict": self.voice.submit(a) if judge else None,
+                                       "audio": a, "cut_in": False}
+    def word_voice(self, judge=True):
+        return None
+
+def _confirm(request, answers, cut_in=False, approved=(), voice=True, tool="run_python"):
+    v, tmp = _voice_id()
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    j.cfg = _types.SimpleNamespace(data_dir=tmp, address_as="Sir", get=cfg.get)
+    j.voice = v if voice else None
+    j.text_mode, j.speech, j.guard, j._lead_in = False, None, None, None
+    j.brain = _types.SimpleNamespace(cancelled=False)
+    j._confirming, j._approved = _th.Event(), set(approved)
+    j.ears = _VoiceEars(v, answers)
+    said = []
+    j.say = said.append
+    j._turn_voice = {"verdict": v.submit(request), "audio": request, "cut_in": cut_in}
+    out = j.confirm(tool, {"code": "print(1)", "purpose": "print a number"})
+    return out, said, j, tmp
+
+def _owner_yes():
+    out, said, j, _t = _confirm(_tone(_OWNER_HZ, 2.0), [("Yes, go ahead.", _tone(_OWNER_HZ, 1.0))])
+    assert out is True and len(said) == 1, (out, said)
+    assert "Shall I go ahead? If so, say: yes, go ahead." in said[0], said
+    return said[0]
+check("voice ID: the owner's 'yes, go ahead' goes ahead, asked once", _owner_yes)
+
+def _owner_short_yes():
+    """A lone "Yes." (0.3-0.5 s) is too short to tell anyone by: one more
+    ask, then the two answers together are the owner's."""
+    out, said, j, tmp = _confirm(_tone(_OWNER_HZ, 2.0), [("Yes.", _tone(_OWNER_HZ, 0.5)),
+                                                        ("Yes, go ahead.", _tone(_OWNER_HZ, 1.0))])
+    assert out is True and said[1:] == ["To be sure it's you, please say: yes, go ahead."], (out, said)
+    log = (tmp / "speaker.log").read_text(encoding="utf-8")
+    assert "\tapprove\tunsure\t" in log and "\tapprove again\tyou\t" in log, log
+    return "short yes: asked once more, then approved"
+check("voice ID: the owner's lone 'Yes.' is asked once more, then approved", _owner_short_yes)
+
+def _guest_yes_to_owner_request():
+    """The gap the 16 Dec test found: the owner asks, someone else says
+    yes. Judged with the request (the old rule) the owner's long request
+    outweighed the short yes; the answer alone is the guest's."""
+    v, _t = _voice_id()
+    request, guest_yes = _tone(_OWNER_HZ, 3.0), _tone(_GUEST_HZ, 0.5)
+    old_rule = v.check(request, guest_yes)
+    assert old_rule.who == "you", old_rule.describe()        # why it had to change
+    out, said, j, _t = _confirm(request, [("Yes.", guest_yes),
+                                          ("Yes, go ahead.", _tone(_GUEST_HZ, 1.0))])
+    assert isinstance(out, Declined) and len(said) == 2, (out, said)
+    assert str(out).startswith(("That one needs Sir's voice", "I couldn't be sure")), out
+    out2, said2, _j, _t = _confirm(request, [("Yes, go ahead.", _tone(_GUEST_HZ, 1.2))])
+    assert isinstance(out2, Declined) and len(said2) == 1, (out2, said2)   # sure at once
+    assert str(out2) == "That one needs Sir's voice, so I won't run a Python script to print a number."
+    return (f"old rule: {old_rule.describe()} (passed); now: {out} | a longer guest yes: refused "
+            f"without asking again")
+check("voice ID: someone else's yes to the owner's request never counts", _guest_yes_to_owner_request)
+
+def _guest_refused():
+    out, said, j, tmp = _confirm(_tone(_GUEST_HZ, 2.0), [("Yes.", _tone(_GUEST_HZ, 0.5))])
+    assert isinstance(out, Declined) and not out and said == [] and j.ears.listened == 0, (out, said)
+    assert str(out) == "That one needs Sir's voice, so I won't run a Python script to print a number.", out
+    assert "\trefused\tnot_you\t" in (tmp / "speaker.log").read_text(encoding="utf-8")
+    return str(out)
+check("voice ID: someone else's request is refused politely, without asking", _guest_refused)
+
+def _unsure_then_owner():
+    out, said, j, _t = _confirm(_mixed(2.0), [("Yes.", _mixed(0.6)),
+                                              ("Yes, go ahead.", _tone(_OWNER_HZ, 2.5))])
+    assert out is True and len(said) == 2, (out, said)
+    assert said[1] == "To be sure it's you, please say: yes, go ahead.", said
+    return " / ".join(said)
+check("voice ID: not sure asks once for a longer answer, then goes ahead", _unsure_then_owner)
+
+def _unsure_then_guest():
+    out, said, _j, _t = _confirm(_mixed(2.0), [("Yes.", _mixed(0.6)),
+                                               ("Yes, go ahead.", _tone(_GUEST_HZ, 2.5))])
+    assert isinstance(out, Declined) and str(out).startswith(
+        ("That one needs Sir's voice", "I couldn't be sure that was Sir's voice")), out
+    out2, _s, _j, _t = _confirm(_mixed(2.0), [("Yes.", _mixed(0.6)), ("No.", _mixed(0.6))])
+    assert isinstance(out2, Declined) and str(out2) == \
+        "Understood. I won't run a Python script to print a number.", out2
+    return f"{out} | after a no: {out2}"
+check("voice ID: a longer answer in another voice, or a no, still means no", _unsure_then_guest)
+
+def _cut_in_not_refused():
+    out, said, j, _t = _confirm(_tone(_GUEST_HZ, 2.0), [("Yes.", _tone(_GUEST_HZ, 0.5)),
+                                                        ("Yes, go ahead.", _tone(_GUEST_HZ, 2.5))],
+                                cut_in=True)
+    assert said and "Shall I go ahead?" in said[0], said       # asked, not refused outright
+    assert isinstance(out, Declined) and j.ears.listened == 2, (out, j.ears.listened)
+    return f"asked first ({len(said)} lines), then: {out}"
+check("voice ID: a request made cutting in is never 'not you' by itself", _cut_in_not_refused)
+
+def _blanket_owner_only():
+    out, said, _j, _t = _confirm(_tone(_GUEST_HZ, 2.0), [], approved={"run_python"})
+    assert isinstance(out, Declined), out
+    out2, said2, _j, _t = _confirm(_tone(_OWNER_HZ, 2.0), [], approved={"run_python"})
+    assert out2 is True and said2 == [], (out2, said2)
+    # A request that isn't clearly the owner's (16 Dec: a guest at 0.38)
+    # is asked about, blanket approval or not; so is one made cutting in.
+    out4, said4, _j, _t = _confirm(_mixed(2.0), [("Yes, go ahead.", _tone(_OWNER_HZ, 1.0))],
+                                   approved={"run_python"})
+    assert out4 is True and len(said4) == 1 and "Shall I go ahead?" in said4[0], (out4, said4)
+    out5, said5, _j, _t = _confirm(_tone(_OWNER_HZ, 2.0), [("Yes, go ahead.", _tone(_OWNER_HZ, 1.0))],
+                                   approved={"run_python"}, cut_in=True)
+    assert out5 is True and len(said5) == 1, (out5, said5)
+    out3, said3, _j, _t = _confirm(_tone(_GUEST_HZ, 2.0), [("Yes.", _tone(_GUEST_HZ, 0.5))],
+                                   voice=False)
+    assert out3 is True and len(said3) == 1, (out3, said3)     # no voiceprint: as before
+    assert said3[0].endswith("Shall I go ahead?"), said3
+    return ("'yes for everything' skips the question only for a request clearly the owner's; "
+            "no voiceprint: anyone's yes")
+check("voice ID: blanket approvals are the owner's; without a voiceprint nothing changes",
+      _blanket_owner_only)
+
+def _listen_then_check():
+    """listen() keeps the audio and judges nothing itself: run beside
+    Whisper, the check cost Whisper 35-70 ms (15 Dec). take_voice() starts
+    it once Whisper is done, once; an answer's audio is taken unjudged."""
+    flag, hold = _Flag(), {}
+    mic = Mic(flag, stream_factory=lambda cb: hold.setdefault("cb", cb))
+    ears = Ears(cfg, speaker=flag, mic=mic)
+    ears.silence_seconds, ears.speculate_after, ears.unfinished_silence = 1.0, 0.25, 2.5
+    ears.wait_for_speech, ears.max_listen = 5.0, 15.0
+    ears.speech_test = lambda: (lambda b: float(np.abs(b).max()) > 0.1)
+    ears.transcribe = lambda audio: (time.sleep(0.2), "Delete the drafts.")[1]
+    submitted = []
+    class _Id:
+        def submit(self, audio):
+            submitted.append((time.perf_counter(), len(audio)))
+            f = Future(); f.set_result(vid.Verdict("you", 0.7, 2.0)); return f
+    ears.voice_id = _Id()
+    mic.start()
+    levels = [0.0] * 5 + [0.5] * 20 + [0.0] * 30
+    def feed():
+        time.sleep(0.1)
+        for level in levels:
+            hold["cb"](_blk(level), 1024, None, None)
+            time.sleep(0.004)
+    _th.Thread(target=feed, daemon=True).start()
+    text = ears.listen()
+    done = time.perf_counter()
+    assert text == "Delete the drafts." and not submitted, (text, submitted)
+    took = ears.take_voice()
+    assert len(submitted) == 1 and submitted[0][0] >= done, submitted
+    assert took["verdict"].result().who == "you" and not took["cut_in"] and ears.take_voice() is None
+    ears.last_audio = np.zeros(8000, "float32")
+    answer = ears.take_voice(judge=False)
+    assert answer["verdict"] is None and len(submitted) == 1, (answer, submitted)
+    mic.close()
+    return f"nothing judged while listening; one check on {submitted[0][1] / 16000:.1f} s after Whisper"
+from concurrent.futures import Future
+check("voice ID: the check starts after Whisper, never beside it", _listen_then_check)
+
+def _hud_mark():
+    h, w = _hud()
+    h.start(); assert h.opened.wait(5)
+    h.heard("delete the drafts"); h.voice("guest"); time.sleep(0.3)
+    h.heard("what's the time"); time.sleep(0.3)
+    h.close()
+    views = [v for v, _l in w.sent() if v]
+    marks = [(v["you"], v["who"]) for v in views]
+    assert ("delete the drafts", "guest") in marks and marks[-1] == ("what's the time", ""), marks
+    return "guest shown beside the request, cleared for the next one"
+check("voice ID: the HUD marks whose voice it was", _hud_mark)
+
+def _enrolment_flow():
+    """--enrol-voice and --check-voice end to end with a fake microphone:
+    lines, far lines, short answers, the report; then a guest and the owner
+    checked. No download, no voice, nothing in the real data folder."""
+    from core import enrol as en
+    tmp = Path(tempfile.mkdtemp(prefix="jarvis_enrol_"))
+    c = _types.SimpleNamespace(data_dir=tmp, get=cfg.get)
+    script = ([(t, _tone(_OWNER_HZ, 2.5)) for t in en.NEAR + en.FAR]
+              + [(t, _tone(_OWNER_HZ, 0.5)) for t in en.SHORT])
+    class _E:
+        def __init__(self, items): self.items, self.last_audio, self.closed = list(items), None, False
+        def listen(self):
+            text, self.last_audio = self.items.pop(0) if self.items else ("", None)
+            return text
+        def close(self): self.closed = True
+    saved = en.download_model, en._ears, en._speaker, en.VoiceID
+    ears = _E(script)
+    en.download_model = lambda _c: (True, "model ready (fake)")
+    en._ears = lambda _c, _s=None: ears
+    en._speaker = lambda _c: None
+    en.VoiceID = lambda cf: vid.VoiceID(cf, embedder=_fake_embed)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            en.enrol(c)
+            check_ears = _E([("Delete it.", _tone(_GUEST_HZ, 2.0)), ("Yes, do it.", _tone(_OWNER_HZ, 2.0))])
+            en._ears = lambda _c, _s=None: check_ears
+            en.check(c)
+    finally:
+        en.download_model, en._ears, en._speaker, en.VoiceID = saved
+    text = out.getvalue()
+    v = vid.VoiceID(c, embedder=_fake_embed)
+    assert v.ready and len(v.enrolled) == len(en.NEAR) + len(en.FAR) and ears.closed, text[-600:]
+    assert "Voiceprint saved (9 lines" in text and "Short answers against it: Yes. +1.00" in text, text[-600:]
+    assert "voice: not you" in text and "voice: you" in text, text[-400:]
+    return "9 lines enrolled, report printed; --check-voice told a guest from the owner"
+import io, contextlib
+check("voice ID: --enrol-voice and --check-voice run end to end (fake mic)", _enrolment_flow)
+
+def _real_model():
+    path = vid.model_path(cfg)
+    if not path.exists():
+        return "model not downloaded here (python jarvis.py --enrol-voice): skipped"
+    info = vid.MODELS[cfg.get("speaker.model")]
+    emb = vid.Embedder(path, info["window"], info["scale"])
+    a = emb(np.random.default_rng(0).normal(0, 0.05, 32000).astype("float32"))
+    assert a.shape[0] in (192, 256, 512) and abs(float(np.linalg.norm(a)) - 1) < 1e-4, a.shape
+    return f"{path.name}: a {a.shape[0]}-number voiceprint"
+check("voice ID: the downloaded model runs", _real_model)
 
 print("\n=== brain wiring (no API call) ===")
 b = brain_mod.Brain(cfg, reg, mem, confirm_fn=lambda n, p: False)

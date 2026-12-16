@@ -9,6 +9,16 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+
+class Declined(str):
+    """A no from the confirmation that brings its own words, said instead of
+    the brain's "Understood, Sir. I won't ...": "That one needs Sir's voice,
+    so I won't delete the file." (Phase 8; a guest isn't "Sir"). Falsy, so
+    every `if not confirm(...)` reads it as the no it is."""
+
+    def __bool__(self) -> bool:
+        return False
+
 _YES = re.compile(r"\b(yes|yeah|yep|yup|ya|y|sure|ok|okay|alright|all right|fine|"
                   r"go ahead|go for it|do it|proceed|confirm|confirmed|please do|"
                   r"absolutely|of course|affirmative|no problem|no worries|"

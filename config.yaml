@@ -161,8 +161,10 @@ voice:
   #   small  ~3 s per utterance,       9% words wrong (each misses some
   #          words the other gets; small is safer on rare technical terms)
   whisper_model: "base"
-  # CPU threads for Whisper. 0 = its default (4). small ran best with 6 here.
-  whisper_threads: 0
+  # CPU threads for Whisper. 0 = its default (4). small ran best with 6
+  # here; base with 8 took 0.83 s a request against 1.02 s with 4 (16 Dec,
+  # your own recordings), so every reply starts ~0.2 s sooner.
+  whisper_threads: 8
   # "en" also turns spoken Hindi into English text (Whisper translates), so
   # you can speak Hindi to JARVIS. Spoken Marathi isn't understood by these
   # models: type it, or speak English or Hindi.
@@ -243,6 +245,31 @@ hud:
   width: 460                 # pixels (at 100% scaling); 150 tall
   opacity: 0.92              # 1 = solid; lower lets what's behind show through
   idle_opacity: 0.6          # while it waits for you (push ENTER / "Hey Jarvis")
+
+speaker:
+  # Know who's talking: your voiceprint, checked on this laptop (nothing is
+  # uploaded). Once you've run `python jarvis.py --enrol-voice` (about a
+  # minute), only your voice approves the steps JARVIS asks about first
+  # (safety.confirm_before); anyone else gets a polite no. Everything else
+  # works for anyone, and anyone can wake it. Typed answers are trusted.
+  enabled: true
+  model: "wespeaker_en_voxceleb_resnet34_LM"   # 26.5 MB, downloaded at enrolment
+  # Scores are the cosine between a voice and your voiceprint. On your
+  # recordings others stayed under 0.27; in the first live test (16 Dec) a
+  # real guest in the same room scored 0.30-0.38, your requests 0.48-0.81.
+  accept: 0.45               # at or above: you
+  reject: 0.20               # below: not you. In between: not sure
+  min_seconds: 1.0           # less speech than this is never called "not you"...
+  short_accept: 0.50         # ...and counts as you only from this score
+  # A yes to a risky step is judged on its own, never with the request
+  # (judged together, your request outweighed anyone's short "yes" to it).
+  # It approves from this score over at least approve_seconds of speech, so
+  # a lone "Yes." never does: JARVIS asks you to say "yes, go ahead".
+  approve: 0.45
+  approve_seconds: 0.7
+  learn: true                # keep refining the voiceprint from turns where
+  learn_score: 0.55          # it was sure it was you (a cold, another room)
+  learn_seconds: 2.0
 
 wake_word:
   # "openwakeword" = proper always-on wake word, fully local and free.

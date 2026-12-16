@@ -1,0 +1,531 @@
+"""Know who's talking (Phase 8): the owner's voiceprint, checked on this laptop.
+
+Every request is compared with the owner's voiceprint and comes out as
+"you", "not you" or "not sure" (too short, or too far from both to tell).
+Only the risky steps that already ask "Shall I go ahead?" need the owner's
+voice (jarvis.py's confirm()); everything else works for anyone, as before.
+Nothing leaves the laptop, like the wake word and Whisper.
+
+How: a speaker-embedding model (ONNX, run by onnxruntime, no PyTorch) turns
+a stretch of speech into a vector, and the cosine between two vectors says
+how alike the voices are. Its input is 80 log-mel filterbank features
+computed here the way Kaldi computes them (25 ms frames 10 ms apart, the
+mean taken out per utterance), which is what the models were trained on.
+Silence and the room between words are dropped first (`speech_only`): they
+pull every voice towards the same vector.
+
+The voiceprint is the mean of the enrolment sentences (`--enrol-voice`)
+blended with turns where JARVIS was confident it was the owner (learning,
+`speaker.learn`): a cold, another room or another microphone then drift
+the voiceprint along with the voice. Learning never takes more than half
+of it, and only from long requests scored well above `accept`, so a
+stranger can't teach it their voice.
+
+Measured 15 Dec 2026 (the user's 4 Dec recordings, enrolled from only 2.7 s
+of their reading, against 26 real people from LibriSpeech, 48 Microsoft
+voices and JARVIS's own voice, all through the laptop's room noise at the
+user's level; 515 tries by others): WeSpeaker ResNet34-LM kept every other
+voice under 0.27 (none at 0.30 or more; JARVIS's own under 0.14), while the
+user's clean speech of a second or more scored 0.40 to 0.62, and two short
+commands together 0.35 to 0.80. Hence accept 0.40, reject 0.20. The three
+other models of the same size did worse on the user's voice over JARVIS
+(CAM++) or were slower (ERes2Net). A check costs ~30 ms per second of
+speech on two threads (85 ms for a 2.6 s request). Run beside Whisper it
+slowed Whisper by 35-70 ms (4-7%), so it starts once Whisper is done and
+runs while Gemini thinks, when the CPU is idle: nothing waits on it until a
+confirmation, a second or more later. Short clips are what's
+hard: "No, no." (0.4 s) scored 0.12, so under `min_seconds` nothing is
+called "not you". The user's voice over JARVIS (raw mic) scored 0.16-0.36,
+so jarvis.py never takes "not you" from a cut-in either.
+
+The first live test (16 Dec, a real second person in the same room, the
+owner enrolled from 9 lines that morning) moved the line: the guest scored
+0.30-0.38 over 0.9-3.6 s, higher than any recorded voice had (the same
+room and microphone pull voices together), while the owner's requests of
+a second or more scored 0.48-0.81. Hence accept 0.45. It also showed the
+gap in judging a "yes" together with its request: the owner's request
+outweighs a short yes, so another person's "yes" to it passed as the
+owner's (on recordings: 60 of 60). An approval is now judged on the answer
+alone (`approves`), never the request, and must be long enough to tell
+anyone by (`approve_seconds`): a lone "Yes." (0.3-0.5 s) never approves
+by itself, so jarvis.py asks for "yes, go ahead". The owner's own short
+answers on their own scored 0.39-0.70 (a second each), two together
+0.43-0.70 (tenth percentile up); others' answers stayed under 0.27 at
+every length on recordings, and the real guest under 0.38.
+"""
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+SAMPLE_RATE = 16000
+
+# Speaker-embedding models published by the sherpa-onnx project (k2-fsa) as
+# plain ONNX files. window / scale: how each was trained (WeSpeaker: Hamming
+# window, samples scaled to 16-bit range; 3D-Speaker: Kaldi's default
+# "povey" window, samples as they are). Only the one in config.yaml is
+# downloaded; the others are what was measured against it.
+_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
+MODELS = {
+    "wespeaker_en_voxceleb_resnet34_LM": {
+        "sha256": "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b",
+        "window": "hamming", "scale": 32768.0, "mb": 26.5},
+    "wespeaker_en_voxceleb_CAM++_LM": {
+        "sha256": "0be5daa2973ccf935ff75016ac908e78a2b8bba6b0d92a4d51474a6f4e767704",
+        "window": "hamming", "scale": 32768.0, "mb": 29.3},
+    "3dspeaker_speech_campplus_sv_en_voxceleb_16k": {
+        "sha256": "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5",
+        "window": "povey", "scale": 1.0, "mb": 29.6},
+    "3dspeaker_speech_eres2net_sv_en_voxceleb_16k": {
+        "sha256": "c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee",
+        "window": "povey", "scale": 1.0, "mb": 26.5},
+}
+DEFAULT_MODEL = "wespeaker_en_voxceleb_resnet34_LM"
+
+YOU, NOT_YOU, UNSURE, OFF = "you", "not_you", "unsure", "off"
+
+
+# ----------------------------------------------------------------------
+# Features
+# ----------------------------------------------------------------------
+_FRAME, _SHIFT, _NFFT, _BINS = 400, 160, 512, 80
+_MEL_CACHE: dict = {}
+_WIN_CACHE: dict = {}
+
+
+def _mel(f):
+    return 1127.0 * np.log(1.0 + np.asarray(f, dtype=np.float64) / 700.0)
+
+
+def _mel_banks(low: float = 20.0, high: float = SAMPLE_RATE / 2) -> np.ndarray:
+    """Kaldi's triangular mel filters over the 256 FFT bins below Nyquist."""
+    key = (low, high)
+    if key not in _MEL_CACHE:
+        lo, hi = _mel(low), _mel(high)
+        delta = (hi - lo) / (_BINS + 1)
+        freqs = np.arange(_NFFT // 2) * SAMPLE_RATE / _NFFT
+        m = _mel(freqs)
+        banks = np.zeros((_BINS, _NFFT // 2 + 1))
+        for b in range(_BINS):
+            left, centre, right = lo + b * delta, lo + (b + 1) * delta, lo + (b + 2) * delta
+            up = (m - left) / (centre - left)
+            down = (right - m) / (right - centre)
+            w = np.where(m <= centre, up, down)
+            banks[b, : _NFFT // 2] = np.where((m > left) & (m < right), w, 0.0)
+        _MEL_CACHE[key] = banks.T.astype(np.float32)        # (257, 80)
+    return _MEL_CACHE[key]
+
+
+def _window(kind: str) -> np.ndarray:
+    if kind not in _WIN_CACHE:
+        n = np.arange(_FRAME)
+        hann = 0.5 - 0.5 * np.cos(2 * np.pi * n / (_FRAME - 1))
+        if kind == "hamming":
+            w = 0.54 - 0.46 * np.cos(2 * np.pi * n / (_FRAME - 1))
+        elif kind == "hann":
+            w = hann
+        else:                                               # Kaldi's "povey"
+            w = hann ** 0.85
+        _WIN_CACHE[kind] = w.astype(np.float32)
+    return _WIN_CACHE[kind]
+
+
+def fbank(audio: np.ndarray, window: str = "povey", scale: float = 1.0) -> np.ndarray:
+    """80 log-mel filterbank features, (frames, 80), as Kaldi computes them
+    (torchaudio.compliance.kaldi.fbank's defaults with dither 0): 25 ms
+    frames every 10 ms (snip_edges), each with its DC offset removed,
+    pre-emphasis 0.97, the window, a 512-point power spectrum, mel filters
+    from 20 Hz to 8 kHz, the log. Then the utterance's mean is taken out of
+    each feature, as both model families did in training."""
+    x = np.asarray(audio, dtype=np.float32) * np.float32(scale)
+    if len(x) < _FRAME:
+        return np.zeros((0, _BINS), dtype=np.float32)
+    n = 1 + (len(x) - _FRAME) // _SHIFT
+    idx = np.arange(_FRAME)[None, :] + _SHIFT * np.arange(n)[:, None]
+    frames = x[idx]
+    frames = frames - frames.mean(axis=1, keepdims=True)
+    pre = np.empty_like(frames)
+    pre[:, 1:] = frames[:, 1:] - 0.97 * frames[:, :-1]
+    pre[:, 0] = frames[:, 0] - 0.97 * frames[:, 0]
+    spec = np.fft.rfft(pre * _window(window), n=_NFFT, axis=1)
+    power = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
+    feats = np.log(np.maximum(power @ _mel_banks(), np.finfo(np.float32).eps))
+    return (feats - feats.mean(axis=0, keepdims=True)).astype(np.float32)
+
+
+def speech_only(audio: np.ndarray, frame: int = 320) -> tuple[np.ndarray, float]:
+    """The voiced part of a recording and its length in seconds. listen()'s
+    audio carries half a second of room before the words and up to a second
+    after; those frames would pull every voice towards the same vector. Kept:
+    20 ms frames within 35 dB of the loudest and 6 dB over the room, plus a
+    frame either side. The room is the quietest tenth of the clip; in a clip
+    that is nearly all speech (a word check's), that is speech too, so the
+    cut never rises above 10 dB under the loudest frames."""
+    x = np.asarray(audio, dtype=np.float32)
+    n = len(x) // frame
+    if n < 3:
+        return x, len(x) / SAMPLE_RATE
+    f = x[: n * frame].reshape(n, frame)
+    db = 10 * np.log10(np.mean(f * f, axis=1) + 1e-12)
+    floor, peak = np.percentile(db, 10), np.percentile(db, 95)
+    keep = db > max(peak - 35.0, min(floor + 6.0, peak - 10.0))
+    keep = keep | np.roll(keep, 1) | np.roll(keep, -1)
+    voiced = f[keep].reshape(-1)
+    return voiced, len(voiced) / SAMPLE_RATE
+
+
+# ----------------------------------------------------------------------
+# The model
+# ----------------------------------------------------------------------
+class Embedder:
+    """One ONNX speaker-embedding model: audio in, a unit vector out."""
+
+    def __init__(self, path: Path, window: str = "povey", scale: float = 1.0, threads: int = 2):
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = threads      # Whisper has the other cores
+        opts.inter_op_num_threads = 1
+        self.session = ort.InferenceSession(str(path), sess_options=opts,
+                                            providers=["CPUExecutionProvider"])
+        self.input = self.session.get_inputs()[0].name
+        self.window, self.scale = window, scale
+        self._lock = threading.Lock()
+
+    def __call__(self, audio: np.ndarray) -> np.ndarray:
+        feats = fbank(audio, self.window, self.scale)
+        if len(feats) < 10:
+            raise ValueError("too little audio for a voiceprint")
+        with self._lock:
+            out = self.session.run(None, {self.input: feats[None]})[0][0]
+        v = np.asarray(out, dtype=np.float32).reshape(-1)
+        return v / (np.linalg.norm(v) + 1e-9)
+
+
+def model_path(cfg, name: str | None = None) -> Path:
+    name = name or cfg.get("speaker.model", DEFAULT_MODEL)
+    return cfg.data_dir / "models" / "speaker" / f"{name}.onnx"
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_model(cfg, name: str | None = None, progress=print) -> tuple[bool, str]:
+    """Fetch the model once (into data/models/speaker), checked against its
+    SHA-256. Only --enrol-voice calls this; nothing downloads mid-session."""
+    import requests
+
+    name = name or cfg.get("speaker.model", DEFAULT_MODEL)
+    info = MODELS.get(name)
+    if info is None:
+        return False, f"unknown voiceprint model '{name}' (speaker.model)"
+    path = model_path(cfg, name)
+    if path.exists() and (not info["sha256"] or _sha256(path) == info["sha256"]):
+        return True, f"{name} is ready"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".part")
+    try:
+        progress(f"  downloading the voiceprint model ({info['mb']:.0f} MB, once)...")
+        with requests.get(_BASE + name + ".onnx", stream=True, timeout=30) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+        got = _sha256(tmp)
+        if info["sha256"] and got != info["sha256"]:
+            tmp.unlink(missing_ok=True)
+            return False, f"the download didn't match its checksum ({got[:12]}...)"
+        tmp.replace(path)
+        return True, f"{name} downloaded"
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        return False, f"couldn't download the voiceprint model: {e}"
+
+
+# ----------------------------------------------------------------------
+# Verdicts and the voiceprint
+# ----------------------------------------------------------------------
+@dataclass
+class Verdict:
+    who: str                    # YOU, NOT_YOU, UNSURE or OFF (no voiceprint)
+    score: float = 0.0          # cosine with the voiceprint
+    seconds: float = 0.0        # speech judged, silence left out
+    ms: float = 0.0             # time to judge it
+    vec: np.ndarray | None = field(default=None, repr=False)
+
+    @property
+    def label(self) -> str:
+        """The HUD's mark in place of "You:" (Hud.voice)."""
+        return {YOU: "you", NOT_YOU: "guest", UNSURE: "unsure"}.get(self.who, "")
+
+    def describe(self) -> str:
+        return f"{self.who} {self.score:+.2f} over {self.seconds:.1f} s"
+
+
+OFF_VERDICT = Verdict(OFF)
+
+
+class VoiceID:
+    """The owner's voiceprint, and the check against it. Threads: submit()
+    runs checks on a worker of its own (Ears.take_voice starts one once
+    Whisper is done); everything else is quick and may be called from any
+    thread."""
+
+    MAX_LEARNED = 60            # turns kept for learning (the newest)
+    FULL_LEARNED = 20           # learned turns for learning's full half share
+
+    def __init__(self, cfg, embedder=None):
+        self.cfg = cfg
+        get = cfg.get
+        self.enabled = bool(get("speaker.enabled", True))
+        self.model = str(get("speaker.model", DEFAULT_MODEL))
+        self.accept = float(get("speaker.accept", 0.45))
+        self.reject = float(get("speaker.reject", 0.20))
+        self.min_seconds = float(get("speaker.min_seconds", 1.0))
+        self.short_accept = float(get("speaker.short_accept", 0.50))
+        # A risky step's approval: the answer alone, at least this score
+        # over at least this much speech (approves()).
+        self.approve = float(get("speaker.approve", 0.45))
+        self.approve_seconds = float(get("speaker.approve_seconds", 0.7))
+        self.learning = bool(get("speaker.learn", True))
+        self.learn_score = float(get("speaker.learn_score", 0.55))
+        self.learn_seconds = float(get("speaker.learn_seconds", 2.0))
+        self.profile_file = cfg.data_dir / "voiceprint.npz"
+        self.log_file = cfg.data_dir / "speaker.log"
+        self._embedder = embedder
+        self._load_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._file_lock = threading.Lock()
+        self._save_queued = False
+        self._pool: ThreadPoolExecutor | None = None
+        self.enrolled: np.ndarray | None = None      # (n, d) unit vectors
+        self.learned: list[np.ndarray] = []
+        self.enrolled_at = ""
+        self._print: np.ndarray | None = None
+        self.load_profile()
+
+    # -- state ----------------------------------------------------------
+    @property
+    def ready(self) -> bool:
+        """Checks happen: switched on, enrolled, and the model is here."""
+        return (self.enabled and self.enrolled is not None
+                and (self._embedder is not None or model_path(self.cfg, self.model).exists()))
+
+    def load_profile(self) -> None:
+        try:
+            if not self.profile_file.exists():
+                return
+            with np.load(self.profile_file, allow_pickle=False) as z:
+                if str(z["model"]) != self.model:
+                    print(f"[voice id] the voiceprint was made with {z['model']}, not "
+                          f"{self.model}: enrol again (python jarvis.py --enrol-voice).")
+                    return
+                self.enrolled = z["enrolled"].astype(np.float32)
+                self.learned = [v.astype(np.float32) for v in z["learned"]]
+                self.enrolled_at = str(z["enrolled_at"])
+            self._print = None
+        except Exception as e:
+            print(f"[voice id] couldn't read the voiceprint ({e}).")
+            self.enrolled = None
+
+    def save_profile(self) -> None:
+        with self._lock:
+            if self.enrolled is None:
+                return
+            learned = np.array(self.learned, dtype=np.float32).reshape(-1, self.enrolled.shape[1])
+            enrolled, at = self.enrolled.copy(), self.enrolled_at
+        with self._file_lock:
+            tmp = self.profile_file.with_name("voiceprint.tmp.npz")
+            np.savez(tmp, model=np.array(self.model), enrolled=enrolled, learned=learned,
+                     enrolled_at=np.array(at))
+            tmp.replace(self.profile_file)
+
+    def embedder(self):
+        with self._load_lock:
+            if self._embedder is None:
+                info = MODELS.get(self.model, {"window": "povey", "scale": 1.0})
+                self._embedder = Embedder(model_path(self.cfg, self.model),
+                                          info["window"], info["scale"])
+        return self._embedder
+
+    def voiceprint(self) -> np.ndarray:
+        """The enrolment mean, blended with up to half of the learned turns'."""
+        with self._lock:
+            if self._print is None:
+                v = self.enrolled.mean(axis=0)
+                v = v / (np.linalg.norm(v) + 1e-9)
+                if self.learned:
+                    a = np.mean(self.learned, axis=0)
+                    a = a / (np.linalg.norm(a) + 1e-9)
+                    share = 0.5 * min(1.0, len(self.learned) / self.FULL_LEARNED)
+                    v = (1 - share) * v + share * a
+                    v = v / (np.linalg.norm(v) + 1e-9)
+                self._print = v.astype(np.float32)
+            return self._print
+
+    # -- judging --------------------------------------------------------
+    def judge(self, vec: np.ndarray, seconds: float) -> Verdict:
+        """you at or above `accept`, not you below `reject`, not sure in
+        between. Under `min_seconds` of speech, only a score above
+        `short_accept` counts as you, and nothing counts as not you: a
+        lone "Yes." is too short to recognise anyone by."""
+        score = float(np.dot(vec, self.voiceprint()))
+        if seconds < self.min_seconds:
+            who = YOU if score >= self.short_accept else UNSURE
+        elif score >= self.accept:
+            who = YOU
+        elif score < self.reject:
+            who = NOT_YOU
+        else:
+            who = UNSURE
+        return Verdict(who, score, seconds, vec=vec)
+
+    def check(self, *audios: np.ndarray) -> Verdict:
+        """Judge one recording, or several of the same person together (a
+        request and its "yes": the longer, the surer)."""
+        if not self.ready:
+            return OFF_VERDICT
+        started = time.perf_counter()
+        parts = [speech_only(a)[0] for a in audios if a is not None and len(a)]
+        if not parts:
+            return Verdict(UNSURE)
+        speech = np.concatenate(parts)
+        seconds = len(speech) / SAMPLE_RATE
+        try:
+            vec = self.embedder()(speech)
+        except Exception as e:
+            print(f"[voice id] couldn't check the voice ({e}).")
+            return Verdict(UNSURE, seconds=seconds)
+        v = self.judge(vec, seconds)
+        v.ms = (time.perf_counter() - started) * 1000
+        return v
+
+    def approves(self, *audios: np.ndarray) -> Verdict:
+        """Was this answer the owner's, on its own? Only the answers given
+        to the question go in, never the request: judged together, the
+        owner's long request outweighed anyone's short "yes" to it (16 Dec).
+        you: `approve` or more over `approve_seconds` of speech or more;
+        not you: under `reject` over `min_seconds`; else not sure (a lone
+        "Yes." always is: too short to tell anyone by)."""
+        v = self.check(*audios)
+        if v.who == OFF:
+            return v
+        if v.seconds >= self.approve_seconds and v.score >= self.approve:
+            who = YOU
+        elif v.seconds >= self.min_seconds and v.score < self.reject:
+            who = NOT_YOU
+        else:
+            who = UNSURE
+        return Verdict(who, v.score, v.seconds, v.ms, v.vec)
+
+    def approves_request(self, verdict: Verdict | None) -> bool:
+        """A request that is itself proof enough of the owner's voice (for
+        "yes for everything", which skips the question): judged you, at
+        `approve` or more, over `approve_seconds` of speech."""
+        return (verdict is not None and verdict.who == YOU and verdict.score >= self.approve
+                and verdict.seconds >= self.approve_seconds)
+
+    def submit(self, audio: np.ndarray) -> Future:
+        """check(audio) on the worker, so the caller never waits for it."""
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-id")
+        return self._pool.submit(self.check, audio)
+
+    # -- learning -------------------------------------------------------
+    def consider(self, verdict: Verdict) -> bool:
+        """Learn from a turn JARVIS is confident was the owner's: a long
+        request (`learn_seconds`) scored at `learn_score` or more. Only
+        requests listened to normally get here (no JARVIS echo in them)."""
+        if (not self.learning or verdict.who != YOU or verdict.vec is None
+                or verdict.score < self.learn_score or verdict.seconds < self.learn_seconds):
+            return False
+        with self._lock:
+            self.learned.append(verdict.vec.astype(np.float32))
+            del self.learned[: -self.MAX_LEARNED]
+            self._print = None
+            if self._save_queued:           # one save covers a burst
+                return True
+            self._save_queued = True
+        threading.Thread(target=self._save_quietly, daemon=True, name="voice-id-save").start()
+        return True
+
+    def _save_quietly(self) -> None:
+        time.sleep(0.3)
+        with self._lock:
+            self._save_queued = False
+        try:
+            self.save_profile()
+        except Exception as e:
+            print(f"[voice id] couldn't save the voiceprint ({e}).")
+
+    # -- enrolment ------------------------------------------------------
+    def enrol(self, sentences: list[np.ndarray], short: list[np.ndarray] = ()) -> dict:
+        """A new voiceprint from the enrolment sentences (each at least a
+        second of speech). Learned turns are cleared: they belonged to the
+        old one. Returns how well the sentences agree with each other (each
+        against the rest) and how the short answers score, for the report."""
+        emb = self.embedder()
+        vecs, lengths = [], []
+        for a in sentences:
+            speech, seconds = speech_only(a)
+            if seconds >= 1.0:
+                vecs.append(emb(speech))
+                lengths.append(seconds)
+        if len(vecs) < 3:
+            raise ValueError(f"only {len(vecs)} sentences had enough speech; at least 3 are needed")
+        m = np.array(vecs, dtype=np.float32)
+        loo = []
+        for i in range(len(m)):
+            rest = np.delete(m, i, axis=0).mean(axis=0)
+            loo.append(float(np.dot(m[i], rest / (np.linalg.norm(rest) + 1e-9))))
+        with self._lock:
+            self.enrolled, self.learned, self._print = m, [], None
+            self.enrolled_at = time.strftime("%Y-%m-%d %H:%M")
+        shorts = []
+        for a in short:
+            speech, seconds = speech_only(a)
+            if seconds >= 0.2:
+                shorts.append(round(float(np.dot(emb(speech), self.voiceprint())), 2))
+        self.save_profile()
+        return {"sentences": len(m), "seconds": round(sum(lengths), 1),
+                "agreement": [round(x, 2) for x in loo], "short": shorts}
+
+    # -- the record -----------------------------------------------------
+    def log(self, context: str, verdict: Verdict, text: str = "") -> None:
+        """data/speaker.log: one line per decision, so a wrong call can be
+        traced (like confirmations.log)."""
+        if verdict.who == OFF:
+            return
+        try:
+            with open(self.log_file, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{context}\t{verdict.who}\t"
+                        f"{verdict.score:.3f}\t{verdict.seconds:.1f} s\t{verdict.ms:.0f} ms\t"
+                        f"{text[:80]!r}\n")
+        except Exception:
+            pass
+
+    def warm(self) -> None:
+        """Load the model and run it once, off the start-up path (the first
+        run in a process is the slow one)."""
+        if not self.ready:
+            return
+
+        def run() -> None:
+            try:
+                self.embedder()(np.random.default_rng(0).normal(0, 0.01, SAMPLE_RATE * 2)
+                                .astype(np.float32))
+            except Exception as e:
+                print(f"[voice id] the voiceprint model didn't load ({e}).")
+
+        threading.Thread(target=run, daemon=True, name="voice-id-warm").start()

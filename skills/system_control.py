@@ -402,11 +402,37 @@ def delete_file(path: str) -> str:
     p = Path(path).expanduser()
     if not p.exists():
         return f"{p} doesn't exist."
-    if p.is_dir():
-        shutil.rmtree(p)
-    else:
-        p.unlink()
+    try:
+        if p.is_dir():
+            _remove_tree(p)
+        else:
+            _writable(p)
+            p.unlink()
+    except OSError as e:
+        return f"Couldn't delete {p}: {e}"
     return f"Deleted {p}."
+
+
+def _writable(path) -> None:
+    """Clear the read-only flag, which Windows won't delete through."""
+    import stat
+    try:
+        os.chmod(path, stat.S_IWRITE)
+    except OSError:
+        pass
+
+
+def _remove_tree(p: Path) -> None:
+    """shutil.rmtree that also removes read-only folders and files. OneDrive
+    marks the folders it has synced read-only, and Windows then refuses to
+    remove even an empty one ("Access is denied")."""
+    def retry(func, path, _exc):
+        _writable(path)
+        func(path)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(p, onexc=retry)
+    else:
+        shutil.rmtree(p, onerror=retry)
 
 
 # ======================================================================

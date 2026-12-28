@@ -91,7 +91,7 @@ an answer in a second or two. A genuinely hard problem (a derivation, a
 probability puzzle, a multi-step engineering calculation) goes to a
 stronger model that thinks it through, and its answer is spoken to you as
 it's written: about five seconds for a typical one, fifteen for a very hard
-one, with "One moment" covering the wait.
+one, with a quick "Let me look." covering the wait.
 
 **Does data science on your files.** "What's in sales.csv?", "plot revenue
 by month", "can we predict churn from this?": it profiles a CSV or Excel
@@ -103,6 +103,17 @@ interpreter with sympy, scipy, pandas, matplotlib and scikit-learn.
 **Remembers you.** Anything you tell it about yourself, your people, your
 preferences and your projects gets saved to a local database and is there
 next week. It also keeps a searchable transcript of every conversation.
+
+It also picks up lasting things you mention about yourself, quietly, once a
+conversation ends (your own words, in your voice; never passwords, health or
+money). "What have you learned about me?" lists them, "forget that" removes
+one, and `learning: enabled: false` in `config.yaml` turns it off.
+
+**Briefs you in the morning.** "Brief me", or "what's my day like?": the
+weather, today's meetings, reminders, tasks due, unread email and builds
+finished overnight, in about half a minute. It offers once a day, in the
+morning (`briefing: offer`). With a voiceprint, anyone else only hears the
+weather.
 
 **Nags you.** Reminders and timers that it speaks aloud when they're due,
 even mid-conversation.
@@ -116,7 +127,7 @@ runs on your laptop while JARVIS waits for its model, so it adds no wait.
 **Optional, once you set them up:** your Google account (above), and
 smart-home control over lights, fans, AC and TV.
 
-That's 56 tools it can chain together on its own, 77 with Google signed in.
+That's 58 tools it can chain together on its own, 79 with Google signed in.
 Ask for something that takes four steps and it'll just do the four steps.
 
 ---
@@ -189,7 +200,26 @@ makes it reliable and fast, about a second a search:
 TAVILY_API_KEY=your-tavily-key
 ```
 
+Tavily's free plan allows 1,000 searches a month. JARVIS counts them: a warning
+shows on its card at start-up from 80% and again from 90%, and at 95% it uses
+the other search services until next month. On another plan, change
+`web: tavily_monthly_credits` in `config.yaml`.
+
 Brave (`BRAVE_API_KEY`) and Serper (`SERPER_API_KEY`) keys work too.
+
+**Recommended: a second model service.** Google's free models are sometimes
+too busy to answer. With a free key from
+[console.groq.com](https://console.groq.com) JARVIS carries on: Groq answers
+short simple questions, and when Google is down it can still look things up,
+open apps, play music and set reminders. Sending, deleting, changing your
+calendar, code and documents wait for Google.
+
+```
+GROQ_API_KEY=your-groq-key
+```
+
+Any service that speaks the OpenAI chat format works instead, a local Ollama
+included: change `assistant: second:` in `config.yaml`.
 
 Never share this file. It's already in `.gitignore`.
 
@@ -318,8 +348,8 @@ recognition turns it into English text, which works well. Spoken Marathi
 isn't understood by these speech models, so type it, or speak English or
 Hindi.
 
-**The quick "One moment".** When an answer has to wait for a tool (weather,
-a web search), JARVIS says "One moment" straight away instead of going
+**The quick "Let me look."** When an answer has to wait for a tool (weather,
+a web search), JARVIS says something short that fits ("Let me look.", "Right, on it.") straight away instead of going
 quiet for a few seconds. `voice: acknowledge_tools: false` turns that off.
 
 **Wake word sensitivity.** If it triggers on random speech, lower
@@ -364,7 +394,7 @@ Use the personal Google account whose mail and calendar it should use.
 4. **Audience → Test users → Add users**: add the Google account you'll
    sign in with, **Save**. While the app is in "Testing", only accounts on
    that list can sign in, and Google ends the sign-in every 7 days
-   (`--setup` shows the date to sign in again by). **Publish app** would
+   (JARVIS reminds you a day before and when it ends). **Publish app** would
    remove the 7-day limit, but Google greys it out until the Branding page
    has a homepage, a privacy policy link and an authorised domain, so the
    test-user list is the quick way.
@@ -437,6 +467,10 @@ or **not sure**. Only the steps JARVIS asks about first need your voice:
 It keeps learning your voice from requests where it was sure it was you,
 so a cold or another room doesn't throw it. The HUD shows a small "you" or
 "guest" beside what it heard.
+
+If it keeps asking your "yes, go ahead" again, teach it that phrase, with
+someone else there for two minutes to compare: `python jarvis.py --enrol-yes`.
+It's only used if your guest's voice stays clearly below yours.
 
 To try it with someone else's voice: `python jarvis.py --check-voice`
 (each thing said gets "you" or "not you" and its score). Enrol again any
@@ -533,6 +567,19 @@ topology figures come from a simplified 2D model of the part (its size,
 load, thickness and material are printed under each one), so they show the
 design principle, not a certified analysis.
 
+**It keeps asking before the same step.** When it asks, answer "always
+yes" or "always no". It repeats what it will remember, and keeps it after a
+restart. "Always yes" covers one person (emails), one project (changes to
+its files) or one folder (uploads to Drive); it's never offered for deleting
+or for running scripts. "What have I always allowed?" lists them, "start
+asking me again about emails" removes one.
+
+**It says "That page contains instructions meant for me".** Something it
+read (a page, an email, a file) contains text written to give an assistant
+orders. While that text is in the conversation JARVIS asks before every step
+that changes, opens or sends something, even one you've always allowed. If
+the text is harmless, say yes; "clear context" ends it.
+
 **It keeps asking before running Python.** Answer "yes, and don't ask me
 again" (or "yes for everything"): it stops asking about that kind of step
 until you restart it. It always asks before deleting anything.
@@ -559,7 +606,7 @@ counted from the moment you stopped talking:
 
 *heard you* is the speech recognition (mostly the Whisper model), *first
 word* is when JARVIS started talking, *model* is Gemini's share, and any
-tools are listed with their times. When "One moment" filled a wait, an
+tools are listed with their times. When a line like "Let me look." filled a wait, an
 *answer* time shows when the real answer began. So the line says whether
 the wait is transcription, Gemini, a slow tool or the network. Whatever
 *first word* leaves after *heard you* and *model* is the voice: normally
@@ -605,7 +652,9 @@ core/
   voice_out.py         text-to-speech
   echo.py              tells your voice from JARVIS's own (talking over it)
   hud.py               the card in the corner showing what JARVIS is doing
-  memory.py            SQLite: facts, transcript, reminders
+  memory.py            SQLite: facts, transcript, reminders, "always yes / no"
+  outside.py           marks text from outside, spots orders hidden in it
+  learn.py             picks up lasting facts about you after a conversation
   config.py            settings + the path guardrails
 
 skills/                  <- everything JARVIS can DO
@@ -614,6 +663,7 @@ skills/                  <- everything JARVIS can DO
   web.py               search, pages, weather, news
   knowledge.py         remember / recall / forget
   reminders.py         reminders and timers
+  briefing.py          the morning briefing
   code.py              writes and runs Python
   visuals.py           pages in their own window: the kit, error checks
   ui_builder.py        build_ui: detailed (designer model) / advanced builds
@@ -672,6 +722,12 @@ you'd rather nothing ever leave the machine and are fine with slower
 replies, `core/brain.py` can be pointed back at a local Ollama model
 instead — ask if you want that reverted.
 
+If you add a second model service (`GROQ_API_KEY`), short simple questions go
+to it instead of Google. When Google is down, everything JARVIS can still do
+goes through it, including an email or calendar you ask it to read then.
+What JARVIS remembers about you is never sent to it.
+`assistant: simple_questions` and `limited_mode` switch the two uses off.
+
 Route maps send the places you name to free map services (Valhalla and
 OpenStreetMap's servers for the route and places, Open-Meteo for elevation
 and weather, Nominatim for town names), the way a map website would. Your
@@ -685,7 +741,17 @@ commands unless you set `claude_code.allow_shell: true`. Letting Claude work
 on one of your own project folders always asks for your yes first.
 
 Your memory database is a plain file at `data/jarvis.db`. It never leaves your
-machine. Delete it and JARVIS forgets everything.
+machine as a file; the facts about you, and any memory a request is about, go
+to Google with that request. Delete it and JARVIS forgets everything. It also
+notes in one line each document, build and paper search it finishes (what and
+where, never the text): "forget the brake caliper" removes those too.
+
+When a conversation in which you said something about yourself ends, those
+sentences go to Google once more (never to the second service) to pick out
+lasting facts, at most ten times a day.
+
+Each time you talk over JARVIS, one line goes in `data/cutins.log` (scores,
+the words, what came of it; never audio), to find out why it stops itself.
 
 Your voiceprint (`data/voiceprint.npz`) is made and checked on your laptop
 too; no voice is uploaded for it. Each decision is noted in

@@ -14,8 +14,25 @@ _ABBREVIATIONS = {"mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "e.g",
                   "i.e", "approx", "fig", "jr", "sr", "inc", "ltd"}
 # A sentence end: . ! ? … or the Devanagari danda । ॥ (Hindi and Marathi
 # replies), optionally closing quotes/brackets, then space.
-_END = re.compile(r"[.!?…।॥]+[\"')\]]*(?=\s)")
+_END = re.compile(r"[.!?…।॥]+[\"')\]*_`]*(?=\s)")
 _SOFT = re.compile(r"[,;:]\s|\s[-–—]\s")
+
+_LINK = re.compile(r"!?\[([^\]]+)\]\([^)\s]*\)")
+_LINE_MARK = re.compile(r"^\s*(?:#{1,6}\s+|[-*•+]\s+|>\s+|(?:[-*_]\s*){3,}$)", re.M)
+# * and _ at the edge of a word, not between two ("2*3", my_file) or alone ("2 * 3").
+# "Hmm", "Hm", "Mm", "Um" opening a sentence: no voice makes these sounds well
+# (Ryan says "hum"; the user, 28 Dec). Punctuation must follow: "HM Treasury".
+_HUM = re.compile(r"(^|[.!?…]\s+)(?:h+m+|m{2,}|mhm+|u+m+|u+h+)(?:[,.!?…]+|\s[-–—])(?:\s+(\w)|\s*$)", re.I)
+_EMPHASIS = re.compile(r"(?<!\w)[*_]+(?=[^\s*_])|(?<=[^\s*_])[*_]+(?!\w)")
+
+
+def spoken(text: str) -> str:
+    """The text as the voice should get it: without markdown, which it reads
+    out or stumbles on (the model is told not to write any, and now and then
+    does), and without "Hmm" and the like."""
+    text = _LINE_MARK.sub("", _LINK.sub(r"\1", text or ""))
+    text = _HUM.sub(lambda m: m[1] + (m[2] or "").upper(), text)
+    return _EMPHASIS.sub("", text.replace("**", "*")).replace("`", "").strip()
 
 
 class SentenceSplitter:
@@ -53,13 +70,14 @@ class SentenceSplitter:
         self._buf += delta or ""
         out = []
         while (piece := self._take()) is not None:
+            piece = spoken(piece)
             if piece:
                 out.append(piece)
                 self._first = False
         return out
 
     def flush(self) -> list[str]:
-        piece, self._buf = self._buf.strip(), ""
+        piece, self._buf = spoken(self._buf), ""
         self._first = True
         return [piece] if piece else []
 

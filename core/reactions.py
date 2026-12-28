@@ -1,0 +1,117 @@
+"""The short natural sound JARVIS makes while it thinks or looks something up:
+"Let me look.", "Let me think.", "Yeah, I hear you, Sir."
+
+A person fills that silence with something that fits what was just said; one
+"One moment, Sir." for everything sounds like a machine. Chosen here in code
+(no model call, no wait) and played from clips rendered ahead of time.
+jarvis.py says at most one a turn, and one more ("still") when the answer is
+still missing seconds later.
+"""
+
+from __future__ import annotations
+
+import re
+
+KINDS = ("look", "do", "think", "feel", "glad", "ok", "still")
+AT_ONCE = ("feel", "glad")      # said as soon as the user has been heard
+_ONLY_WHEN_MEANT = ("feel", "glad", "still")
+
+# {addr} is user.address_as ("Sir"), {alt} the form used now and then
+# (user.address_sometimes, "Boss"); most say neither, as a person would.
+# None may claim anything is done, and none is a hum ("Hmm", "Mm"): no voice says
+# those well (speech_stream.spoken takes them out of the model's replies too).
+LINES = {
+    "english": {
+        "look": ("Let me look.", "Let me check, {addr}.", "One second, I'll see.", "Having a look now."),
+        "do": ("Right, on it.", "Sure, {addr}.", "Okay, give me a moment.", "Leave it with me, {alt}."),
+        "think": ("Let me think.", "Let me see.", "Give me a second.", "Let me think about that, {addr}."),
+        "feel": ("Yeah, I hear you, {addr}.", "Ah, I understand.", "Yeah, I get that."),
+        "glad": ("Oh, nice!", "Ah, that's great, {addr}."),
+        "ok": ("Right.", "Okay.", "I see, {addr}."),
+        "still": ("Still thinking, {addr}.", "Still with you, {addr}.", "Bear with me, {addr}."),
+    },
+    "hindi": {
+        "look": ("जी, {addr}, देखता हूँ।", "एक पल, {addr}।"),
+        "do": ("अभी करता हूँ, {alt}।", "जी, {addr}, अभी।"),
+        "think": ("सोचने दीजिए, {addr}।", "बस एक सेकंड, {addr}।"),
+        "feel": ("समझता हूँ, {addr}।",),
+        "glad": ("अरे वाह, {addr}!",),
+        "ok": ("अच्छा, {addr}।",),
+        "still": ("अभी सोच रहा हूँ, {addr}।",),
+    },
+    "marathi": {
+        "look": ("हो, {addr}, बघतो.", "एक क्षण, {addr}."),
+        "do": ("लगेच करतो, {alt}.", "हो, {addr}, लगेच."),
+        "think": ("विचार करू द्या, {addr}.", "एक सेकंद, {addr}."),
+        "feel": ("समजतंय मला, {addr}.",),
+        "glad": ("अरे वा, {addr}!",),
+        "ok": ("बरं, {addr}.",),
+        "still": ("अजून विचार करतोय, {addr}.",),
+    },
+}
+
+# Only about the user themselves: "a tired suspension" isn't a feeling.
+_ME = r"\b(?:i'?m|i am|i feel|i'?ve been|i was|i'?m feeling|feeling)\b[^.!?]{0,30}\b"
+_FEEL = re.compile(
+    _ME + r"(?:tired|exhausted|stressed|sad|upset|worried|anxious|frustrated|sick|unwell|lonely|"
+    r"overwhelmed|angry|nervous|scared|down|depressed|fed up|burnt out|burned out)\b"
+    r"|\b(?:long|bad|rough|hard|tough|terrible|awful) (?:day|week|night)\b"
+    r"|\bmy \w+ (?:died|passed away)\b|\bi (?:failed|lost)\b"
+    r"|\b(?:i|my)\b[^.!?]{0,40}\b(?:rejected|turned down)\b"
+    r"|\bi (?:didn'?t|did not) (?:get|win|pass)\b", re.I)
+_GLAD = re.compile(
+    r"\bi (?:finally |just |actually )?(?:got|won|passed|finished|cleared|cracked)\b[^.!?]{0,40}"
+    r"\b(?:promotion|promoted|job|offer|exam|test|award|prize|project|interview|it)\b"
+    r"|\bmy \w+(?: \w+)? (?:got|was|is|has been) (?:approved|accepted|selected|published)\b"
+    r"|" + _ME + r"(?:happy|excited|thrilled|delighted)\b"
+    r"|\b(?:good|great) news\b", re.I)
+_QUESTION = re.compile(r"\?\s*$|^\W*(?:what|why|how|who|when|where|which|is|are|do|does|did|can|"
+                       r"could|would|should|will|explain|tell me|solve|compare)\b", re.I)
+# "Ok, ok tell me how the solar system works." is a question all the same.
+_OPENERS = re.compile(r"^\W*(?:(?:ok|okay|so|well|now|and|hey|hi|please|jarvis|alright|right)\b\W*)+", re.I)
+_THINKING_TOOLS = frozenset({"solve_carefully", "calculate", "quick_model"})
+
+
+def kind_for(request: str, tool: str | None = None) -> str:
+    """What sort of reaction fits: by the tool about to run, else the words."""
+    if tool:
+        from core.brain import READ_ONLY_TOOLS
+
+        if tool in _THINKING_TOOLS:
+            return "think"
+        return "look" if tool in READ_ONLY_TOOLS or tool == "show_my_day" else "do"
+    text = (request or "").strip()
+    if not text.endswith("?"):
+        if _FEEL.search(text):
+            return "feel"
+        if _GLAD.search(text):
+            return "glad"
+    return "think" if _QUESTION.search(_OPENERS.sub("", text)) else "ok"
+
+
+def pick(ready: list, kind: str, kinds: dict[str, str]):
+    """The next (text, clip) of this kind from `ready`, which is reordered so
+    lines take turns. While none of that kind is rendered yet, a neutral one;
+    never "On it" to someone who's upset, nor sympathy for a weather question,
+    nor "still thinking" before anything else was said."""
+    fits = [a for a in ready if kinds.get(a[0], kind) == kind]
+    if not fits and kind not in _ONLY_WHEN_MEANT:
+        fits = [a for a in ready if kinds.get(a[0]) not in _ONLY_WHEN_MEANT]
+    if not fits:
+        return None
+    ready.remove(fits[0])
+    ready.append(fits[0])
+    return fits[0]
+
+
+def without_opener(sentence: str, names: tuple[str, ...] = ()) -> str:
+    """The answer's first sentence without its own "Right, ..." or "Hmm, ...":
+    a reaction was just said, and two in a row sound odd."""
+    who = "|".join(re.escape(n) for n in names if n)
+    m = re.match(r"\s*(?:ah|oh|right|well|so|okay|ok|hm+|mm+|sure|alright|yeah|got it)"
+                 + (rf"(?:,?\s+(?:{who})\b)?" if who else "")
+                 + r"\s*(?:[,.!…]+|\s[-–—])(?:\s+|$)", sentence, re.I)
+    if not m:
+        return sentence
+    rest = sentence[m.end():]
+    return rest[:1].upper() + rest[1:]

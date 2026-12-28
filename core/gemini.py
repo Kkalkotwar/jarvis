@@ -190,6 +190,12 @@ class Gemini:
                              key=lambda m: self._bench[m][0])
         return ready + benched
 
+    def all_resting(self) -> bool:
+        """Every model of the main chain is benched: Google is down for us."""
+        now = time.monotonic()
+        with self._lock:
+            return all(self._bench.get(m, (0.0, 0))[0] > now for m in self.cfg.models)
+
     def _bench_model(self, model: str, exc: BaseException) -> float:
         base = float(self.cfg.get("assistant.model_cooldown_seconds", 300))
         with self._lock:

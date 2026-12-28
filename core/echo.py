@@ -21,8 +21,8 @@ Measured on this laptop (3 Dec 2026, real recordings, volume 66%):
   drift: the reference is max-held over -48..+32 ms.
 - The typical echo differs by session (up to 10 dB in the high bands
   between two runs: the lid angle, most likely), so it's learned from
-  JARVIS's own speech every session (the greeting is enough) and saved for
-  the next one. The Windows volume is read at every sentence, so turning
+  JARVIS's own speech every session (the greeting is enough), starting on
+  the loud side (_load), and again after a false alarm (relearn). The Windows volume is read at every sentence, so turning
   JARVIS up doesn't make its own voice look like the user's.
 
 Louder than the echo isn't enough: it must be a voice (4 Dec 2026). The first
@@ -224,6 +224,8 @@ class EchoGuard:
         self.armed = False
         self.quiet_words = False                  # a yes/no question waits: QUIET_WORD_*
         self.barged = threading.Event()
+        self.why: dict = {}                       # what set off the last barge-in (cutins.log)
+        self._was_playing = False
         self.barged_at = 0.0                      # perf_counter() of the last barge-in
         self.heard: str | None = None             # what a word check heard (that barge-in)
         self._lock = threading.RLock()
@@ -493,6 +495,7 @@ class EchoGuard:
 
     def _decide(self, f: int, ev: dict | None, ended: bool, playing: bool) -> None:
         both = ev["both"] if ev is not None else 0
+        self._was_playing = playing
         if self.stage == "idle":
             if playing and self._s1 > H1 and both >= DUCK_BOTH:
                 self._set_onset(f)
@@ -629,6 +632,11 @@ class EchoGuard:
                 self.delay = int(np.median(self._delays))
 
     def _barge(self) -> None:
+        ev = self._ev or {}
+        self.why = {"playing": self._was_playing, "level": round(float(self._s1), 1),
+                    "voiced": ev.get("voiced", 0), "both": ev.get("both", 0),
+                    "silero": round(float(self._prob), 2),
+                    **({"word check": True} if self.heard else {})}
         self.stage = "barged"
         self.barged_at = time.perf_counter()
         self.barged.set()
@@ -666,6 +674,14 @@ class EchoGuard:
             self._check_ducked = False
             self.barged.clear()
 
+    def relearn(self) -> None:
+        """What stopped JARVIS may have been its own voice, louder than it
+        expects (headphones unplugged, say), and it learns nothing from sound
+        it takes for the user: expect a loud echo again, and learn from there."""
+        with self._lock:
+            self.kappa = np.maximum(self.kappa, 10 ** (KAPPA_INIT_DB / 10))
+            self._seen = 0
+
     def capture(self) -> tuple[np.ndarray, float]:
         """The audio from just before the user started talking until now,
         with JARVIS's echo masked out (the last few ms, not masked yet, as
@@ -685,13 +701,16 @@ class EchoGuard:
 
     # ------------------------------------------------------------------
     def _load(self) -> None:
-        """Last session's echo as a starting point (it differs a little
-        from one session to the next, so it's still re-learned)."""
+        """Last session's delay, and its echo only where that was louder than
+        the usual start. A quieter one isn't believed: saved on headphones or
+        at a low volume (-49 to -72 dB, 18 Dec), it made JARVIS's voice on the
+        speakers look like the user, and JARVIS cut off its own greeting before
+        it could learn better (28 Dec). Learning down takes a second or two."""
         try:
             data = json.loads(self.state_file.read_text()) if self.state_file else None
             kappa = np.array(data["kappa_db"], dtype=np.float64) if data else None
             if kappa is not None and kappa.shape == (NB,):
-                self.kappa = 10 ** (kappa / 10)
+                self.kappa = np.maximum(self.kappa, 10 ** (kappa / 10))
                 self.delay = int(float(data.get("delay_ms", DELAY_PRIOR * 1000)) * SR / 1000)
         except Exception:
             pass
@@ -713,7 +732,7 @@ class EchoGuard:
 # ----------------------------------------------------------------------
 # The Windows volume, so the reference follows the volume slider
 # ----------------------------------------------------------------------
-_volume = {"gain": 1.0, "watcher": None}
+_volume = {"gain": 1.0, "watcher": None, "read": False}     # read: it has been, once
 
 
 def system_gain() -> float:
@@ -752,6 +771,7 @@ def _watch_volume() -> None:
                               POINTER(IAudioEndpointVolume))
                 since = time.monotonic()
             _volume["gain"] = 0.0 if ep.GetMute() else float(10 ** (ep.GetMasterVolumeLevel() / 20))
+            _volume["read"] = True
         except Exception:
             ep = None
         time.sleep(0.5)

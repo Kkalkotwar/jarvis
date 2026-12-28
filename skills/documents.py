@@ -880,7 +880,15 @@ def recent_documents() -> list[dict]:
         return []
 
 
+_memory = None              # set in register(): finished documents are noted there
+
+
 def _remember(path, title: str, replaces=None) -> None:
+    if _memory is not None:
+        try:
+            _memory.note("document", title or Path(path).stem, str(path))
+        except Exception:
+            pass
     with _docs_lock:
         drop = {_key(path)} | ({_key(replaces)} if replaces else set())
         docs = [d for d in recent_documents() if _key(d.get("path", "")) not in drop]
@@ -1167,6 +1175,20 @@ def _existing_numbers(doc) -> dict:
     return found
 
 
+def _heading(content: str) -> str:
+    m = re.search(r"^#+\s*(.+?)\s*$", content or "", re.M)
+    return m.group(1) if m else ""
+
+
+def _same_subject(a: str, b: str) -> bool:
+    """'Cost Analysis and Economics', 'Economic Viability and Cost Breakdown'."""
+    def stems(text: str) -> set:
+        return {w[:6] for w in re.findall(r"[a-z]{4,}", text.lower())
+                if w not in ("section", "with", "from", "analysis", "overview", "introduction")}
+    one, two = stems(a), stems(b)
+    return bool(one and two) and (one <= two or two <= one or len(one & two) >= 2)
+
+
 def add_to_document(path: str = "", content: str = "", section: str = "",
                     open_when_done: bool = True) -> str:
     if not (content or "").strip():
@@ -1181,6 +1203,16 @@ def add_to_document(path: str = "", content: str = "", section: str = "",
         with _docs_lock:
             queue = _pending.get(_key(p))
             if queue is not None:
+                twin = next((i for i, (c, _s) in enumerate(queue)
+                             if _same_subject(_heading(c), _heading(content))), None)
+                if twin is not None:
+                    # Asked again in other words (28 Dec: cut off after the
+                    # first, a document got two cost sections).
+                    old = _heading(queue[twin][0])
+                    queue[twin] = (content, section)
+                    return (f"Queued for '{p.name}', instead of '{old}', which was already waiting "
+                            f"on the same subject, so it goes in once. Tell the user; if they want "
+                            f"both, add that one again under a clearly different heading.")
                 queue.append((content, section))
                 return (f"'{p.name}' is still being drafted, so this is queued: it goes in "
                         f"as soon as the draft is saved, usually within a minute. Tell the "
@@ -1620,6 +1652,8 @@ def _warm_up() -> None:
 
 
 def register(reg) -> None:
+    global _memory
+    _memory = reg.memory
     reg.add("create_document",
             "Make a NEW Word document (.docx), save it and open it. Only when the user "
             "asks for a new document: to add to, update or extend one that exists "

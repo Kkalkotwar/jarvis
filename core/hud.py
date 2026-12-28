@@ -143,7 +143,8 @@ class Hud:
         self.speaking = speaking    # () -> True while JARVIS's voice is playing
         self._factory = window_factory
         self._lock = threading.Lock()
-        self._view = {"state": "starting", "note": "", "tool": "", "you": "", "who": "", "reply": ""}
+        self._view = {"state": "starting", "note": "", "tool": "", "you": "", "who": "", "reply": "",
+                      "alert": ""}
         self._version = 0
         self._wake = threading.Event()
         self._closed = threading.Event()
@@ -167,6 +168,19 @@ class Hud:
                 self._version += 1
         if changed:
             self._wake.set()
+
+    def alert(self, text: str, seconds: float = 60) -> None:
+        """An amber strip across the top of the card, for a while, whatever
+        else it's showing (search credits running out)."""
+        self._set(alert=_clip(text, 70))
+
+        def clear() -> None:
+            if self.view()["alert"] == _clip(text, 70):
+                self._set(alert="")
+
+        timer = threading.Timer(seconds, clear)
+        timer.daemon = True
+        timer.start()
 
     def idle(self, hint: str = "") -> None:
         """Standing by (waiting for the wake word): the card dims."""
@@ -529,11 +543,17 @@ canvas{width:100%;height:20px;display:block}
 .who.you{color:#04212c;background:#3fd6ff}
 .who.guest{color:#2a1600;background:var(--amber)}
 .who.unsure{color:#cfe6ee;background:#35505c}
+.alert{position:absolute;left:0;right:0;top:0;height:18px;line-height:18px;font-size:11px;
+  font-weight:600;text-align:center;color:#2a1600;background:var(--amber);display:none;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.alerting .alert{display:block}
+body.alerting .main{padding-top:12px}
 .reply{font-size:15px;line-height:1.3;color:#f2fbff;min-height:39px;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 </style></head>
 <body class="starting">
 <div class="card">
+  <div class="alert" id="alert"></div>
   <div class="ring">
     <svg class="layer" viewBox="0 0 76 76"><circle cx="38" cy="38" r="35" fill="none"
        stroke="#0b6fa0" stroke-width="1.5" stroke-dasharray="2 5"/></svg>
@@ -572,7 +592,8 @@ canvas{width:100%;height:20px;display:block}
   function set(id,text){var e=document.getElementById(id);if(e.textContent!==text)e.textContent=text;}
   window.hud={update:function(v,level){
     if(v){
-      document.body.className=v.state+(v.tool?" busy":"");
+      document.body.className=v.state+(v.tool?" busy":"")+(v.alert?" alerting":"");
+      set("alert",v.alert||"");
       set("state",LABELS[v.state]||v.state);
       set("note",v.note?"· "+v.note:"");
       set("tool",v.tool||"");

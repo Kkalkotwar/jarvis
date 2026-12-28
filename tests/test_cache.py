@@ -11,6 +11,11 @@ import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# The user's real keys in .env must never reach a test: load_dotenv doesn't
+# replace a variable that is already set, so an empty one keeps them out.
+for _key in ("GROQ_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"):
+    os.environ[_key] = ""
 for _stream in (sys.stdout, sys.stderr):     # Devanagari in the results (cp1252 consoles)
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")

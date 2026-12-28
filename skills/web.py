@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
@@ -57,10 +59,105 @@ def _ddgs():
 # (skipped quietly). Measured 2 Dec 2026 from the office network: Tavily,
 # Brave and Serper all answer (a bad key came back in 1-2 s); ddgs found
 # nothing again; Wikipedia's API answered in ~1 s.
+#
+# Tavily's free plan is 1,000 credits a month; a basic search costs one. Its
+# own count (/usage) lags by minutes, so JARVIS counts too, in
+# data/search_credits.json, and the higher of the two is believed.
+WARN_AT, STOP_AT = (0.80, 0.90), 0.95   # of web.tavily_monthly_credits
+_credits_lock = threading.RLock()
+on_credits = None                       # jarvis.py: shows the alarm on the card
+
+
+def _credits_file():
+    return _cfg.data_dir / "search_credits.json"
+
+
+def _month() -> str:
+    return time.strftime("%Y-%m")
+
+
+def _credits() -> dict:
+    try:
+        c = json.loads(_credits_file().read_text(encoding="utf-8"))
+        if c["month"] == _month():
+            return c
+    except Exception:
+        pass
+    return {"month": _month(), "used": 0, "told": 0}
+
+
+def _save_credits(c: dict) -> None:
+    try:
+        _credits_file().write_text(json.dumps(c), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def tavily_credits() -> tuple[int, int]:
+    """(used this month, the month's limit)."""
+    return _credits()["used"], int(_cfg.get("web.tavily_monthly_credits", 1000))
+
+
+def _tavily_reported() -> int | None:
+    """What Tavily says this account has used, or None."""
+    try:
+        r = requests.get("https://api.tavily.com/usage", timeout=12, headers={
+            "Authorization": f"Bearer {_cfg.secret('TAVILY_API_KEY')}"})
+        r.raise_for_status()
+        return int(r.json()["account"]["plan_usage"])
+    except Exception:
+        return None
+
+
+def sync_tavily() -> None:
+    reported = _tavily_reported()
+    with _credits_lock:
+        c = _credits()
+        if reported is not None and reported > c["used"]:
+            c["used"] = reported
+            _save_credits(c)
+
+
+def _credit_level() -> int:
+    used, limit = tavily_credits()
+    return sum(used >= share * limit for share in (*WARN_AT, STOP_AT))
+
+
+def _credit_alarm(at_start: bool = False) -> None:
+    """Tell the user (on_credits: JARVIS's card) as each level is crossed,
+    and at every start over the first one. Never the model: no tokens."""
+    with _credits_lock:
+        c, level, (used, limit) = _credits(), _credit_level(), tavily_credits()
+        if not level or (not at_start and level <= c.get("told", 0)):
+            return
+        c["told"] = level
+        _save_credits(c)
+    text = f"Tavily: {used:,} of {limit:,} searches used this month"
+    if used >= STOP_AT * limit:
+        text += ". Free search until next month"
+    if on_credits is not None:
+        on_credits(text)
+
+
+def check_credits_at_start() -> None:
+    """In the background at start-up (jarvis.py)."""
+    if _cfg.secret("TAVILY_API_KEY"):
+        sync_tavily()
+        _credit_alarm(at_start=True)
+
+
 def _tavily(query: str, n: int, news: bool):
     key = _cfg.secret("TAVILY_API_KEY")
     if not key:
         return None
+    with _credits_lock:
+        c, (used, limit) = _credits(), tavily_credits()
+        if used >= STOP_AT * limit:
+            _credit_alarm()
+            return None
+        c["used"] += 1                  # before asking: one that fails may still cost
+        _save_credits(c)
+        _credit_alarm()
     body = {"query": query, "max_results": n, "search_depth": "basic", "include_answer": False}
     if news:
         body.update(topic="news", days=7)
@@ -157,7 +254,7 @@ def _search(query: str, n: int, news: bool = False) -> str:
                 # Without this the model rephrased a share-price search four
                 # times (22 s), getting encyclopaedia articles every time.
                 found = ("[Only Wikipedia answered: general web search isn't working "
-                         "right now (no search key), so nothing live such as prices, "
+                         "right now, so nothing live such as prices, "
                          "scores or today's news. Searching again won't change that.]\n\n"
                          + found)
             return found
@@ -310,6 +407,29 @@ def _load_places() -> dict:
     return _places
 
 
+def settle_place(same: list[dict]) -> dict:
+    """The best known of several places with one name in one country. India
+    has two Mahabaleshwars of about 13,000 people, and the first listed isn't
+    the hill station: the 28 Dec bike route went 100 km the wrong way. Unless
+    the first is far bigger, OpenStreetMap's ranking decides (one request)."""
+    first = same[0]
+    mine, next_ = (max([int(r.get("population") or 0) for r in rs] or [0])
+                   for rs in (same[:1], same[1:]))
+    if len(same) < 2 or (mine and mine >= 5 * next_):
+        return first
+    from skills.maps import _nominatim
+
+    for hit in _nominatim(f"{first.get('name')}, {first.get('country') or ''}".strip(", ")):
+        try:
+            lat, lon = float(hit["lat"]), float(hit["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        near = [r for r in same if abs(r["latitude"] - lat) < 0.2 and abs(r["longitude"] - lon) < 0.2]
+        if near:
+            return min(near, key=lambda r: abs(r["latitude"] - lat) + abs(r["longitude"] - lon))
+    return first
+
+
 def _geocode(location: str) -> list | None:
     """[latitude, longitude, label] for a place, or None if unknown.
     "Pune, Maharashtra, India": looks up "Pune" and prefers a result whose
@@ -333,6 +453,14 @@ def _geocode(location: str) -> list | None:
         return all(e.lower() in where for e in extras)
 
     best = next((res for res in results if fits(res)), results[0])
+    try:
+        from skills.maps import _norm
+
+        best = settle_place([best] + [r for r in results if r is not best and fits(r)
+                                      and _norm(r.get("name")) == _norm(best.get("name"))
+                                      and r.get("country") == best.get("country")])
+    except Exception:
+        pass
     state = best.get("admin1") if best.get("admin1") != best.get("name") else None
     label = ", ".join(filter(None, [best.get("name"), state, best.get("country")]))
     places[key] = [best["latitude"], best["longitude"], label]

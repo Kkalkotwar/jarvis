@@ -164,6 +164,35 @@ def sounds_unfinished(text: str) -> bool:
     return False
 
 
+# Requests that are over when they sound over. Not the ones people go on to
+# give details for ("Write a document on brake calipers. [pause] Include the
+# load cases."), nor remarks: those keep the full voice.silence_seconds.
+_ANSWERS = {"yes", "no", "yeah", "yep", "nope", "sure", "stop", "cancel", "thanks", "thank you",
+            "yes please", "no thanks", "no thank you", "go ahead", "yes go ahead"}
+_COURTESY = re.compile(r"^(?:(?:okay|ok|so|and|hey|hi|please|now|jarvis|can you|could you|"
+                       r"will you|would you)\s+)+")
+_COMMAND = re.compile(r"^(?:open|close|play|pause|stop|show|tell me|set|turn|mute|unmute|lock|"
+                      r"read|skip|resume|remind me|check|what|what's|when|where|who|which|how|"
+                      r"is|are|do|does|did)\b")
+_TAKES_DETAIL = re.compile(r"\b(?:write|create|make|build|draft|prepare|design|plan|document|"
+                           r"generate|compare|email|add|change|update|modify|fix)\b")
+_QUICK_WORDS = 14
+
+
+def clearly_finished(text: str) -> bool:
+    """True for a short question, command or answer that's plainly complete,
+    so listening can end after voice.quick_silence_seconds."""
+    if not text.strip() or sounds_unfinished(text):
+        return False
+    words = _plain_words(text)
+    plain = " ".join(words)
+    if plain in _ANSWERS:
+        return True
+    if not 2 <= len(words) <= _QUICK_WORDS or _TAKES_DETAIL.search(plain):
+        return False
+    return bool(_COMMAND.match(_COURTESY.sub("", plain)))
+
+
 def _plain_words(text: str) -> list[str]:
     return re.sub(r"[^\w\s']", " ", (text or "").lower()).split()
 
@@ -206,7 +235,8 @@ _STOP_REQUEST = re.compile(
     r"hang on|one (?:second|sec|moment|minute)|(?:that'?s )?enough|(?:be )?quiet|shut up|"
     r"pause|never ?mind|cancel(?: that| it)?|okay|ok|thanks|thank you|got it|alright|"
     r"all right|fine)\b"
-    r"(?:[\s,.!]*\b(?:jarvis|please|now|thanks|thank you|okay|ok|stop|enough|for now))*"
+    r"(?:[\s,.!]*\b(?:jarvis|please|now|thanks|thank you|okay|ok|stop|enough|for now|wait|"
+    r"hold on|hang on))*"
     r"[\s.,!?]*$",
     re.I)
 _FILLER_WORDS = {"um", "umm", "uh", "uhh", "uhm", "hmm", "mm", "mhm", "hm", "ah", "er", "erm", "oh"}
@@ -247,6 +277,24 @@ _ASIDE = re.compile(r"^(?:(?:okay|ok|oh|yes|yeah|right|jarvis)\b[\s,.!]*)*"
 def is_aside(text: str) -> bool:
     """"Thank you.", "Okay.", "Got it, Jarvis.": acknowledgement, not a request."""
     return bool(_ASIDE.match((text or "").strip()))
+
+
+def one_phrase_over_and_over(text: str) -> bool:
+    """"It's a little dirty. It's a little dirty, but it's a little dirty."
+    (a December log): what Whisper makes of a noise or of JARVIS's own voice.
+    Nearly all of it is one run of three or more words, three times."""
+    words = _plain_words(text)
+    for k in range(3, len(words) // 3 + 1):
+        for i in range(len(words) - 3 * k + 1):
+            unit, n, at = words[i:i + k], 0, 0
+            while at <= len(words) - k:
+                if words[at:at + k] == unit:
+                    n, at = n + 1, at + k
+                else:
+                    at += 1
+            if n >= 3 and n * k >= 0.8 * len(words):
+                return True
+    return False
 
 
 def is_filler(text: str) -> bool:
@@ -304,6 +352,10 @@ class SileroStream:
         return best
 
 
+# A voice this far under the user's (-14 dB) is somebody else, or the room.
+FAINT = 10 ** (-14 / 20)
+
+
 class Endpointer:
     """Decides, one audio block at a time, when an utterance starts and ends.
     No audio I/O in here, so tests can feed it synthetic or recorded blocks.
@@ -346,11 +398,30 @@ class Endpointer:
         self._confirm_left = 0.0
         self.best = 0.0              # the highest score of any block (for logs)
         self.hits = 0                # blocks that counted as speech
+        self.last_loud = -1          # like last_speech, but not for a faint voice in the room
+        self._since_loud = 0.0
+        self._loudest = 0.0          # RMS of the user's voice, the median of 3 blocks at its loudest
+        self._levels = deque(maxlen=3)
 
     @property
     def quiet(self) -> float:
         """Seconds of silence since the last speech (0 before speech starts)."""
         return self._quiet if self.started else 0.0
+
+    @property
+    def since_loud(self) -> float:
+        """Seconds since speech near the user's own loudness."""
+        return self._since_loud if self.started else 0.0
+
+    def _is_loud(self, block: np.ndarray) -> bool:
+        """Speech in this block: as loud as the user, or a faint voice
+        (FAINT below their loudest)? The median of three, so a cough or a
+        click doesn't set the mark."""
+        level = float(np.sqrt(np.mean(np.square(block)))) if len(block) else 0.0
+        self._levels.append(level)
+        if len(self._levels) == 3:
+            self._loudest = max(self._loudest, sorted(self._levels)[1])
+        return level >= self._loudest * FAINT
 
     def feed(self, block: np.ndarray) -> bool:
         """Take one block; True means stop recording now."""
@@ -375,17 +446,22 @@ class Endpointer:
             if sum(self._recent) >= self.start_blocks:
                 self.started = True
                 self.chunks.extend(self._preroll)
-                self.last_speech = len(self.chunks) - 1
+                self.last_speech = self.last_loud = len(self.chunks) - 1
             elif self.elapsed >= self.wait_seconds:
                 return True                      # nobody spoke
         else:
             self.chunks.append(block)
+            self._since_loud += self.block_seconds
             if speech:
                 self._quiet = 0.0
                 self.last_speech = len(self.chunks) - 1
+                if self._is_loud(block):
+                    self._since_loud, self.last_loud = 0.0, self.last_speech
             else:
                 self._quiet += self.block_seconds
-            if self._quiet >= self.silence_seconds:
+            # Someone talking faintly in the room counts as speech to Silero:
+            # after "Okay, wait." it kept a recording going for 20 s (28 Dec).
+            if max(self._quiet, self._since_loud) >= self.silence_seconds:
                 return True
         return self.elapsed >= self.max_seconds
 
@@ -400,8 +476,10 @@ class Endpointer:
         self.chunks.extend(audio[i:i + block] for i in range(0, len(audio), block))
         if self.chunks:
             self.started = True
-            self.last_speech = len(self.chunks) - 1
-            self._quiet = 0.0
+            for chunk in self.chunks:
+                self._is_loud(chunk)
+            self.last_speech = self.last_loud = len(self.chunks) - 1
+            self._quiet = self._since_loud = 0.0
             self.elapsed += len(audio) / block * self.block_seconds
             if confirm_seconds is not None:
                 self.confirmed = False
@@ -581,9 +659,11 @@ class Ears:
         self.keyword = cfg.get("wake_word.keyword", "hey_jarvis")
         self.sensitivity = float(cfg.get("wake_word.sensitivity", 0.6))
         self.silence_seconds = float(cfg.get("voice.silence_seconds", 1.0))
+        self.quick_silence = float(cfg.get("voice.quick_silence_seconds", 0.6))
         self.unfinished_silence = float(cfg.get("voice.unfinished_silence_seconds", 3.0))
         self.speculate_after = float(cfg.get("voice.speculate_after_seconds", 0.25))
         self.max_listen = float(cfg.get("voice.max_listen_seconds", 60))
+        self.max_cut_in = float(cfg.get("voice.max_cut_in_seconds", 20))
         self.wait_for_speech = float(cfg.get("voice.wait_for_speech_seconds", 5))
         self.vad_threshold = float(cfg.get("voice.vad_threshold", 0.5))
         self.vad_keep = float(cfg.get("voice.vad_keep_threshold", 0.35))
@@ -914,6 +994,9 @@ class Ears:
             beam_size=self.beam_size,
             vad_filter=True,
             without_timestamps=True,
+            # Once. By default unclear speech is decoded up to five more times
+            # at random temperatures: 2.5 s for 0.8, and the same words (28 Dec).
+            temperature=0.0,
             condition_on_previous_text=False,
             initial_prompt=self.hint or None,
             hotwords=self.hotwords or None,
@@ -945,7 +1028,9 @@ class Ears:
 
         The guess also decides when you've finished. After
         voice.silence_seconds of quiet, listening ends as soon as the guess
-        is ready, if it sounds finished. If it sounds unfinished
+        is ready, if it sounds finished; a short, plainly complete request
+        (clearly_finished) needs only voice.quick_silence_seconds. If it
+        sounds unfinished
         (sounds_unfinished: "...with the...", "Can you do one thing?", a
         trailing "um"), listening waits up to
         voice.unfinished_silence_seconds for you to go on. A finished
@@ -959,19 +1044,21 @@ class Ears:
             else self.silence_seconds
         test = self.speech_test()
         start_level, keep_level = self.speech_levels()
+        cut_in = lead_in is not None and len(lead_in) > 0
+        limit = min(self.max_cut_in, self.max_listen) if cut_in else self.max_listen
         ep = Endpointer(test, self.mic.block / SAMPLE_RATE, patient,
-                        self.wait_for_speech, self.max_listen,
+                        self.wait_for_speech, limit,
                         start_level=start_level, keep_level=keep_level)
         guess: _Guess | None = None
         speech_end = None
+        stop_words = None  # "Okay, wait.", heard before a faint voice that went on
         held = False       # the last pause ran long: what came before sounded unfinished
-        cut_in = lead_in is not None and len(lead_in) > 0
         if cut_in:
             ep.prime(lead_in, self.mic.block, confirm_seconds=self.cut_in_confirm)
             speech_end = time.perf_counter()
             self._notify(self.on_speech)
         # Wall-clock backstop in case the device stops delivering audio.
-        deadline = time.perf_counter() + self.max_listen + 3
+        deadline = time.perf_counter() + limit + 3
         source = self.mic.listening(since=since) if cut_in else self.mic.listening(PREROLL_SECONDS)
         echo_blocks = 0
         with source as blocks:
@@ -992,16 +1079,30 @@ class Ears:
                 if ep.started and not was_started:
                     self._notify(self.on_speech)
                 if stop:
-                    if ep.started and ep.quiet < ep.silence_seconds:
-                        print(f"[ears] stopped at the {self.max_listen:.0f}-second limit "
-                              f"for one request (voice.max_listen_seconds)")
+                    if ep.started and max(ep.quiet, ep.since_loud) < ep.silence_seconds:
+                        print(f"[ears] stopped at the {limit:.0f}-second limit for one request "
+                              f"(voice.max_{'cut_in' if cut_in else 'listen'}_seconds)")
                     break
-                if (ep.started and ep.quiet >= self.silence_seconds
+                if (ep.started and ep.quiet >= min(self.quick_silence, self.silence_seconds)
                         and guess is not None and guess.key == ep.last_speech
                         and not guess.running):
-                    if not sounds_unfinished(guess.result(0) or ""):
+                    so_far = guess.result(0) or ""
+                    if ep.quiet >= self.silence_seconds:
+                        if not sounds_unfinished(so_far):
+                            break
+                        held = True
+                    elif clearly_finished(so_far):
                         break
-                    held = True
+                if (cut_in and speculating and ep.confirmed and ep.since_loud >= self.speculate_after
+                        and ep.quiet < self.speculate_after):
+                    # The user has stopped and something faint goes on: is it a "wait"?
+                    if guess is None or (guess.key < ep.last_loud and not guess.running):
+                        guess = _Guess(ep.last_speech, self.transcribe, ep.audio())
+                if (cut_in and guess is not None and guess.key >= ep.last_loud and not guess.running
+                        and ep.since_loud >= self.silence_seconds
+                        and is_stop_request(guess.result(0) or "")):
+                    stop_words = guess.result(0)
+                    break
                 if (speculating and ep.started
                         and ep.quiet >= self.speculate_after
                         and (guess is None or (guess.key != ep.last_speech
@@ -1009,6 +1110,7 @@ class Ears:
                     self._notify(self.on_pause)
                     guess = _Guess(ep.last_speech, self.transcribe, ep.audio())
 
+        ended = time.perf_counter()
         audio = ep.audio()
         if audio is not None and len(audio) >= SAMPLE_RATE * 0.3:
             self.last_audio, self.last_cut_in = audio, cut_in     # for take_voice()
@@ -1018,12 +1120,15 @@ class Ears:
                                 "speech_blocks": ep.hits, "echo_blocks": echo_blocks,
                                 "started": ep.started}
             return ""
-        text = guess.result() if guess is not None and guess.key == ep.last_speech else None
+        text = stop_words
+        if text is None and guess is not None and guess.key == ep.last_speech:
+            text = guess.result()
         guessed = text is not None
         if text is None:
             text = self.transcribe(audio)
         self.last_timing = {"speech_end": speech_end, "heard": time.perf_counter(),
                             "guessed": guessed, "held": held,
+                            "transcribing": time.perf_counter() - ended,
                             "seconds": len(audio) / SAMPLE_RATE, "confirmed": ep.confirmed}
         return text
 

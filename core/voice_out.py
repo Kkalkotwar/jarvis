@@ -244,11 +244,13 @@ class Speaker:
                 self.live = None      # older/newer edge-tts: one connection per sentence
 
     # ------------------------------------------------------------------
-    def prepare_extras(self) -> None:
+    def prepare_extras(self, quiet=None, every: float = 1.0) -> None:
         """At voice-mode start-up, on background threads: the AI colour's
         imports (~2.5 s the first time, done well before the first sentence)
         and, voice.backup_load_after_seconds later, the Kokoro backup voice
-        (~2 s, ~400 MB), so neither lands on a reply."""
+        (2-13 s, ~400 MB), so neither lands on a reply. With `quiet()`, the
+        backup voice also waits until that's true: loading it made Whisper
+        take 2.2 s instead of 0.8, on the first request (28 Dec)."""
         if not self.enabled:
             return
         if self.fx > 0:
@@ -257,11 +259,13 @@ class Speaker:
             threading.Thread(target=voice_fx.warm, args=(self.fx,), daemon=True,
                              name="voice-fx-warm").start()
         if self.kokoro is not None:
-            t = threading.Timer(float(self.cfg.get("voice.backup_load_after_seconds", 20)),
-                                self.kokoro.load)
-            t.daemon = True
-            t.name = "kokoro-load"
-            t.start()
+            def load() -> None:
+                time.sleep(float(self.cfg.get("voice.backup_load_after_seconds", 20)))
+                while quiet is not None and not quiet():
+                    time.sleep(every)
+                self.kokoro.load()
+
+            threading.Thread(target=load, daemon=True, name="kokoro-load").start()
 
     def _ensure_mixer(self) -> bool:
         if self._mixer_ready:
@@ -496,6 +500,10 @@ class Speaker:
                     asyncio.run(self._edge_to_file(text, out, voice))
                 except Exception as e:
                     failed.append((voice, e))
+                    try:
+                        out.unlink(missing_ok=True)     # empty, or half a sentence
+                    except OSError:
+                        pass
                     if _voice_trouble(e):
                         continue
                     break                           # refused or unreachable: no voice will do
@@ -511,6 +519,9 @@ class Speaker:
             except Exception as e:
                 self.warn(f"the offline voice (Kokoro) failed ({type(e).__name__}: {e}); "
                           f"using this computer's voice", key="kokoro")
+        if self.kokoro is not None and not self.kokoro.ready and not self.kokoro.failed:
+            # Needed now, and still waiting for a quiet moment: the next sentences get it.
+            threading.Thread(target=self.kokoro.load, daemon=True, name="kokoro-load").start()
         if os.name == "nt":
             out = base.with_suffix(".wav")
             try:
@@ -524,19 +535,19 @@ class Speaker:
         raise RuntimeError("the online voice is unavailable")
 
     def _save_clip(self, audio: bytes, out: Path) -> tuple[Path, bool]:
-        """Microsoft's MP3 bytes to a file to play: with the AI colour on,
-        coloured straight from memory into a WAV (no MP3 written and read
-        back, ~20 ms a sentence here), else the MP3 as it came. Returns the
-        file and whether it's coloured."""
-        if self.fx > 0:
-            try:
-                from core import voice_fx
+        """Microsoft's MP3 bytes to a file to play: coloured (voice.ai_filter,
+        0 = not at all) and its silent start and end cut, straight from
+        memory into a WAV (no MP3 written and read back, ~20 ms a sentence
+        here); the MP3 as it came if that fails. Returns the file and
+        whether that's done."""
+        try:
+            from core import voice_fx
 
-                return voice_fx.colour_bytes(audio, out.with_suffix(".wav"), self.fx,
-                                             getattr(self, "gap", 0.3)), True
-            except Exception as e:
-                self.warn(f"the AI colour failed ({type(e).__name__}: {e}); plain voice",
-                          key="fx")
+            return voice_fx.colour_bytes(audio, out.with_suffix(".wav"), self.fx,
+                                         getattr(self, "gap", 0.3)), True
+        except Exception as e:
+            self.warn(f"the AI colour failed ({type(e).__name__}: {e}); plain voice",
+                      key="fx")
         out.write_bytes(audio)
         return out, False
 
@@ -692,6 +703,7 @@ class Speaker:
         if not self.enabled or not self._ensure_mixer():
             return
 
+        stops = self._stops
         with self._lock:
             base = Path(tempfile.gettempdir()) / f"jarvis_tts_{os.getpid()}"
             audio = None
@@ -703,6 +715,10 @@ class Speaker:
                         self.warn(f"couldn't speak that ({e}).", key="couldn't speak")
                     return
 
+                while self._paused.is_set() and self._stops == stops:
+                    time.sleep(0.02)        # the user started talking just before it
+                if self._stops != stops:
+                    return                  # stopped while it was still being made
                 self.is_speaking.set()
                 self.play_file(audio)
             except Exception as e:
@@ -797,7 +813,13 @@ class Speaker:
             self.echo.resumed(time.perf_counter())
         self._paused.clear()
 
+    # Counts stop() calls: a sentence still being made when JARVIS was told to
+    # stop must not play once it's ready (28 Dec: a whole route summary did,
+    # over the user, and was then heard as their request).
+    _stops = 0
+
     def stop(self) -> None:
+        self._stops += 1
         self._paused.clear()
         try:
             import pygame
@@ -854,6 +876,7 @@ class SpeechQueue:
         self._count = 0
         self.turn_started: float | None = None   # perf_counter() at start_turn()
         self.first_audio: float | None = None    # start_turn() -> first sentence playing
+        self.first_render: float | None = None   # seconds to make the turn's first sentence
         self.on_start = None
         threading.Thread(target=self._render_loop, daemon=True, name="tts-render").start()
         threading.Thread(target=self._play_loop, daemon=True, name="tts-play").start()
@@ -866,6 +889,7 @@ class SpeechQueue:
         """Start the clock for first_audio (time to the first spoken word)."""
         self.turn_started = time.perf_counter()
         self.first_audio = None
+        self.first_render = None
 
     def say(self, text: str, audio: Path | None = None, keep: bool = False) -> bool:
         """Queue one sentence. `audio` is a file already rendered for it (a
@@ -939,8 +963,11 @@ class SpeechQueue:
                 self._count += 1
                 base = Path(tempfile.gettempdir()) / f"jarvis_tts_{os.getpid()}_{self._count}"
                 keep = False
+                begun = time.perf_counter()
                 try:
                     audio = self.speaker.render(text, base)
+                    if self.first_render is None:
+                        self.first_render = time.perf_counter() - begun
                     # A clip the voice cache keeps is played, never deleted.
                     keeps = getattr(self.speaker, "keeps", None)
                     keep = bool(keeps(audio)) if callable(keeps) else False

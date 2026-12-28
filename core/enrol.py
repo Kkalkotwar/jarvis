@@ -130,7 +130,51 @@ def enrol(cfg) -> None:
         print(f"  {len(low)} line(s) scored under {voice.accept:.2f}: a noisy moment, perhaps. "
               f"Enrolling again somewhere quieter may help.")
     print("\n  From now on only your voice approves the steps JARVIS asks about first.")
-    print("  Try it with someone else's voice too:  python jarvis.py --check-voice\n")
+    print("  Try it with someone else's voice too:  python jarvis.py --check-voice")
+    print("  If it often asks your yes again, with a guest there:  python jarvis.py --enrol-yes\n")
+
+
+YES = "Yes, go ahead."
+
+
+def enrol_yes(cfg) -> None:
+    """"Yes, go ahead." four times, then a guest three times (enrol_yes in
+    core/speaker.py says when it's used). On its own, the rest is kept."""
+    voice = VoiceID(cfg)
+    if not voice.ready:
+        print("\n  No voiceprint yet: python jarvis.py --enrol-voice first.\n")
+        return
+    speaker = _speaker(cfg)
+    ears = _ears(cfg, speaker)
+    try:
+        _tell(speaker, "Say these three words four times, as you would to approve something.")
+        mine = [_record(ears, f"You ({n} of 4): {YES}", voice.approve_seconds) for n in range(1, 5)]
+        _tell(speaker, "Now someone else, please: the same words, three times. "
+                       "If you're alone, just stay quiet.")
+        guest = []
+        for n in range(1, 4):
+            clip = _record(ears, f"Your guest ({n} of 3): {YES}", voice.approve_seconds)
+            if clip is None:
+                break
+            guest.append(clip)
+    except KeyboardInterrupt:
+        print("\n  Stopped; nothing was changed.")
+        return
+    finally:
+        ears.close()
+        if speaker is not None:
+            speaker.close()
+    try:
+        r = voice.enrol_yes([a for a in mine if a is not None], guest)
+    except Exception as e:
+        print(f"\n  Couldn't use those: {e}.")
+        return
+    print(f"\n  Your takes against each other: {', '.join(f'{x:.2f}' for x in r['own'])}")
+    if r["guest"]:
+        print(f"  Your guest's against yours: {', '.join(f'{x:.2f}' for x in r['guest'])}")
+    print("  JARVIS now knows your \"yes, go ahead\".\n" if r["used"] else
+          f"  Not used: {r['why']}. Approvals work as before; "
+          f"python jarvis.py --enrol-yes tries again.\n")
 
 
 WORDS = {YOU: "you", NOT_YOU: "not you", UNSURE: "not sure"}

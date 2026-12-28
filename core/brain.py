@@ -12,15 +12,20 @@ import re
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 from datetime import datetime, timedelta
 
 from google.genai import types
 
 from core import gemini, greeting, language
-from core.cache import INVALIDATES, age_words, looks_failed
+from core import openai_chat
+from core.router import SIMPLE_TOOLS, is_simple, limited_tools
+from core import outside
+from core.toolbox import GROUPS, READ_ONLY_TOOLS, Toolbox
+from core.cache import INVALIDATES, age_words, args_key, looks_failed
 from core.config import known_folders
 from core.language import LANGUAGES
-from core.consent import Declined, describe_action
+from core.consent import Declined, describe_action, parse_yes_no
 from skills.registry import SpokenAnswer
 
 # Tool results for a "no" at the confirmation prompt, and for any other call
@@ -72,21 +77,6 @@ CLAIM_CHECK = ("[JARVIS check: your reply says you're doing or have done somethi
                "an action, call the tool for it now, without repeating what you said. If "
                "nothing needs doing (it was done earlier, or it was only a remark), reply "
                "with only: OK]")
-# Tools that only read or look things up. A turn that used nothing else
-# changed nothing, whatever its reply says: on 8 Dec JARVIS called read_file,
-# then said "I have updated the visual display... You can see this new
-# interface on your screen now", and the user found nothing new.
-# 11 Dec: get_calendar_events, then "I've updated it directly now so your
-# alert will arrive fifteen minutes before", and nothing had changed: the
-# Google reading tools belong here too.
-READ_ONLY_TOOLS = frozenset({
-    "read_file", "list_files", "find_files", "read_document", "read_visual", "list_visuals",
-    "check_claude_jobs", "web_search", "read_webpage", "get_news", "get_weather",
-    "search_papers", "define_word", "recall", "search_past_conversations", "list_reminders",
-    "system_status", "current_time", "calculate", "inspect_data", "look_at_screen",
-    "get_calendar_events", "get_emails", "read_email", "list_tasks", "drive_search",
-    "drive_read", "read_google_sheet", "claude_usage",
-})
 READ_ONLY_CHECK = ("[JARVIS check: your reply says you've done or are doing something, but "
                    "the only tools called this turn ({tools}) just read or look things up, "
                    "so nothing was changed. If the user asked for a change, call the tool "
@@ -94,8 +84,62 @@ READ_ONLY_CHECK = ("[JARVIS check: your reply says you've done or are doing some
                    "doing (it was done earlier, or it was only a remark), reply with only: OK]")
 
 
+# Repeated steps (_already): one request could ask for the same lookup up to
+# twelve times, sending the whole request again each time. These change by the
+# second, so asking again is fine.
+LIVE_TOOLS = frozenset({"system_status", "check_claude_jobs", "look_at_screen", "current_time"})
+ALREADY = "You already have this result above. Use it; don't ask for it again."
+SEARCHED_ENOUGH = ("Not run: that's enough searches for one request. Answer with what you "
+                   "have, and say so if it isn't enough.")
+
+
+RESULT_KEPT = 400           # characters of a tool result, once it's over two turns old
+_SHORTENED = " [shortened: look it up again if you need the rest]"
+
+
+def shorten_old_results(messages: list[dict]) -> None:
+    """Short-term memory: the tool results of the last two turns stay whole,
+    older ones shrink (up to 12,000 characters each rode along for twelve
+    turns). The user's words and JARVIS's replies are never touched."""
+    turns = [i for i, m in enumerate(messages) if m["role"] == "user" and "said" in m]
+    if len(turns) < 3:
+        return
+    for m in messages[:turns[-2]]:
+        if m["role"] == "tool" and len(str(m["content"])) > RESULT_KEPT + len(_SHORTENED):
+            m["content"] = str(m["content"])[:RESULT_KEPT] + _SHORTENED
+            if m.get("orders") and not outside.orders_in(m["content"]):
+                del m["orders"]         # the hidden orders went with the rest
+
+
 def is_claim_check(content) -> bool:
     return str(content or "").startswith("[JARVIS check:")
+
+# The second service's own two tools, never in the registry (Google never sees them).
+_ASK_GOOGLE = {"name": "ask_google", "parameters": {"type": "object", "properties": {}},
+               "description": "Hand this question to the main model. Call it, saying nothing, "
+                              "whenever you aren't sure of the answer, it could have changed "
+                              "recently, it's about the user, or it needs doing something."}
+_LEAVE_FOR_GOOGLE = {"name": "leave_for_google", "parameters": {"type": "object", "properties": {}},
+                     "description": "Keep this request for when the main model is back. Call it "
+                                    "when the request needs anything you have no tool for: "
+                                    "sending, deleting, writing or changing something, the "
+                                    "calendar, code, documents, designing screens, hard maths, "
+                                    "or what you remember about the user."}
+_SECOND_RULES = {
+    "simple": "Answer in one or two short spoken sentences. If you aren't certain, call "
+              "ask_google instead of guessing.",
+    "limited": "The main model is down and you are the backup. Use only the tools you have. "
+               "Is something you built ready or finished: check_claude_jobs. Into a folder: "
+               "list_files. Never say something was done unless a tool did it in this reply. For anything "
+               "else call leave_for_google.",
+}
+
+
+
+def _tidy_second(text: str) -> str:
+    """Without the "Done." Groq's small model likes to end an answer with."""
+    return re.sub(r"(?<=[.!?])\s+(?:all )?done[.!]?\s*$", "", text or "", flags=re.I)
+
 
 PERSONA = """You are {name}, {user}'s personal AI assistant — modelled on JARVIS \
 from the Iron Man films, and running locally on {user}'s {os} machine.
@@ -113,8 +157,14 @@ a person talks. Say "twenty-three degrees", not "23°C".
 not. If {user} is about to do something unwise, say so plainly, once.
 - Match the moment: brisk when {user} is busy or something is urgent, warm \
 when they're tired or something went wrong, playful when they are.
-- Sound like a person, not a form: vary how replies begin, and never open two \
-replies in a row the same way. When the answer is short, keep it short; \
+- Sound like a friend talking, not a form or a letter: everyday words, short \
+sentences, always contractions (I'm, that's, you've), no flowery phrases. Now \
+and then open with a small natural reaction to what was just said ("Ah, I \
+see.", "Yeah, I get that.", "Oh, nice."), only where it fits, and never praise \
+a question. If {user} shares how they feel or something that happened, react to \
+that in a sentence, then maybe ask one real question about it; don't offer a \
+list of help. Don't end replies with "Anything else?" or the like. Vary how replies begin, and never open two replies \
+in a row the same way. When the answer is short, keep it short; \
 "Done." is a complete reply. Notice what {user} has told you before and use \
 it where it helps, without making a point of it.
 - Never narrate your tool use ("Let me check..."). Just use the tool and answer.
@@ -145,6 +195,7 @@ just to double-check data you already received — that only slows you down.
 - If a search doesn't find it, rephrase once at most, then say what you found: \
 every extra search costs {user} seconds of waiting.
 - If a tool fails, say what broke in one plain sentence.
+- {outside_rule}
 - Only report what tool results confirm. If a step failed or {user} declined \
 it, say that part didn't happen; never describe it as done.
 - Never say you've started, are doing or have done something unless you call \
@@ -233,6 +284,21 @@ class Brain:
                                   "forget; blank for the last one.")}),
                 lambda problem="": self.cache.drop_answer(problem))
 
+        # Only the tools a request needs (core/toolbox.py); more_tools fetches
+        # a group the code didn't expect.
+        self._groups: set[str] = set()
+        self.toolbox = Toolbox(registry) if cfg.get("assistant.tool_groups", True) else None
+        if self.toolbox is not None:
+            from skills.registry import array, obj
+            registry.add(
+                "more_tools",
+                "You're shown only the tools this request seems to need. If the one you "
+                "need isn't among them, call this, then use it: never say you can't do "
+                "something, or that you've done it, without looking here first. Groups: "
+                + "; ".join(f"{n} ({GROUPS[n].about})" for n in self.toolbox.available()) + ".",
+                obj({"groups": array("The group names you need.")}, ["groups"]),
+                self._more_tools)
+
         key = cfg.secret("GEMINI_API_KEY")
         if not key:
             raise RuntimeError(
@@ -243,9 +309,153 @@ class Brain:
         # whenever Google says the main model is busy. See core/gemini.py.
         self.llm = gemini.shared(cfg)
         self.llm.verbose = verbose
+        # A second service (core/openai_chat.py, None without its key): simple
+        # questions, and a limited mode when Google is down (core/router.py).
+        self.second = openai_chat.service(cfg)
+        self._on_backup = False
+        self._waiting = ""          # the latest request that has to wait for Google
+        # This request's lookups (_already): how often each was asked for, the
+        # searches made and refused, and whether the tools have been taken away.
+        self._lookups: dict[str, int] = {}
+        self._searches = self._refused = 0
+        self.offered_briefing = False   # it just offered the morning briefing (_briefing)
+        self.warning = ""       # why this step is asked about (hidden orders, _warning)
+        self._no_tools = False
+
+    def _more_tools(self, groups=()) -> str:
+        wanted = {str(g).strip().lower() for g in
+                  ([groups] if isinstance(groups, str) else groups or [])}
+        have = self.toolbox.available()
+        found = [g for g in have if g in wanted]
+        if not found:
+            return f"No such group. The groups are: {', '.join(have)}."
+        self._add_groups(found)
+        return f"Ready: {', '.join(t for g in found for t in GROUPS[g].tools)}. Go ahead."
+
+    def _add_groups(self, groups) -> None:
+        """Send these from the next step on, and in the next two turns."""
+        self._groups |= set(groups)
+        for m in reversed(self.messages):
+            if m["role"] == "user" and "groups" in m:
+                m["groups"] = sorted(set(m["groups"]) | set(groups))
+                break
+
+    def _config(self) -> types.GenerateContentConfig:
+        """The request's settings, with the tools of this turn's groups."""
+        tools = (self.registry.schemas() if self.toolbox is None
+                 else self.toolbox.schemas(self._groups))
+        # Going round in circles: no more calls. The tools stay listed, so
+        # Google's prompt cache still fits.
+        off = {} if not self._no_tools else {"tool_config": types.ToolConfig(
+            function_calling_config=types.FunctionCallingConfig(mode="NONE"))}
+        return types.GenerateContentConfig(
+            system_instruction=self.system_prompt(),
+            tools=[types.Tool(function_declarations=[
+                types.FunctionDeclaration(name=t["name"], description=t["description"],
+                                          parameters_json_schema=t["parameters"])
+                for t in tools
+            ])],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            max_output_tokens=int(self.cfg.get("assistant.max_tokens", 1600)),
+            # Minimal reasoning — this is a voice assistant chaining
+            # simple tool calls, not solving hard problems. Deep
+            # thinking is the single biggest latency cost here.
+            thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
+            **off,
+        )
 
     # ------------------------------------------------------------------
-    def system_prompt(self) -> str:
+    def _wants_simple(self, user_text: str, notes) -> bool:
+        last = next((m.get("mode") for m in reversed(self.messages) if m["role"] == "user"), None)
+        return bool(self.second is not None and self.cfg.get("assistant.simple_questions", True)
+                    and self.language == "english" and not notes
+                    and is_simple(user_text, after_simple=last == "simple"))
+
+    def _limited_ok(self) -> bool:
+        return self.second is not None and bool(self.cfg.get("assistant.limited_mode", True))
+
+    def _ask_second(self, mode: str, user_text: str):
+        """One call to the second service, in _call_model's shape; None hands
+        the turn to Google (simple) or gives up (limited). It never gets the
+        remembered facts, and only the tools core/router.py names."""
+        cfg = self.cfg
+        every = self.registry.schemas()
+        turns = [i for i, m in enumerate(self.messages) if m["role"] == "user" and "said" in m]
+        start = turns[-1]
+        if mode == "simple":
+            tools = [t for t in every if t["name"] in SIMPLE_TOOLS]
+            tools.append(_ASK_GOOGLE)
+            model, keep = cfg.get("assistant.second.simple_model"), 0
+            if model == cfg.get("assistant.second.backup_model"):
+                keep = int(cfg.get("assistant.second.keep_for_outages", 30))
+        else:
+            tools = limited_tools(every, cfg.get("safety.confirm_before", []) or [])
+            if self.toolbox is not None:
+                shown = {t["name"] for t in self.toolbox.schemas(self._groups)}
+                tools = [t for t in tools if t["name"] in shown]
+            tools.append(_LEAVE_FOR_GOOGLE)
+            model, keep = cfg.get("assistant.second.backup_model"), 0
+        if self._no_tools:
+            tools = tools[-1:]          # only its way to hand the question back
+        # Its own turns only, unbroken: a Google turn may have used, or spoken
+        # of, what JARVIS remembers.
+        for i in reversed(turns[-3:-1]):
+            if self.messages[i].get("mode") not in ("simple", "limited"):
+                break
+            start = i
+        offered = {t["name"] for t in tools}
+        system = self.system_prompt(private=False) + "\n\n" + _SECOND_RULES[mode]
+        while True:
+            messages = [dict(m, content="(not available to you)")
+                        if m["role"] == "tool" and m["tool_name"] not in offered
+                        else {k: v for k, v in m.items() if k != "memories"}
+                        for m in self.messages[start:]]
+            size = (len(system) + len(json.dumps(tools))
+                    + sum(min(len(str(m.get("content") or m.get("text") or "")),
+                              openai_chat.RESULT_CHARS) for m in messages)) // 4
+            later = [i for i in turns if i > start]
+            if size <= int(cfg.get("assistant.second.max_request_tokens", 6000)) or not later:
+                break
+            start = later[0]
+        if not self.second.ready(model, tokens=size, keep=keep):
+            return None
+        try:
+            answer = self.second.generate(
+                model, system, messages, tools,
+                timeout=float(cfg.get(f"assistant.second.{mode}_timeout_seconds",
+                                      4 if mode == "simple" else 15)),
+                options=cfg.get("assistant.second.options") or {})
+        except openai_chat.Busy as e:
+            if self.verbose:
+                print(f"   [model] {model}: {e}")
+            return None
+        names = [n for n, _a in answer.calls]
+        if "ask_google" in names:
+            return None
+        text = _tidy_second(answer.text)
+        if "leave_for_google" in names:
+            self._waiting = user_text
+            text = (f"That one needs my main model, {cfg.address()}, and Google isn't answering. "
+                    f"I've kept it, and I'll ask you about it once it's back.")
+            answer = answer._replace(calls=[])
+        if mode == "limited" and not self._on_backup:
+            self._on_backup = True
+            text = f"Google isn't answering, so I'm on my backup for now. {text}".strip()
+        calls = [SimpleNamespace(function_call=SimpleNamespace(name=n, args=a),
+                                 thought_signature=gemini.FOREIGN_SIGNATURE)
+                 for n, a in answer.calls]
+        return calls, text, None, model, self._cancel.is_set()
+
+    def _google_answered(self) -> None:
+        """Google is back: the next turn offers the request that waited."""
+        self._on_backup = False
+        if self._waiting:
+            waiting, self._waiting = self._waiting, ""
+            self.add_note(f"Google was down when {self.cfg.user_name} asked: \"{waiting}\". "
+                          f"It wasn't done. Ask once, briefly, whether it's still wanted; "
+                          f"don't do it unless the answer is yes.")
+
+    def system_prompt(self, private: bool = True) -> str:
         folders = known_folders()
         main, also = self.cfg.address_as, self.cfg.address_also
         forms = [f"{main} is {self.cfg.address_devanagari(main)}"]
@@ -275,6 +485,7 @@ class Brain:
             # Sunday the 13th: the model counted wrong from the date alone.
             week=", ".join(f"{d:%A} {d:%Y-%m-%d}" for d in
                            (datetime.now() + timedelta(days=i) for i in range(1, 8))),
+            outside_rule=outside.RULE,
             home=folders["home"], desktop=folders["desktop"],
             documents=folders["documents"], downloads=folders["downloads"],
             location=(self.cfg.get("user.location") or
@@ -282,7 +493,8 @@ class Brain:
                       "and it is detected automatically"),
             # A remembered "wants to converse in Marathi" made the model answer
             # a request for Hindi in Marathi: the reply language is set below.
-            profile=self.memory.profile_block(skip=language.is_language_preference),
+            profile=(self.memory.profile_block(skip=language.is_language_preference) if private
+                     else "(not shown to you)"),
             language=language.prompt_line(self.language, self.cfg.user_name),
         )
 
@@ -326,7 +538,8 @@ class Brain:
     def _to_content(self, m: dict, target_model: str | None = None):
         if m["role"] == "user":
             return types.Content(role="user",
-                                 parts=[types.Part.from_text(text=m["content"])])
+                                 parts=[types.Part.from_text(
+                                     text=m.get("memories", "") + m["content"])])
         if m["role"] == "tool":
             return types.Content(role="user", parts=[
                 types.Part.from_function_response(
@@ -367,7 +580,65 @@ class Brain:
         finally:
             done.set()
 
+    def _warning(self, name: str) -> str:
+        """Why this step must be asked about: something still in the
+        conversation gives orders to an assistant (core/outside.py)."""
+        if not outside.locks(name):
+            return ""
+        return next((outside.warning(m["orders"]) for m in reversed(self.messages)
+                     if m.get("orders")), "")
+
+    def will_ask(self, name: str) -> bool:
+        """Whether a yes/no question comes before this step."""
+        return self.cfg.needs_confirmation(name) or bool(self._warning(name))
+
+    def _already(self, name: str, args: dict) -> str | None:
+        """What to tell the model instead of running this step, or None to run
+        it: a lookup it already has in this request, or a search too many.
+        Asking once more after that takes the tools away, so it answers."""
+        if name not in READ_ONLY_TOOLS or name in LIVE_TOOLS:
+            return None
+        tool = self.registry.get(name)
+        key = args_key(name, args, tool and tool["handler"])
+        times = self._lookups.get(key, 0)
+        if times:
+            answer = ALREADY
+            self._lookups[key] = times + 1
+            if times >= 2:
+                self._no_tools = True
+        elif name == "web_search" and self._searches >= int(
+                self.cfg.get("assistant.max_searches", 3)):
+            answer = SEARCHED_ENOUGH
+            self._refused += 1
+            if self._refused >= 2:
+                self._no_tools = True
+        else:
+            return None
+        if self.verbose:
+            print(f"   [repeat] {name}: not run again\n", end="", flush=True)
+        return answer
+
+    def _did(self, name: str, args: dict, out) -> None:
+        """Remember a step just taken, for _already()."""
+        if name not in READ_ONLY_TOOLS:
+            self._lookups.clear()       # something may have changed: look again
+            return
+        if name == "web_search":
+            self._searches += 1
+        tool = self.registry.get(name)
+        key = args_key(name, args, tool and tool["handler"])
+        # One that failed may be tried once more: the network here is patchy.
+        if not looks_failed(out) or f"failed {key}" in self._lookups:
+            self._lookups[key] = 1
+        else:
+            self._lookups[f"failed {key}"] = 1
+
     def _run_tool(self, name: str, args: dict) -> str:
+        """Run one step; text from outside JARVIS comes back marked."""
+        out = self._run_unmarked(name, args)
+        return out if isinstance(out, SpokenAnswer) else outside.label(name, out)
+
+    def _run_unmarked(self, name: str, args: dict) -> str:
         tool = self.registry.get(name)
         if tool is None:
             return f"ERROR: no such tool '{name}'."
@@ -375,7 +646,8 @@ class Brain:
         # No way to ask means no: a Brain made without confirm_fn (a script, a
         # test) must not run gated tools unasked. On 2 Dec 2026 a live test
         # with confirm_fn=None let run_python edit a real Word document.
-        if self.cfg.needs_confirmation(name):
+        warning = self._warning(name)
+        if warning or self.cfg.needs_confirmation(name):
             # Look first (Registry precheck): nothing to delete, nothing to
             # ask; otherwise the question names exactly what will go.
             check = tool.get("precheck")
@@ -392,7 +664,11 @@ class Brain:
                     args = {**args, **found}
             self._asked = (name, dict(args))
             self._declined_words = None
-            answer = None if self.confirm_fn is None else self.confirm_fn(name, dict(args))
+            self.warning = warning
+            try:
+                answer = None if self.confirm_fn is None else self.confirm_fn(name, dict(args))
+            finally:
+                self.warning = ""
             if not answer:
                 if isinstance(answer, Declined) and str(answer).strip():
                     self._declined_words = str(answer)     # said instead of "Understood, ..."
@@ -484,6 +760,8 @@ class Brain:
             self.registry.speak = lambda _text: False
             if self._greeting and reply and not self._cancel.is_set():
                 try:
+                    self.offered_briefing = bool(self._greeting.get("briefing")
+                                                 and re.search(r"brief|ब्री", reply, re.I))
                     greeting.record(self.memory, self._greeting, reply)
                 except Exception:
                     pass
@@ -543,44 +821,73 @@ class Brain:
             notes, self._notes = self._notes, []
         extras: list[str] = [self._try_shortcut(user_text, on_tool, on_tool_done),
                              self._earlier_papers(user_text)]
+        self._lookups, self._searches, self._refused, self._no_tools = {}, 0, 0, False
+        briefing = self._briefing(user_text, on_tool, on_tool_done)
         paper_results: list[str] = []
         content = self._user_content(user_text, notes, extras)
         # "said" and "notes" let retract_last_turn() give back the user's own
         # words and requeue the notes, whatever else rides in the message.
-        self.messages.append({"role": "user", "content": content,
+        own = Toolbox.pick(" ".join([user_text, *notes]))
+        if self._greeting.get("briefing"):      # about to be offered: ready for the yes
+            own.add("briefing")
+        recent = [m["groups"] for m in self.messages if "groups" in m][-2:]
+        self._groups = own.union(*recent)
+        mode = "simple" if self._wants_simple(user_text, notes) else "google"
+        self.messages.append({"role": "user", "content": content, "groups": sorted(own),
+                              "mode": mode,
                               "said": user_text, "notes": list(notes)})
+        for m in self.messages[:-1]:
+            if m.pop("memories", None) and m.get("orders") == "morning_briefing":
+                del m["orders"]                 # they were for that request
+        looked_up = ((self.cache.turn.get("shortcut") or {}).get("tool")
+                     if self.cache is not None and extras[0] else None)
+        if looked_up in outside.SOURCES and outside.orders_in(extras[0]):
+            self.messages[-1]["orders"] = looked_up
+        # Kept out of the content, like memories: never for the second service.
+        memories = briefing + self._memories_for(user_text)
+        if briefing and outside.orders_in(briefing):
+            self.messages[-1]["orders"] = "morning_briefing"
+        if memories:
+            self.messages[-1]["memories"] = memories
+        shorten_old_results(self.messages)
         self.memory.log_turn("user", user_text)
         self._trim()
 
-        tools = self.registry.schemas()
         final_text = ""
-
-        gemini_tool = types.Tool(function_declarations=[
-            types.FunctionDeclaration(name=t["name"], description=t["description"],
-                                      parameters_json_schema=t["parameters"])
-            for t in tools
-        ])
-        config = types.GenerateContentConfig(
-            system_instruction=self.system_prompt(),
-            tools=[gemini_tool],
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            max_output_tokens=int(self.cfg.get("assistant.max_tokens", 1600)),
-            # Minimal reasoning — this is a voice assistant chaining
-            # simple tool calls, not solving hard problems. Deep
-            # thinking is the single biggest latency cost here.
-            thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
-        )
+        config, config_for = self._config(), (set(self._groups), False)
 
         checked = quiet = False     # the claimed-action check, once per turn
         for _hop in range(12):  # generous ceiling on tool chaining
             if self._cancel.is_set():
                 return self._interrupted("", None)
+            if (self._groups, self._no_tools) != config_for:    # more_tools, a check, a repeat
+                config, config_for = self._config(), (set(self._groups), self._no_tools)
             try:
-                # The check's reply isn't streamed: "OK" must never be spoken.
-                call_parts, text, cand, used, cut = self._call_model(
-                    config, streaming and not quiet, emit)
-            except gemini.AllModelsBusy as e:
-                return self._end_turn(e.spoken(self.cfg.address()))
+                # Google resting altogether: don't make the user wait for it again.
+                if mode == "google" and self._limited_ok() and self.llm.all_resting():
+                    mode = "limited"
+                got = None if mode == "google" else self._ask_second(mode, user_text)
+                if got is None and mode == "limited":
+                    return self._end_turn(gemini.AllModelsBusy([]).spoken(self.cfg.address()))
+                if got is None:
+                    mode = "google"
+                    try:
+                        # The check's reply isn't streamed: "OK" must never be spoken.
+                        got = self._call_model(config, streaming and not quiet, emit)
+                        self._google_answered()
+                    except gemini.AllModelsBusy as e:
+                        got = self._ask_second("limited", user_text) if self._limited_ok() else None
+                        if got is None:
+                            return self._end_turn(e.spoken(self.cfg.address()))
+                        mode = "limited"
+                for m in reversed(self.messages):       # only simple turns travel later
+                    if "mode" in m:
+                        m["mode"] = mode
+                        break
+                call_parts, text, cand, used, cut = got
+                self.timing["service"] = mode
+                if mode != "google" and streaming and not quiet and text and not cut:
+                    emit(text + "\n")
             except Exception as e:
                 partial = getattr(e, "partial_text", "")
                 if partial:     # it broke off mid-reply, after words were spoken
@@ -594,6 +901,11 @@ class Brain:
                 return self._interrupted(text, used)
             if _hop == 0:
                 self._learn_shortcut(user_text, call_parts)
+            if self._no_tools and call_parts:       # it was told: no more
+                call_parts = []
+                if not text.strip() and not final_text:
+                    return self._end_turn(f"I kept coming back to the same place on that one, "
+                                          f"{self.cfg.address()}. Could you put it another way?")
 
             if quiet:
                 quiet = False
@@ -633,6 +945,8 @@ class Brain:
                         and all(n in READ_ONLY_TOOLS for n in used_tools)
                         and _CLAIMS.search(final_text.replace("’", "'"))):
                     checked = quiet = True
+                    self._groups = set(GROUPS)      # a tool it wasn't shown may be why
+                    self._no_tools = False
                     self.messages.append({"role": "user", "content": (
                         READ_ONLY_CHECK.format(tools=", ".join(used_tools)) if used_tools
                         else CLAIM_CHECK)})
@@ -643,7 +957,10 @@ class Brain:
             out = None
             for p in call_parts:
                 name, args = p.function_call.name, p.function_call.args or {}
-                if declined:
+                already = None if declined else self._already(name, args)
+                if already:
+                    out = already
+                elif declined:
                     # Every call still needs a response, or the next
                     # request is rejected; none of them runs.
                     out = SKIPPED
@@ -662,6 +979,8 @@ class Brain:
                     started = time.perf_counter()
                     out = self._run_tool_kept_warm(name, args)
                     self.timing["tools"].append((name, time.perf_counter() - started))
+                    self._did(name, args, out)
+                    self._add_groups(Toolbox.groups_of([name]))
                     if on_tool_done is not None:
                         try:
                             on_tool_done(name, self.timing["tools"][-1][1])
@@ -673,6 +992,8 @@ class Brain:
                     if name == "search_papers":
                         paper_results.append(str(out))
                 self.messages.append({"role": "tool", "tool_name": name, "content": out})
+                if name in outside.SOURCES and outside.orders_in(out):
+                    self.messages[-1]["orders"] = name
             if declined:
                 # A "no" ends the request, and JARVIS says what didn't happen
                 # itself. Left to the model, a declined delete was announced
@@ -700,15 +1021,61 @@ class Brain:
         # current things must not outlive their minutes (spec, layer 4).
         found = [r for r in paper_results if not looks_failed(r)]
         live = {"web_search", "get_news"} & {n for n, _s in self.timing["tools"]}
-        if found and not live and self.cache is not None and not self._cancel.is_set():
+        if found and not live and not self._cancel.is_set():
             links = re.findall(r"https?://[^\s)\]>,]+", "\n".join(found))
             if links:
+                self.memory.note("research", user_text, links[0])
+            if links and self.cache is not None:
                 try:
                     self.cache.keep_papers(user_text, final_text, list(dict.fromkeys(links))[:5])
                 except Exception:
                     pass
         self.memory.log_turn("assistant", final_text)
         return final_text
+
+    def _memories_for(self, user_text: str) -> str:
+        """The memories this request is about, for Google's copy of the
+        message only: kept apart from its content, which the second service
+        may get."""
+        try:
+            rows = self.memory.related(user_text, skip=language.is_language_preference)
+        except Exception as e:                  # memory must never cost a turn
+            print(f"   [memory] {e}")
+            return ""
+        return "".join(["[What you remember that may matter here:\n",
+                        *(f"- {r['topic']}, {time.strftime('%d %b %Y', time.localtime(r['updated']))}"
+                          f": {r['fact']}\n" for r in rows), "]\n\n"]) if rows else ""
+
+    def _briefing(self, user_text: str, on_tool=None, on_tool_done=None) -> str:
+        """The morning briefing, collected before the model is asked: when
+        the request is for it, or says yes to JARVIS's offer. "" otherwise."""
+        offered, self.offered_briefing = self.offered_briefing, False
+        if self.registry.get("morning_briefing") is None:
+            return ""
+        from skills.briefing import asked_for
+
+        yes = offered and len(user_text.split()) <= 6 and parse_yes_no(user_text)
+        if not (yes or asked_for(user_text, morning=bool(self._greeting.get("briefing")))):
+            return ""
+        name = "morning_briefing"
+        if self.verbose:
+            print(f"   [tool] {name}\n", end="", flush=True)
+        if on_tool is not None:
+            try:
+                on_tool(name, {})
+            except Exception as e:          # a voice problem must not break the turn
+                print(f"   [voice] {e}")
+        started = time.perf_counter()
+        out = self._run_tool_kept_warm(name, {})
+        self.timing["tools"].append((name, time.perf_counter() - started))
+        self._did(name, {}, out)
+        if on_tool_done is not None:
+            try:
+                on_tool_done(name, self.timing["tools"][-1][1])
+            except Exception as e:          # a display problem must not break the turn
+                print(f"   [hud] {e}")
+        self._greeting.pop("briefing", None)        # given: nothing to offer
+        return f"[{name} was run for this request and returned:\n{out}]\n\n"
 
     def _earlier_papers(self, user_text: str) -> str:
         """Layer 4 of the cache: an earlier paper search's answer to a similar
@@ -829,7 +1196,7 @@ class Brain:
                 cache.count("shortcut_slow")
             return ""
         out = str(out)[:2000]
-        when = "" if out.startswith("(Looked up ") else " just now"
+        when = "" if "(Looked up " in out[:90] else " just now"
         return (f"[Looked up{when}, because this request usually needs it: "
                 f"{name} returned: {out}]")
 

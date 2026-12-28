@@ -42,9 +42,18 @@ own, thresholds from the guest's scores); waiting for the second live test.
 Phase 9 (the cache: spoken lines from disk, recent lookups kept for
 minutes, shortcuts for repeat lookups, checked answers, Google's prompt
 cache switched on; `core/cache.py`, `core/voice_cache.py`) built 17 Dec;
-waiting for the user's live test. Next: Phase 10, the Live Development
-Monitor (`doc/specs/2026-12-17-live-monitor-design.md`).
-Voice loop, brain, memory and 56 tools all work (77 with Google signed in). Heavy builds (apps,
+pushed by the user (28 Dec). The reliability phase (fewer tools per request,
+a free second model service, cut-in log, a "yes, go ahead" voiceprint, clean
+speech, short- and long-term memory; `core/toolbox.py`, `core/router.py`,
+`core/openai_chat.py`, plan `doc/plans/2026-12-28-reliability-plan.md`) built
+28 Dec, Groq and Tavily keys in; waiting for the user's live test. Five ideas
+from OpenJarvis (repeated steps, hidden orders, always yes / always no, learning
+about the owner, the morning briefing; plan `doc/plans/2026-12-28-five-ideas-plan.md`)
+built 29 Dec, waiting for the live test. Next: Phase 10, the
+Live Development Monitor (`doc/specs/2026-12-17-live-monitor-design.md`).
+JARVIS will be open-sourced: free tiers only, and as few tokens as possible,
+never at the cost of accuracy (the user, 28 Dec).
+Voice loop, brain, memory and 58 tools all work (79 with Google signed in). Heavy builds (apps,
 multi-file code, the advanced UI level) are handed off to Claude Code
 running on the user's Claude Pro plan — see `skills/claude_code.py`. The
 signed-in Google tools and smart-home skills are written but ship disabled
@@ -96,7 +105,7 @@ mode when you're specifically changing voice code.
     └───┬────────┬───┘
         │        │ tool_use
         │   ┌────▼─────────┐
-        │   │ skills/*     │  56 tools, executed locally. Hard problems and
+        │   │ skills/*     │  58 tools, executed locally. Hard problems and
         │   └────┬─────────┘  long documents go to assistant.reasoning_models
         │        │ tool_result (fed back, loop continues), or a SpokenAnswer
         │        │ (solve_carefully already said it: the turn ends there)
@@ -138,6 +147,13 @@ mode when you're specifically changing voice code.
 |---|---|
 | `jarvis.py` | Entry point. `main()` starts pywebview's event loop on the main thread first (a hidden placeholder window, then `webview.start(func=...)`) — all of JARVIS's real logic runs inside that `func` on a background thread pywebview manages, which is what lets `show_visual` create windows on demand without freezing anything. Also: the wake→listen→think→speak loop, the reminder watcher thread, `--setup` preflight (including Whisper's time per sentence), confirmation prompts, subtitles (`_show_spoken`), the cached "One moment" acknowledgements (`ACKS`: eight in English, `{addr}` / `{alt}` for the two address forms, played in a shuffled order), the start-up greeting (`_startup_greeting`, `core/greeting.py`), warm-ups when the user starts speaking and pauses (`_on_speech`, `_on_pause`, `_keep_voice_warm`), and the `[timing]` line counted from the end of speech. Interrupt by voice: `_think_and_speak` arms `self.guard` for the turn (thinking included); a barge-in holds the reply (`_on_barge`). `_hear_interruption` takes a word check's stop word (`guard.heard`) as the answer at once; otherwise it waits for JARVIS's voice to die away at the mic (`_wait_for_echo_tail`, 0.15 s after the barge-in), listens from just before the user started (the masked capture) and returns None for nothing, a filler, JARVIS's own words heard back (`own_words`), before the answer has started an aside ("Thank you."), or a stray word: one or two words that aren't a stop, with nothing said after JARVIS paused ("boy.", "Timing." from noises, 4 Dec): the reply then carries on (`speech.resume()`). Otherwise the turn is cancelled and `_after_interruption` decides: a stop request just stops; words carrying on a request nothing happened for yet join it (`Brain.retract_last_turn`); anything else is the next request. `say()` stops on a barge-in and leaves the audio (or the word check's text) for the next listen (`_take_lead_in`, `_listen_next`), so a yes said over a confirmation question counts; `confirm()` widens the word check to yes/no meanwhile (`Ears.word_accept`). In push mode ENTER, Space or Esc interrupt (`_key_pressed`); other typing is dropped. The HUD (`self.hud`, voice mode only; a disabled class-level one for tests that skip `__init__`) is told what happens at points that already exist: `idle` before waiting for the wake word, `listening` before each listen (notes "you cut in", "yes or no?"), `heard`, `thinking` when a turn starts, `tool` / `tool_done` (Brain's `on_tool` / `on_tool_done`), `subtitle` from `say()` and `_show_spoken`, `resume` after a false alarm or a question. Since Phase 7: `start()` calls `claude_code.recover()` and `visuals.prewarm()`; finished builds are announced after the start-up greeting (`_greeted`), an advanced build as "the advanced build" (never Claude), one that finished while JARVIS was off as such; powering down mentions a build still running (`_builds_still_running`); `--google-signin`; `--setup` checks the UI kit's hashes, the router and the Google sign-in (`_check_screens_and_google`). Since Phase 8: `self.voice` (a `VoiceID`, only once the owner has enrolled; `Ears.voice_id` too); every way a request is heard records whose voice it was (`_voice_of`: `Ears.take_voice`, or `word_voice` when the word check heard it) as `_pending_voice`, which `handle()` makes `_turn_voice` (`_follow_voice`: HUD mark, `speaker.log`, learning unless it was a cut-in); `_request_verdict` (a cut-in is never "not you"); `confirm()` refuses a "not you" request without asking (`_needs_owner`, a `Declined`), asks "Shall I go ahead? If so, say: yes, go ahead." with a voiceprint, lets "yes for everything" skip the question only for a request that is itself proof of the owner's voice (`_blanket_covers`: not a cut-in, `VoiceID.approves_request`), and checks a yes with `_owner_approves` (the answer audio only, never the request: `VoiceID.approves`; not sure: "To be sure it's you, please say: yes, go ahead.", once, judged with the first answer unless that one was a cut-in); the `[timing]` line ends with the voice verdict; `--enrol-voice`, `--check-voice` (`core/enrol.py`); `--setup` runs `_check_speaker`. Since Phase 9: `__init__` opens the cache (`cache.open_store`, `self.store`, `self.cache`; `speaker.clips` a `VoiceClips` in voice mode) and gives the brain `cache=`; fixed lines are said with `pin=True` (`say(text, pin)`: the acknowledgements in `_prepare_acks`, "Sorry, was that a yes or a no?", "I didn't catch a yes...", "To be sure it's you...", the start-up line; the confirmation question names its action, so it isn't); `_forget_acks()` at power-down deletes only clips the cache doesn't keep; `start()` runs `cache.start_refresh`; the `[timing]` line ends with `cache_note` (voice clips from disk this turn, `_clip_hits_at_turn`); `--clear-cache`; `--setup` runs `_check_cache`; `--say` prints its `[timing]` line and closes the store (queued writes die with the process otherwise). |
 | `core/brain.py` | `Brain.think(text, on_text=None, on_tool=None, on_tool_done=None)` — the agentic loop. Builds the system prompt, calls Gemini, dispatches tools, feeds results back, returns spoken-ready text. With `on_text` (voice mode) it streams: every piece the user should hear goes to `on_text` as it arrives, including JARVIS's own replies for errors and declined steps. `on_tool(name, args)` comes just before a tool runs (the "One moment"), `on_tool_done(name, seconds)` after it (the HUD's spinner); a failing hook never breaks the turn. `cancel()` stops a turn when the user cuts in; `timing` records first text, total and per-tool seconds (printed as `[timing]`). Each turn hands tools `registry.speak` / `registry.cancelled` / `registry.user_text`; a tool that returns a `SpokenAnswer` as the only call in its batch ends the turn (`_spoken_answer`), with no further model call. A reply that claims an action (`_CLAIMS`) in a turn with no tool call gets one quiet, unstreamed check (`CLAIM_CHECK`): the model acts, or its "OK" is dropped unspoken. (Since 10 Dec `_CLAIMS` also knows the screen-building verbs, "Doing X ... now" and any `I am ...ing ... now` bar JARVIS's ordinary states; "I've ..." had never matched.) Likewise when every tool the turn called only reads or looks up (`READ_ONLY_TOOLS`; `READ_ONLY_CHECK` names them): 8 Dec, read_file then "I have updated the visual display". `language` is the one reply language: `set_language_from()` switches it on a plain request before each turn (`core/language.py`), the brain registers a `set_reply_language` tool for switches only the model can infer, and the system prompt ends on `language.prompt_line()`; remembered facts about which language to speak are left out of the profile. `retract_last_turn()` takes back a turn cut off before anything was said or done (the user carried on talking), `cancelled` says whether the turn in progress was cut off. `PERSONA` at the top is the entire personality: since Phase 6 a calm, quick-witted British AI in its own words (never the films' lines), "Sir" most of the time and `user.address_sometimes` ("Boss") now and then, tone matched to the moment; a greeting due this turn (`core/greeting.py`, `self._greeting`) goes in the prompt and is recorded once the reply is out. A confirmation that comes back as a `Declined` (Phase 8) ends the turn with its own words (`_declined_words`) instead of "Understood, Sir. I won't ...". Since Phase 9 (`cache=`, a `core.cache.Cache`, None for tests and scripts): the clock is no longer in `PERSONA` (`{clock_rule}`) but at the start of each user message (`_user_content`: `[Now: ...]`, then notes, then what the cache attached), when `cache.enabled` and `cache.clock_in_message`, so Google's implicit cache can reuse the unchanged start of the request; user messages carry `said` and `notes`, which `retract_last_turn` gives back; `timing["cached_tokens"]` (`_note_usage`, the first hop). `_run_tool` answers a listed lookup from `cache.recent` with "(Looked up N minutes ago.)" before its handler, keeps fresh results, and drops what a change makes stale (`INVALIDATES`, gated changes too: deleting an event clears the cached calendar); never caches gated tools. `_try_shortcut` runs a repeat lookup before the first model call (`on_tool` first, so "One moment" plays at once; capped at `cache.shortcut_wait_seconds`) and attaches its result (one too slow or failed is forgotten); `_learn_shortcut` learns the first hop's single lookup or forgets a shortcut the model didn't trust; `_earlier_papers` attaches an earlier paper answer; paper answers are kept after a turn whose `search_papers` found papers with links and that used no `web_search` / `get_news`; `drop_checked_answer` is registered when there's a cache; `timing["cache"]` is `cache.turn`. |
+| `core/toolbox.py` | Which tools a request is sent with: `CORE` always, plus the `GROUPS` its words point to (`Toolbox.pick`, regular expressions, no model), plus those of the last two turns; `more_tools` lets the model fetch any group. A tool listed nowhere is always sent. `assistant.tool_groups: false` sends everything. A new tool: add it to a group. |
+| `core/router.py` | `is_simple()`: may this go to the second service (short general questions, battery, weather)? `SIMPLE_TOOLS`, and `LIMITED_TOOLS` for when Google is down (`limited_tools` also drops anything in `safety.confirm_before`). |
+| `core/openai_chat.py` | `OpenAIChat`: any OpenAI-format service (`assistant.second`, Groq by default). Whole replies, every problem is `Busy`, the allowance read from its own headers (`ready`, `left`). `Brain._ask_second` uses it: "simple" (falls back to Google in the same turn, nothing said twice; `ask_google`) and "limited" (every Google model failed or resting; said once; `leave_for_google` keeps the latest request, and `_google_answered` offers it, never runs it). It never gets memories, a Google turn, or the result of a tool it isn't offered. |
+| `core/reactions.py` | The one short line that fills a wait (28 Dec, in place of "One moment"): `LINES` per language and kind (look / do / think / feel / glad / ok / still), `kind_for(request, tool)` (the tool about to run, else the words), `pick` (lines take turns; never "On it" to someone upset), `without_opener` (drops the answer's own "Right, ..." after a reaction). Rendered by `Jarvis._prepare_acks`, said by `acknowledge` in `_think_and_speak`. |
+| `core/outside.py` | Text written by others (29 Dec). `label()` marks results of the `SOURCES` tools with "[Outside text: ...]" (`RULE` in `PERSONA` explains it); `orders_in()` is a word check, no model (<3 ms for 12,000 characters: plain words are looked for before any pattern), for text giving an assistant orders; `locks(tool)`: everything that isn't in `READ_ONLY_TOOLS` (now in `core/toolbox.py`) or `_HARMLESS`, plus `read_webpage` (an address can carry something out). The brain marks the message (`orders`), and while one is in `Brain.messages` `_run_tool` asks before a locked step with `Brain.warning` saying why; no standing or blanket yes skips it. `Brain.will_ask(name)` says whether a question is coming. A new tool that returns outside text: add it to `SOURCES`. |
+| `core/learn.py` | `Learner` (29 Dec): `heard()` keeps the owner's sentences about themselves (`worth_sending`; no secrets; with a voiceprint only turns judged "you"), `conversation_over()` sends them in one small request on its own thread, `_worth_keeping` drops secrets, health, money and anything not said. Facts are kind `learned` (`Memory.learn`): never in the profile, only attached when the words match. Unsent sentences wait in `state` (`learn_pending`) for the next time; `learning.per_day`. Google only, never the second service. |
+| `skills/briefing.py` | `morning_briefing` (29 Dec): collects everything at the same time, `WAIT` 3 s in all, names what couldn't be read; the reply itself is the briefing, no extra request. `asked_for()` recognises the request in code and `Brain._briefing` collects before the model is asked (told "Brief me", the model said "Let's see what's on the ledger" and looked nothing up); the result rides like a memory, so it's gone from the next request and never reaches the second service. Offered once a day by `core/greeting.py` (`briefing` in the reasons, `briefed_day` in `state`); `Brain.offered_briefing` makes a short yes count. Not clearly the owner's voice (`registry.is_owner`): the weather only. |
 | `core/background.py` | `run(label, work)` on a daemon thread; `work()` returns (what JARVIS says, what the brain is told). `pop_finished()` for `jarvis.py`'s `background_watcher`, which speaks between turns and calls `Brain.add_note()`; `wait()` for one-shot `--say`. |
 | `core/speech_stream.py` | `SentenceSplitter` — turns streamed text into speakable sentences (not at "Dr.", "3.5", "example.com"; line breaks cut at once). |
 | `core/voice_in.py` | `Ears` — wake word (openWakeWord), listening driven by streamed Silero VAD (`SileroStream` + the I/O-free `Endpointer`), Whisper transcription that starts speculatively at the first pause (`_Guess`), whose text also decides whether the pause ends the request (`sounds_unfinished`), `on_speech`/`on_pause` hooks, `last_timing`. All of it reads one microphone stream kept open for the session (`Mic`: tags JARVIS's own voice as echo, gives a pre-roll; `listening(since=)` replays every block after a time, echo or not). `Ears.guard` is the session's `EchoGuard`, fed every block from `prepare()` on (`_start_guard`, its own thread and its own Silero state, run on the masked signal); the guard's word checks run here (`_check_word` on a thread: `transcribe_word`, Whisper with no VAD filter, no prompt, temperature 0, and "sure" only at no-speech <= 0.45 and log-probability >= -1.2; `word_accept`, normally `is_stop_word`, decides). `listen(lead_in=, since=)` starts already recording from an interruption (`Endpointer.prime`); speech must follow within `voice.cut_in_confirm_seconds` (0.7) or it stops there, and `last_timing["confirmed"]` says which. Text checks for interruptions: `own_words`, `strip_own_words`, `is_stop_request` ("Let's stop.", "Can you stop?" too), `is_stop_word` (the word check: stop words near the start, with Whisper's mishearings of the user's "Stop."), `is_aside`, `is_filler`. Since Phase 8: `voice_id` (set by jarvis.py); `listen()` keeps `last_audio` / `last_cut_in` and judges nothing itself; `take_voice(judge=)` hands them over once, starting the voice check then (after Whisper); `word_voice()` the same for an accepted word check's audio (`last_word_audio`). |
@@ -265,6 +281,9 @@ You never write routing logic. The model reads the description and decides.
 python tests/test_skills.py   # config, memory, handlers, schemas, Claude jobs (fake CLI)
 python tests/test_loop.py     # the agentic loop against a scripted fake model
 python tests/test_cache.py    # the cache (Phase 9), on temp files only; seconds
+python tests/test_reliability.py  # tool groups, second service, memory, clean speech; seconds
+python tests/test_ideas.py    # hidden orders, always yes / no, learning, the briefing; seconds
+# test_skills.py uses data/test.db: never run two of it at once
 ```
 
 Both stub the Gemini client, so they cost nothing and need no network. They
@@ -586,7 +605,7 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
 - **The reply text used to appear after the voice.** It was printed once
   the whole reply had been spoken. `SpeechQueue.on_start` now prints each
   sentence as it starts playing (`Jarvis._show_spoken`), and the cached
-  "One moment" (`ACKS` in `jarvis.py`) fills the silence before a tool's
+  reaction (`core/reactions.py`) fills the silence before a tool's
   answer. It's skipped before confirmation-gated tools, whose question
   follows at once.
 - **Hindi and Marathi:** the English voice can't read Devanagari, and
@@ -764,6 +783,28 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   10 dB between two sessions (the lid angle, likely): a model trained on one
   session false-alarmed all through the other, so it's learned live every
   session, starting cautious (+6 dB until 120 echo frames), and saved.
+- **A quiet saved echo made JARVIS interrupt itself** (28 Dec, the user's first
+  live test of the reliability phase). `data/echo.json` from 18 Dec held -49 to
+  -72 dB (headphones or a very low volume, most likely); on the speakers at 100%
+  JARVIS's voice was far over that bound, voiced, and speech to Silero, so it
+  cut off its own greeting, and nothing is learned from sound taken for the
+  user, so it never got better. `_load` now starts every session on the loud
+  side, and `relearn()` runs after any false alarm.
+- **"Stop" must also reach a sentence still being made** (28 Dec, second live
+  test). `Speaker.stop()` only stopped what was playing, so an announcement cut
+  off while rendering played in full afterwards, guard off, and listening (which
+  ignores echo tags after a cut-in) recorded it as the user's 20 s request.
+  `Speaker.say` compares `_stops` before playing; `say()` returns False when
+  nobody could have heard it, and `announce_background` says it in the next gap.
+- **`relearn()` only after a false alarm.** After every cut-in over a fixed line
+  it made JARVIS harder to interrupt just when the user was trying to.
+- **Whisper retries unclear speech up to five times** at random temperatures
+  (2.5 s instead of 0.8, same words), so `temperature=0.0`. Two waits of 13 and
+  22 s that day aren't explained for certain; a document's figures and build
+  don't slow Whisper. `[timing]` now shows "transcribing N s" on waits over 3 s.
+- **India has two Mahabaleshwars of ~13,000 people**, and Open-Meteo lists the
+  wrong one first (226 km from Pune, not 118). `web.settle_place` lets
+  OpenStreetMap's ranking choose between places of similar size.
 - **A stream's first blocks can be digital silence.** A noise floor taken
   from them (the 20th percentile of the first second) came out 18 dB low,
   and the room itself then looked like a voice wherever the reference was
@@ -1274,9 +1315,105 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   tools with a place or topic (`PLACE_ARGS`) need the same content words,
   so "weather in Mumbai" never borrows a lookup made for Pune.
 
+- **The tools were most of every request** (28 Dec): 77 tools are ~10,000 of
+  12,500 tokens. With groups the median request is 3,527. Judged by replaying
+  past requests with all tools and with the picked ones, comparing the first
+  tool chosen; patterns were widened from what differed. A new skill whose
+  words nothing matches costs a `more_tools` round trip, so give it words.
+- **Two threads appending to one file on Windows lose lines** (text mode seeks
+  to the end, then writes): `cutins.log` has a lock.
+- **Search over memories must not see paths**: every document's path has the
+  same folder names, so "documents" or "x" matched them all. `facts.place`
+  holds the location; the word search (FTS5, triggers keep it in step) never
+  sees it. Words every request has (`_EVERYDAY`) don't count either.
+- **A markdown mark after a full stop hid the sentence end** ("**Pavana
+  Lake.** It"): `_END` allows them, and `spoken()` strips them.
+
 ---
 
 ## Where to take it next
+
+### Reliability — BUILT (28 Dec 2026)
+Approved by the user after the December logs. `Memory` (`core/memory.py`):
+facts have a `kind`; only facts about the user go with every request (1,500
+characters at most), others when the request's words match (`related`,
+attached to that user message as `memories`, popped at the next turn);
+finished documents, builds and paper searches are noted in one line
+(`note`). `shorten_old_results`: tool results over two turns old shrink to
+400 characters. `jarvis.py`: `_log_cut_in`, `voice.max_cut_in_seconds`,
+`one_phrase_over_and_over`, one "One moment" when nothing is said
+`voice.slow_reply_seconds` after the user stops (not before a likely
+question, `_MAY_ASK`). `VoiceID.enrol_yes` (`--enrol-yes`): used only when a
+guest saying the same words stays clearly below the bar. Tavily's
+monthly allowance (`skills/web.py`): counted in `data/search_credits.json`,
+checked against Tavily's own count in the background at start-up (the higher
+wins), a strip on the HUD from 80% and 90% (`Hud.alert`), and from 95% Tavily is
+skipped until next month (`web.tavily_monthly_credits`). Groq measured 28 Dec on
+past requests: 32 simple ones, the same tool as Google in 31, the whole reply in
+0.44 s (median) against 1.01 s to Google's first words, one wrong ("4:38 p.m.
+this morning", so the time now goes to Google); 20 outage requests, 16-17
+right by one reading, short of the plan's 18. Of its three misses, a build
+started from a vague request (`delegate_to_claude` is no longer in
+`LIMITED_TOOLS`) and a build not checked are fixed; asked for a folder's
+contents by name, it still asks for the full path. The Google sign-in's reminders
+(`google_services.signin_reminder`, `Jarvis.google_signin_watcher`): a day
+before it ends and when it does, said once each and shown on the card;
+`google.signin_days` (0 for a published app). Tests blank the optional keys
+(`GROQ_API_KEY`...) at the top: with a real one in `.env`, a fake outage was
+answered by Groq. Not done: the live test,
+the real cause of self-interruptions (read `data/cutins.log` after it).
+
+### Five ideas from OpenJarvis: BUILT (29 Dec 2026)
+Ideas only, no code copied (plan `doc/plans/2026-12-28-five-ideas-plan.md`; the
+user's choices: the briefing is offered once each morning, learning is quiet,
+"always yes" never covers deleting or scripts). See `core/outside.py`,
+`core/learn.py`, `skills/briefing.py` above, and:
+- **Repeated steps** (`Brain._already`, `_did`): the same lookup twice in one
+  request isn't run again ("You already have this result above"), a third time
+  takes the tools away (`tool_config` mode NONE, tools still listed so Google's
+  cache fits; accepted live by three models) and the model answers. Three
+  `web_search` a request (`assistant.max_searches`). `LIVE_TOOLS` and anything
+  after a change run again; one that failed may be tried once more.
+- **Standing answers**: `consent.always_answer` / `standing_rule` (targets: each
+  address, a project, a folder), `Memory.set_rule` / `rule_for` / `drop_rules`
+  (table `rules`), used in `Jarvis.confirm`. Set only if that answer alone is the
+  owner's voice, used only for a request clearly the owner's
+  (`_blanket_covers`). A `Declined` is falsy: never `declined or answer`.
+- A test that needs a long chain of steps must use different arguments each
+  time, or it's stopped as a repeat.
+Idea 6 (MCP) is left out. Not done: the live test.
+
+### A more human conversation, step one: BUILT (28 Dec 2026)
+The user wants it to feel like talking to a person. Quicker end of listening:
+`clearly_finished` (short questions, commands, answers) ends after
+`voice.quick_silence_seconds` (0.6), everything else after 1 s. Whisper is the
+limit (0.55 s for a short request, 1.1-1.4 s for 9-14 s of speech; beam 1, 2 or
+5 cost the same). Reactions (`core/reactions.py`), also after 2 s of silence
+(3 s if the last reply had one). `PERSONA`: contractions, react first, no
+"Anything else?". `[timing]` shows "making the voice N s" from 1 s. Voices timed
+28 Dec, seconds a sentence: Ryan 0.35-0.9, Oliver 0.33-0.64 (Brian 0.9-4.0,
+William 2.7-6.8, Prabhat 2.1-2.5; Andrew failed every time); Microsoft's list no
+longer names Ryan or Thomas, though Ryan still answers. The user
+chose Ryan as he was (28 Dec, `data/voice_samples/`). A silent rehearsal (a
+Microsoft en-IN voice fed through the real `Ears`, Brain and `Speaker`, tools
+stubbed) heard 7 of 7 requests; first sound 1.7-2.0 s after the last word, the
+answer 1.8-9.6 s (Google busy). It found: Ryan reads "Hmm" as "hum", "Good night, Sir" as a greeting (now ruled
+out in `greeting.prompt_line`), and "got my project approved" answered with
+"Right." Then (approved 28 Dec): a feeling or good news gets its reaction as
+soon as it's heard (`reactions.AT_ONCE`, not two turns running), and an answer
+still missing `voice.still_waiting_seconds` (4) after any reaction gets one more
+line (kind "still"), never when a yes/no question may follow. First live test (28 Dec, 23:27):
+every request heard, both "wait"s stopped it. Fixed from its log: no hums at
+all ("Hm" sounded wrong too: out of `LINES`, and `spoken()` drops them from the
+model's sentences); after "Okay, wait." a faint sound (0.6 s of the user's voice
+in 20 s) held the recording to its limit, so speech 14 dB under the user's
+loudest no longer counts for ending (`Endpointer.since_loud`), and a stop
+request ends it after 1 s; the Kokoro backup loads only while standing by
+(`_nobody_talking`; it took Whisper from 0.8 to 2.2 s on the first request);
+"Ok, ok tell me..." is a question (`_OPENERS`); only the same kind of reaction
+isn't given twice running. One answer came 5 s after Google's first words, not
+reproduced in 4 tries: `[timing]` now shows "N s to a whole sentence". Not done:
+"mm-hm" while the user talks.
 
 The user chose the order on 2 Dec 2026: Phase 3 work tools (done), then
 Phase 4 interrupt by voice (section 2 below, done), Phase 5 the HUD

@@ -276,6 +276,14 @@ class Verdict:
 OFF_VERDICT = Verdict(OFF)
 
 
+YES_MARGIN = 0.05           # how clear of the approval bar "yes, go ahead" must be
+
+
+def _mean(vectors: np.ndarray) -> np.ndarray:
+    v = np.mean(vectors, axis=0)
+    return v / (np.linalg.norm(v) + 1e-9)
+
+
 class VoiceID:
     """The owner's voiceprint, and the check against it. Threads: submit()
     runs checks on a worker of its own (Ears.take_voice starts one once
@@ -312,6 +320,9 @@ class VoiceID:
         self.enrolled: np.ndarray | None = None      # (n, d) unit vectors
         self.learned: list[np.ndarray] = []
         self.enrolled_at = ""
+        # "Yes, go ahead." said by the owner (enrol_yes): approvals only.
+        self.yes: np.ndarray | None = None
+        self.yes_used = False
         self._print: np.ndarray | None = None
         self.load_profile()
 
@@ -334,6 +345,8 @@ class VoiceID:
                 self.enrolled = z["enrolled"].astype(np.float32)
                 self.learned = [v.astype(np.float32) for v in z["learned"]]
                 self.enrolled_at = str(z["enrolled_at"])
+                if "yes" in z and len(z["yes"]):            # not in files from before
+                    self.yes, self.yes_used = z["yes"].astype(np.float32), bool(z["yes_used"])
             self._print = None
         except Exception as e:
             print(f"[voice id] couldn't read the voiceprint ({e}).")
@@ -345,10 +358,12 @@ class VoiceID:
                 return
             learned = np.array(self.learned, dtype=np.float32).reshape(-1, self.enrolled.shape[1])
             enrolled, at = self.enrolled.copy(), self.enrolled_at
+            yes = np.zeros((0, enrolled.shape[1]), np.float32) if self.yes is None else self.yes
+            used = self.yes_used
         with self._file_lock:
             tmp = self.profile_file.with_name("voiceprint.tmp.npz")
             np.savez(tmp, model=np.array(self.model), enrolled=enrolled, learned=learned,
-                     enrolled_at=np.array(at))
+                     enrolled_at=np.array(at), yes=yes, yes_used=np.array(used))
             tmp.replace(self.profile_file)
 
     def embedder(self):
@@ -421,6 +436,8 @@ class VoiceID:
         v = self.check(*audios)
         if v.who == OFF:
             return v
+        if self.yes_used and self.yes is not None and v.vec is not None:
+            v.score = max(v.score, float(np.dot(v.vec, _mean(self.yes))))
         if v.seconds >= self.approve_seconds and v.score >= self.approve:
             who = YOU
         elif v.seconds >= self.min_seconds and v.score < self.reject:
@@ -491,6 +508,7 @@ class VoiceID:
             loo.append(float(np.dot(m[i], rest / (np.linalg.norm(rest) + 1e-9))))
         with self._lock:
             self.enrolled, self.learned, self._print = m, [], None
+            self.yes, self.yes_used = None, False
             self.enrolled_at = time.strftime("%Y-%m-%d %H:%M")
         shorts = []
         for a in short:
@@ -500,6 +518,38 @@ class VoiceID:
         self.save_profile()
         return {"sentences": len(m), "seconds": round(sum(lengths), 1),
                 "agreement": [round(x, 2) for x in loo], "short": shorts}
+
+    def enrol_yes(self, takes: list[np.ndarray], guest: list[np.ndarray] = ()) -> dict:
+        """A voiceprint of the owner's "Yes, go ahead.", for approvals: so
+        short a phrase scores lower against ordinary speech. The same words
+        also make other people sound more alike, so it's used only when the
+        owner's takes agree clearly above the bar (YES_MARGIN) and a guest
+        saying them stays as clearly below it; until then it's only kept.
+        Returns the scores and why it isn't used."""
+        emb = self.embedder()
+
+        def vectors(clips):
+            parts = [speech_only(a) for a in clips if a is not None]
+            return np.array([emb(x) for x, seconds in parts if seconds >= self.approve_seconds],
+                            dtype=np.float32)
+
+        mine, theirs = vectors(takes), vectors(guest)
+        if len(mine) < 3:
+            raise ValueError(f"only {len(mine)} takes had enough speech; at least 3 are needed")
+        own = [float(np.dot(mine[i], _mean(np.delete(mine, i, axis=0)))) for i in range(len(mine))]
+        others = [float(np.dot(v, _mean(mine))) for v in theirs]
+        why = ""
+        if min(own) < self.approve + YES_MARGIN:
+            why = "your takes differ too much from each other"
+        elif len(others) < 2:
+            why = "nobody else has tried it yet"
+        elif max(others) > self.approve - YES_MARGIN:
+            why = "it can't tell your guest's from yours clearly enough"
+        with self._lock:
+            self.yes, self.yes_used = mine, not why
+        self.save_profile()
+        return {"used": not why, "why": why, "own": [round(x, 2) for x in own],
+                "guest": [round(x, 2) for x in others]}
 
     # -- the record -----------------------------------------------------
     def log(self, context: str, verdict: Verdict, text: str = "") -> None:

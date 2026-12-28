@@ -16,3 +16,4 @@ doc/*-log.txt
 # Local editor / tool settings
 .claude/settings.local.json
 .vscode/
+research/

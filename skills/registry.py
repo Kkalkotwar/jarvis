@@ -25,6 +25,7 @@ SKILL_MODULES = {
     "claude_code": "skills.claude_code",
     "smart_home": "skills.smart_home",
     "google": "skills.google_services",
+    "briefing": "skills.briefing",
 }
 
 
@@ -58,6 +59,9 @@ class Registry:
         # The user's own words this turn, for rules a tool enforces itself
         # (build_ui's advanced level only when they asked for more).
         self.user_text = ""
+        # Whether this turn is clearly the owner's (jarvis.py, with voice ID):
+        # morning_briefing tells anyone else only the weather.
+        self.is_owner = lambda: True
         # The session's cache (core/cache.py, Phase 9), set by the brain when
         # it has one: solve_carefully keeps and reuses checked answers there.
         self.cache = None

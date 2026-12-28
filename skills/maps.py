@@ -320,7 +320,10 @@ def resolve_place(name: str, home: bool) -> tuple[tuple | None, str]:
         return find_place(f"{same}, {country}" if country else same), ""
     exact = [r for r in _place_search(first) if _norm(r.get("name")) == _norm(first)]
     pool = [r for r in exact if _in(r, country)] if country else exact
-    best = pool[0] if pool else None
+    from skills.web import settle_place
+
+    best = settle_place([r for r in pool if r.get("country") == pool[0].get("country")]) \
+        if pool else None
     if best and ((best.get("population") or 0) >= SMALL_POPULATION
                  or best.get("feature_code") in _MAJOR):
         return (best["latitude"], best["longitude"], _label(best)), ""

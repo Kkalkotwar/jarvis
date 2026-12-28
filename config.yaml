@@ -34,6 +34,17 @@ greetings:
   enabled: true
   long_gap_days: 3     # "welcome back" after this many days without talking
 
+briefing:
+  offer: true          # "Shall I brief you?" once a day, in the morning. Or say "brief me".
+
+# When a conversation ends, JARVIS picks out lasting facts you said about
+# yourself (your own words only, in your voice), quietly. "What have you
+# learned about me?" lists them; "forget that" removes one. Passwords, codes,
+# health and money are left out.
+learning:
+  enabled: true
+  per_day: 10          # small requests to Google, at most
+
 assistant:
   name: "Jarvis"
   # The model that thinks — Gemini, fast and free-tier. Needs GEMINI_API_KEY
@@ -64,6 +75,26 @@ assistant:
   # Image generation (generate_image). Needs billing enabled on your AI
   # Studio project — the free tier returns 429 quota errors for these.
   image_model: "gemini-3.1-flash-image"
+  # A second, free service (optional: needs its key in .env, or nothing here
+  # is used). Anything that speaks the OpenAI chat format works; for a local
+  # Ollama: base_url http://localhost:11434/v1, key_env "", your models.
+  # It never gets what JARVIS remembers about you.
+  second:
+    base_url: "https://api.groq.com/openai/v1"
+    key_env: "GROQ_API_KEY"
+    simple_model: "openai/gpt-oss-20b"
+    backup_model: "openai/gpt-oss-120b"
+    keep_for_outages: 30       # requests a day held back, if both are the same model
+    max_request_tokens: 6000   # its free limit was 8,000 tokens a minute
+    simple_timeout_seconds: 4
+    limited_timeout_seconds: 15
+    options:                   # sent with every request
+      reasoning_effort: "low"
+  # Short general questions and plain lookups go to it (core/router.py).
+  simple_questions: true
+  # When every Google model is down it carries on: looking things up and what's
+  # easily undone. Sending, deleting, the calendar, code and documents wait.
+  limited_mode: true
   # Longest single reply, in tokens (about 0.75 words each). Spoken replies
   # stay short anyway (the persona asks for one or two sentences); the room
   # is for a document's text written into a tool call. A cap costs no time.
@@ -85,6 +116,12 @@ assistant:
   reasoning_thinking: "low"
   # Longest wait for one such answer (thinking included) before failing over.
   reasoning_timeout_seconds: 90
+  # Send each request only the tools it seems to need (core/toolbox.py), not
+  # all 77: about 10,000 fewer tokens. The model can still fetch any other
+  # group itself. false = send every tool every time.
+  tool_groups: true
+  # Web searches one request may make before it answers with what it has.
+  max_searches: 3
   # How many past turns to keep in working memory.
   context_turns: 12
   # The language replies start in: english | hindi | marathi. Say "speak in
@@ -125,7 +162,7 @@ voice:
   # The pause after each sentence. Microsoft's clips end in ~0.85 s of
   # silence (and start with ~0.23 s, now cut to 0.05): dead air between
   # sentences, and JARVIS can't hear you while a clip plays, so a quick
-  # "yes" was lost. Applies with ai_filter above 0.
+  # "yes" was lost.
   sentence_gap_seconds: 0.3
   # When none of Microsoft's voices answer: "kokoro" (Kokoro-82M on this
   # laptop: a natural British voice, English only, ~2 s a sentence, ~400 MB
@@ -150,7 +187,7 @@ voice:
   # characters, so JARVIS starts talking sooner.
   first_chunk_min_chars: 80
   # When a reply has to wait for a tool (weather, search, ...), say a quick
-  # "One moment" at once instead of leaving seconds of silence.
+  # "Let me look." or "Right, on it." at once instead of seconds of silence.
   acknowledge_tools: true
 
   # ---- Input ----
@@ -194,6 +231,11 @@ voice:
   # been transcribed (about 1 to 1.5 s after you stop on this laptop) and
   # sounds finished.
   silence_seconds: 1.0
+  # ...or this long, when it's a short question, command or answer that's
+  # plainly complete ("What's my battery at?", "Open Chrome.", "Yes.").
+  # Requests people add details to ("Write a document ...") wait the full
+  # second. Raise it to 1.0 if JARVIS ever starts before you've finished.
+  quick_silence_seconds: 0.6
   # ...but if it sounds unfinished ("Can you do one thing?", "...add it to
   # the...", a trailing "um", "Let's say ..."), JARVIS waits this long for
   # you to go on. Finished requests don't wait any longer for it.
@@ -233,6 +275,18 @@ voice:
   # After it stops for you, how long it waits for you to keep talking
   # before deciding it was a noise (or a short "Stop." that's already over).
   cut_in_confirm_seconds: 0.7
+  # Longest recording after a cut-in. Every cut-in leaves one line in
+  # data/cutins.log (scores, words, what came of it; never audio).
+  max_cut_in_seconds: 20
+  # No word yet this long after you stop talking: one short reaction that
+  # fits what you said ("Let me think.", "Yeah, I hear you, Sir.";
+  # core/reactions.py). A second later than this when the last reply had one
+  # too, and never when a yes/no question may follow. 0 = never. A feeling or
+  # good news gets its reaction at once, though not two turns running.
+  slow_reply_seconds: 2.0
+  # Still no answer this long after that reaction: one more short line
+  # ("Still thinking, Sir."). 0 = never.
+  still_waiting_seconds: 4.0
 
 hud:
   # A small card on top of the screen in voice mode: what JARVIS is doing
@@ -365,6 +419,10 @@ web:
   # without one. ddgs needs no key but scrapes result pages, and from this
   # network it mostly finds nothing (4-10 s). wikipedia is the last resort:
   # no key, about 1 s, encyclopaedia articles only.
+  # Tavily's free plan: 1,000 credits a month, one a search. JARVIS counts
+  # them, warns on its card at 80% and 90%, and at 95% uses the other services
+  # until the next month.
+  tavily_monthly_credits: 1000
   search_order: ["tavily", "brave", "serper", "ddgs", "wikipedia"]
 
 cache:
@@ -431,4 +489,10 @@ skills:
   imagery: true           # generate_image — needs API billing enabled
   claude_code: true       # hand big builds to Claude Code (your Pro plan)
   smart_home: false      # flip to true once Home Assistant is set up
+  briefing: true         # "brief me": weather, meetings, reminders, tasks, unread email
   google: true          # flip to true once you've done the Google OAuth step
+
+google:
+  # Google ends a "Testing" app's sign-in after 7 days. JARVIS reminds you a day
+  # before and when it ends. Published the app in Google Cloud? Set 0: no reminders.
+  signin_days: 7

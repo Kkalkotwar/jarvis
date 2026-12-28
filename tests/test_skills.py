@@ -6,6 +6,12 @@ import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+import os
+
+# The user's real keys in .env must never reach a test: load_dotenv doesn't
+# replace a variable that is already set, so an empty one keeps them out.
+for _key in ("GROQ_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"):
+    os.environ[_key] = ""
 
 # --- stub the google-genai package (only needs to exist for the import
 # inside core/brain.py to succeed; this file never calls b.think()) ---
@@ -131,6 +137,9 @@ def _greeting_kinds():
     # 1 am belongs to the same day (it starts at 4 am): no "good morning", but late once
     late = gr.due(m, cfg, _dt(2026, 12, 11, 1, 0))
     assert late.get("late") and not late.get("first_today"), late
+    # 28 Dec: "Good night, Sir. Battery's at eighty percent" sounds like goodbye
+    assert "good night" in gr.prompt_line(late, m, "Kunal").lower(), "no word on 'good night'"
+    assert "good night" not in line.lower(), line
     gr.record(m, late, "Burning the midnight oil, Sir?", _dt(2026, 12, 11, 1, 0))
     assert gr.due(m, cfg, _dt(2026, 12, 11, 2, 0)) == {}
     morning = gr.due(m, cfg, _dt(2026, 12, 11, 8, 0))
@@ -158,7 +167,8 @@ def _startup_lines():
     rng = _r.Random(3)
     t = _dt(2026, 12, 10, 9, 0)
     line, why = gr.startup_line(m, cfg, t, rng)
-    assert line in [p.format(addr="Sir", days="", part="morning") for p in gr.STARTUP_LINES["morning"]], line
+    assert line in [p.format(addr="Sir", days="", part="morning") + gr.BRIEFING_OFFER
+                    for p in gr.STARTUP_LINES["morning"]], line     # the day's one offer (29 Dec)
     gr.record(m, why, line, t)
     assert not gr.due(m, cfg, _dt(2026, 12, 10, 9, 30)), "the first reply greeted again after start-up"
     again = [gr.startup_line(m, cfg, _dt(2026, 12, 10, 14, 0), rng) for _ in range(6)]
@@ -456,6 +466,8 @@ def _render_colour_and_backup():
         out.unlink(missing_ok=True)
     # Microsoft down: English goes to Kokoro once it's loaded, Devanagari never does
     class _FakeKokoro:
+        failed, loads = None, 0
+        def load(self): self.loads += 1
         ready, said = True, []
         def to_file(self, text, out_path, fx=0.0):
             self.said.append(text)
@@ -482,6 +494,8 @@ def _render_colour_and_backup():
         out = spk.render("Not loaded yet.", base)
         out.unlink(missing_ok=True)
         assert spk.last_route == "system", spk.last_route
+    time.sleep(0.1)
+    assert spk.kokoro.loads >= 1, "needed and not loaded: loading should have started"
     return "coloured WAV; plain clip if the effect fails; Kokoro for English when Microsoft's down"
 check("voice: AI colour on every clip, Kokoro as the offline backup", _render_colour_and_backup)
 from core.voice_in import collapse_repeats
@@ -935,6 +949,57 @@ def _listen_script(levels, delay, words=None, pace=0.002, max_listen=15.0, give_
             time.sleep(pace)
     _th.Thread(target=feed, daemon=True).start()
     return ears.listen(give_up=give_up), calls, pauses, ears.last_timing
+def _faint_background():
+    """28 Dec: after "Okay, wait." a faint sound kept counting as speech and
+    the recording ran to its 20 s limit."""
+    def run(lead, after, words, cut_in=True, max_cut_in=8.0):
+        flag, hold = _Flag(), {}
+        mic = Mic(flag, stream_factory=lambda cb: hold.setdefault("cb", cb))
+        ears = Ears(cfg, speaker=flag, mic=mic)
+        ears.silence_seconds, ears.speculate_after, ears.unfinished_silence = 1.0, 0.25, 2.5
+        ears.max_cut_in = max_cut_in
+        ears.speech_test = lambda: (lambda b: float(np.abs(b).max()) > 0.005)   # faint counts too
+        ears.transcribe = lambda audio: words
+        mic.start()
+        stop = _th.Event()
+        def feed():
+            for level in after:
+                if stop.is_set():
+                    return
+                hold["cb"](_blk(level), 1024, None, None)
+                time.sleep(0.004)
+        since = time.perf_counter()
+        _th.Thread(target=feed, daemon=True).start()
+        lead_in = np.concatenate([_blk(lead).ravel()] * 8) if cut_in else None
+        text = ears.listen(lead_in=lead_in, since=since if cut_in else None)
+        stop.set()
+        return text, ears.last_timing["seconds"]
+    text, long = run(0.5, [0.5] * 6 + [0.01] * 300, "Okay, wait.")
+    assert text == "Okay, wait." and long < 2.5, (text, long)
+    text, other = run(0.5, [0.5] * 6 + [0.01] * 300, "Tell me about Mars.")
+    assert text == "Tell me about Mars." and other < 5, (text, other)
+    # quieter words are still words: 8 dB down, and a loud word after a faint stretch
+    text, soft = run(0.5, [0.5] * 6 + [0.2] * 60 + [0.0] * 60, "Tell me about Mars.")
+    assert soft > 4.5, soft
+    text, back = run(0.5, [0.5] * 6 + [0.01] * 20 + [0.5] * 20 + [0.0] * 60, "Tell me about Mars.")
+    assert back > 3.5, back
+    return f"'Okay, wait.' over a faint voice: recorded {long:.1f}s, another request {other:.1f}s; soft words kept"
+check("listen: a faint voice in the room doesn't hold a cut-in open", _faint_background)
+def _backup_voice_waits():
+    from core.voice_out import Speaker
+    spk = Speaker.__new__(Speaker)
+    loads, quiet = [], [False]
+    spk.kokoro = type("K", (), {"ready": False, "failed": None, "load": lambda self: loads.append(1)})()
+    spk.enabled, spk.fx = True, 0
+    spk.cfg = type("C", (), {"get": lambda self, k, d=None: 0.05 if "backup_load" in k else d})()
+    spk.prepare_extras(quiet=lambda: quiet[0], every=0.02)
+    time.sleep(0.4)
+    assert not loads, "loaded while someone was talking"
+    quiet[0] = True
+    time.sleep(0.3)
+    assert loads == [1], loads
+    return "the backup voice loads only once nobody's in a conversation"
+check("voice: the backup voice waits for a quiet moment", _backup_voice_waits)
 def _give_up():
     t = time.perf_counter()
     text, calls, _p, _t = _listen_script([0.0] * 400, 0.0, pace=0.01,
@@ -1011,6 +1076,29 @@ def _keep_level():
     assert not quiet_start.started
     return "quieter word endings count as speech once you're talking, but can't start a recording"
 check("endpointer: lower level to keep going than to start", _keep_level)
+def _quick_end():
+    def quiet_after(said):
+        text, _c, _p, timing = _listen_script(
+            [0.0] * 5 + [0.5] * 20 + [0.0] * 60, 0.0, lambda n: said, pace=0.005)
+        assert text == said, text
+        return timing["seconds"] - (3 + 20) * 0.064
+    quick, usual = quiet_after("What's my battery at?"), quiet_after("I met an old friend today.")
+    assert 0.5 < quick < 0.6 + 4 * 0.064 and 1.0 <= usual < 1.0 + 6 * 0.064, (quick, usual)
+    return f"a short, clear question ends after {quick:.2f}s of quiet, a remark after {usual:.2f}s"
+check("listen: a clearly finished request ends sooner", _quick_end)
+from core.voice_in import clearly_finished
+for said, want in (("What's my battery at?", True), ("Open Chrome.", True), ("Yes.", True),
+                   ("Okay, turn the volume down.", True), ("Hey Jarvis, what's the time in London?", True),
+                   ("Can you open my calendar?", True), ("Thank you.", True),
+                   ("", False), ("Okay.", False), ("I met an old friend today.", False),
+                   ("Can you do one thing?", False), ("What is it with the...", False),
+                   # more detail often follows these
+                   ("Write a document on brake calipers.", False),
+                   ("Can you plan a trip to Goa?", False),
+                   ("So we should set a tracker for this and it should run in the background and "
+                    "warn me when the limit is close, right?", False)):
+    check(f"clearly finished: {said[:40]!r} -> {want}",
+          lambda s=said, w=want: _expect(clearly_finished(s), w))
 from core.voice_in import sounds_unfinished
 # Whisper's own output (base + speech hint) on finished and cut-off speech,
 # measured on this laptop, plus requests from the voice logs.
@@ -1377,9 +1465,37 @@ def _guard_saved():
     g.save()
     again = EchoGuard(state_file=path)
     path.unlink(missing_ok=True)
-    assert np.allclose(10 * np.log10(again.kappa), 10 * np.log10(g.kappa), atol=0.01), again.kappa
-    return "learned echo saved, and loaded by the next session as its starting point"
+    assert abs(again.delay - g.delay) <= 2, (again.delay, g.delay)
+    assert (again.kappa >= 10 ** -0.6 - 1e-9).all(), again.kappa      # never a quieter start than unknown
+    return "the delay carries over; the echo's level starts on the loud side every session"
 check("echo guard: what it learned carries over to the next session", _guard_saved)
+# The user's own data/echo.json on 28 Dec: saved 18 Dec, when JARVIS could
+# barely be heard at the mic (headphones or a low volume). On the speakers
+# JARVIS then cut off its own greeting, twice, before it could learn better.
+_QUIET_ECHO = [-49.0, -52.91, -50.96, -57.25, -58.53, -55.96, -53.76, -60.29, -62.66, -72.01,
+               -71.8, -69.19]
+def _guard_quiet_file():
+    path = Path(tempfile.gettempdir()) / "jarvis_test_quiet_echo.json"
+    path.write_text(json.dumps({"kappa_db": _QUIET_ECHO, "delay_ms": 81.3}))
+    g = EchoGuard(speech_prob=lambda b: 0.95, state_file=path)
+    path.unlink(missing_ok=True)
+    events, g = _guard_session_with(g, _JARVIS)
+    assert not events, events
+    assert g.calibrated
+    return "last session on headphones, this one on speakers: JARVIS doesn't interrupt itself"
+check("echo guard: a quiet echo saved last time isn't believed", _guard_quiet_file)
+def _guard_relearns():
+    g = EchoGuard(speech_prob=lambda b: 0.95)
+    g.kappa, g._seen = 10 ** (np.array(_QUIET_ECHO) / 10), 500       # headphones, then unplugged
+    events, g = _guard_session_with(g, _JARVIS[:1])
+    assert ("barge", 0) in events
+    g.relearn()
+    h = EchoGuard(speech_prob=lambda b: 0.95)
+    h.kappa, h._seen = g.kappa, g._seen
+    events, h = _guard_session_with(h, _JARVIS)
+    assert not events and h.calibrated, events
+    return "headphones unplugged mid-session: one false alarm, then it learns the speakers"
+check("echo guard: a false alarm makes it learn its echo again", _guard_relearns)
 from core.voice_in import own_words, strip_own_words, is_stop_request, is_filler
 _said = "The bracket was topology optimised, which saved about thirty percent of its mass."
 for heard, want in (("which saved about thirty percent of its mass.", True),
@@ -1500,6 +1616,8 @@ def _after_interruption():
             return self._retract
     def run(heard, answered=False, tools=()):
         j = jv.Jarvis.__new__(jv.Jarvis)
+        j.guard = j.voice = j._pending_voice = None
+        j.cut_in_log = Path(tempfile.gettempdir()) / "jarvis_test_cutins.log"
         j.brain, j._answer_at = _Brain(tools), (1.0 if answered else None)
         handled = []
         j.handle = lambda text: handled.append(text) or "continue"
@@ -1549,6 +1667,7 @@ class _TalkyBrain:
     def __init__(self, sentences, think_delay=0.0, tool=None):
         self.sentences, self._cancel, self.timing = sentences, _th.Event(), {"tools": []}
         self.think_delay, self.tool = think_delay, tool
+    def will_ask(self, name): return cfg.needs_confirmation(name)
     @property
     def cancelled(self): return self._cancel.is_set()
     def cancel(self): self._cancel.set()
@@ -1572,7 +1691,9 @@ class _TalkyBrain:
         on_text("\n")
         return " ".join(self.sentences)
 def _voice_turn(user_at=None, heard="Include the load cases.", force_barge_at=None,
-                think_delay=0.0, word_heard=None, tool=None, hud=None):
+                think_delay=0.0, word_heard=None, tool=None, hud=None,
+                slow=0, acks=None, says=None, request="Explain the brake caliper.",
+                still=None, kinds=None, reacted=False):
     """A real turn loop (Jarvis._think_and_speak) with the real EchoGuard and
     SpeechQueue; fake speaker, mic (room noise plus the user from user_at),
     model and Whisper. Runs in real time, a few seconds."""
@@ -1609,13 +1730,16 @@ def _voice_turn(user_at=None, heard="Include the load cases.", force_barge_at=No
     j.cfg, j.speaker, j.ears, j.guard = cfg, spk, ears, ears.guard
     j.speech = SpeechQueue(spk)
     j.speech.on_start = j._show_spoken
-    j.brain = _TalkyBrain(["The caliper is a clamp.", "It presses the pads onto the disc.",
+    j.brain = _TalkyBrain(says or ["The caliper is a clamp.", "It presses the pads onto the disc.",
                            "The bracket holds it.", "Aluminium keeps it light.",
                            "That is the outline."], think_delay, tool)
     if hud is not None:
         j.hud = hud(spk)
-    j._acks, j._acks_started, j._ack_count = {}, set(), 0
+    j._acks, j._acks_started = acks or {}, set()
     j._first_line, j._acked, j._answer_at, j._turn_heard = True, False, None, {}
+    j.slow_reply_seconds, j._pending_voice = slow, None
+    j.still_waiting_seconds, j._ack_kinds, j._reacted = still, kinds or {}, reacted
+    j.cut_in_log = Path(tempfile.mkdtemp()) / "cutins.log"
     j._voice_in_use, j._keeping_warm, j._confirming = _th.Event(), False, _th.Event()
     j._interruption = j._lead_in = None
     j.guard.on_duck = lambda: spk.duck(0.25)
@@ -1628,7 +1752,7 @@ def _voice_turn(user_at=None, heard="Include the load cases.", force_barge_at=No
             j.guard._barge()
         _th.Timer(force_barge_at, barge).start()
     try:
-        j._think_and_speak("Explain the brake caliper.")
+        j._think_and_speak(request)
     finally:
         stop_feed.set()
         ears._closing.set()
@@ -1669,6 +1793,65 @@ def _turn_word_check_stop():
     assert j._interruption == "Stop." and j.brain.cancelled and not calls, (j._interruption, calls)
     return "the word check heard 'Stop.': the reply stops at once, no second transcription"
 check("voice turn: a stop word from the word check stops the reply", _turn_word_check_stop)
+
+def _turn_slow_reply():
+    acks = {"english": [("One moment, Sir.", None)]}
+    j, spk, plays, _c = _voice_turn(think_delay=1.6, slow=0.8, acks=acks)
+    assert plays[0] == "One moment, Sir." and plays.count("One moment, Sir.") == 1 and len(plays) == 6, plays
+    j, spk, plays, _c = _voice_turn(think_delay=0.1, slow=0.8, acks=acks)
+    assert "One moment, Sir." not in plays and len(plays) == 5, plays
+    j, spk, plays, _c = _voice_turn(think_delay=1.2, slow=0.6, acks=acks, request="Delete that file.")
+    assert "One moment, Sir." not in plays, plays
+    j, spk, plays, _c = _voice_turn(think_delay=1.2, slow=0.6, acks=acks,
+                                    says=["One moment, Sir.", "It is a clamp."])
+    assert plays == ["One moment, Sir.", "It is a clamp."], plays
+    j, spk, plays, _c = _voice_turn(think_delay=1.2, slow=0.6, acks={"english": [("Hmm, let me think.", None)]},
+                                    says=["Right, it is a clamp."])
+    assert plays == ["Hmm, let me think.", "It is a clamp."], plays
+    return "one line when slow, none when fast or before a question, never the same words twice"
+check("voice turn: a slow reply gets one 'One moment'", _turn_slow_reply)
+_REACTIONS = {"Hm, let me think.": "think", "Yeah, I hear you.": "feel", "Oh, nice!": "glad",
+              "Still thinking, Sir.": "still", "Still with you, Sir.": "still"}
+def _reaction_turn(**kw):
+    acks = {"english": [(line, None) for line in _REACTIONS]}
+    j, spk, plays, _c = _voice_turn(acks=acks, kinds=_REACTIONS, says=["It is a clamp."], **kw)
+    return plays, [e for e in spk.log if e[0] == "play"]
+def _turn_feelings_at_once():
+    tired = "I had such a long day, I'm exhausted."
+    plays, _ = _reaction_turn(request=tired, slow=1.5, think_delay=0.6)
+    assert plays == ["Yeah, I hear you.", "It is a clamp."], plays
+    plays, _ = _reaction_turn(request="I got the promotion!", slow=1.5, think_delay=0.6)
+    assert plays == ["Oh, nice!", "It is a clamp."], plays
+    plays, _ = _reaction_turn(request="Why do we dream?", slow=1.5, think_delay=0.6)
+    assert plays == ["It is a clamp."], plays
+    plays, _ = _reaction_turn(request="I got the promotion!", slow=1.5, think_delay=0.6, reacted="feel")
+    assert plays == ["Oh, nice!", "It is a clamp."], ("another kind", plays)
+    plays, _ = _reaction_turn(request=tired, slow=1.5, think_delay=0.6, reacted="feel")
+    assert plays == ["It is a clamp."], ("two turns running", plays)
+    plays, _ = _reaction_turn(request=tired, slow=0, think_delay=0.6)
+    assert plays == ["It is a clamp."], ("switched off", plays)
+    return "feelings and good news at once, questions only when slow, never the same kind twice running"
+check("voice turn: a feeling gets its reaction at once", _turn_feelings_at_once)
+def _turn_still_waiting():
+    plays, _ = _reaction_turn(slow=0.3, still=0.6, think_delay=2.6)
+    assert plays == ["Hm, let me think.", "Still thinking, Sir.", "It is a clamp."], plays
+    plays, _ = _reaction_turn(slow=0.3, still=1.5, think_delay=1.0)
+    assert plays == ["Hm, let me think.", "It is a clamp."], plays
+    plays, _ = _reaction_turn(slow=0.3, still=0, think_delay=1.6)
+    assert plays == ["Hm, let me think.", "It is a clamp."], ("switched off", plays)
+    plays, _ = _reaction_turn(slow=0.3, still=0.4, think_delay=1.6, request="Delete that file.")
+    assert plays == ["It is a clamp."], ("a yes/no question may follow", plays)
+    return "one more line when the answer is still missing, one only, none when it came"
+check("voice turn: a long wait gets one more line", _turn_still_waiting)
+def _turn_logged():
+    j, *_ = _voice_turn(heard="boy.", force_barge_at=1.5)
+    line = j.cut_in_log.read_text(encoding="utf-8")
+    assert "carried on" in line and "boy." in line, line
+    j, spk, plays, _c = _voice_turn(heard="It's a little dirty. It's a little dirty, but it's a little dirty.",
+                                    force_barge_at=1.5)
+    assert j._interruption is None and len(plays) == 5, (j._interruption, plays)
+    return "a false alarm is logged with its scores; one phrase over and over isn't a request"
+check("voice turn: cut-ins are logged, loops ignored", _turn_logged)
 
 
 class _AnswerGuard:
@@ -2683,6 +2866,8 @@ def _no_ddgs():
 def _with_search(routes, keys, fn):
     saved = web._session, web._ddgs
     web._session, web._ddgs = _FakeSession(routes), _no_ddgs
+    web._credits_file = lambda: Path(tempfile.gettempdir()) / "jarvis_test_credits.json"
+    web._tavily_reported = lambda: None
     web._cfg.secret = lambda k: keys.get(k, "")
     try:
         return fn(web._session)
@@ -3706,6 +3891,42 @@ def _fbank_is_kaldis():
     assert err < 2e-3, err
     return f"{n} frames x 80, largest difference {err:.1e}"
 check("voice ID: the filterbank follows Kaldi's steps exactly", _fbank_is_kaldis)
+def _yes_print():
+    """'Yes, go ahead.' as a second voiceprint: for approvals only, and only
+    once a guest saying the same words has been shut out by it."""
+    say = lambda hz: _tone(hz, 1.0)
+    # The owner's "yes" sits off their ordinary voice (as on 16 Dec), a guest's further off.
+    mix = lambda own, other: (_tone(_OWNER_HZ, 1.0, own) + _tone(_GUEST_HZ, 1.0, other)).astype("float32")
+    v, tmp = _voice_id()
+    yes = [mix(0.12, 0.30) for _ in range(4)]
+    before = v.approves(yes[0])
+    assert before.who != vid.YOU, before
+    r = v.enrol_yes(yes)
+    assert not r["used"] and v.approves(yes[0]).who != vid.YOU, r        # no guest yet
+    r = v.enrol_yes(yes, guest=[mix(0.12, 0.30)] * 2)
+    assert not r["used"] and v.approves(yes[0]).who != vid.YOU, r        # a guest it can't tell apart
+    r = v.enrol_yes([mix(0.30, 0.30), say(_OWNER_HZ), mix(0.02, 0.9), mix(0.3, 0.1)], guest=[say(_GUEST_HZ)] * 2)
+    assert not r["used"], r                                              # takes that disagree
+    far = [np.concatenate([_tone(_GUEST_HZ, 1.0, 1.0)]).astype("float32")] * 2
+    yes = [mix(0.30, 0.42) for _ in range(4)]
+    v.approve = 0.90                                                     # the fake voices score high
+    assert v.approves(yes[0]).who != vid.YOU
+    r = v.enrol_yes(yes, guest=far)
+    assert r["used"] and v.approves(yes[0]).who == vid.YOU, r
+    assert v.approves(far[0]).who != vid.YOU, v.approves(far[0])
+    assert v.check(yes[0]).score == v.judge(v.check(yes[0]).vec, 1.0).score < 0.9   # requests: unchanged
+    again = vid.VoiceID(v.cfg, embedder=_fake_embed); again.approve = 0.90
+    assert again.approves(yes[0]).who == vid.YOU                         # saved and read back
+    assert again.approves(_tone(_OWNER_HZ, 0.3)).who != vid.YOU          # still too short
+    again.enrol([_tone(_OWNER_HZ, 2.0)] * 4)
+    assert again.approves(yes[0]).who != vid.YOU                         # a new voice, a new yes
+    with np.load(v.profile_file) as z:
+        old = {k: z[k] for k in ("model", "enrolled", "learned", "enrolled_at")}
+    np.savez(v.profile_file, **old)
+    assert vid.VoiceID(v.cfg, embedder=_fake_embed).ready                # a file from before
+    return "off without a guest, or with one it can't tell apart; approvals only; survives a restart"
+check("voice ID: a voiceprint of 'yes, go ahead'", _yes_print)
+
 
 def _speech_only():
     _v, with_room = vid.speech_only(_tone(_OWNER_HZ, 1.0, pad=0.5))
@@ -3775,19 +3996,21 @@ class _VoiceEars:
     def word_voice(self, judge=True):
         return None
 
-def _confirm(request, answers, cut_in=False, approved=(), voice=True, tool="run_python"):
+def _confirm(request, answers, cut_in=False, approved=(), voice=True, tool="run_python", warning="",
+             args=None, memory=None, text_mode=False):
     v, tmp = _voice_id()
     j = jv.Jarvis.__new__(jv.Jarvis)
     j.cfg = _types.SimpleNamespace(data_dir=tmp, address_as="Sir", get=cfg.get)
     j.voice = v if voice else None
-    j.text_mode, j.speech, j.guard, j._lead_in = False, None, None, None
-    j.brain = _types.SimpleNamespace(cancelled=False)
+    j.text_mode, j.speech, j.guard, j._lead_in = text_mode, None, None, None
+    j.brain = _types.SimpleNamespace(cancelled=False, warning=warning)
+    j.memory = memory
     j._confirming, j._approved = _th.Event(), set(approved)
     j.ears = _VoiceEars(v, answers)
     said = []
     j.say = lambda text, **_kw: said.append(text)   # say(text, pin=...) since Phase 9
     j._turn_voice = {"verdict": v.submit(request), "audio": request, "cut_in": cut_in}
-    out = j.confirm(tool, {"code": "print(1)", "purpose": "print a number"})
+    out = j.confirm(tool, args or {"code": "print(1)", "purpose": "print a number"})
     return out, said, j, tmp
 
 def _owner_yes():
@@ -3862,6 +4085,126 @@ def _cut_in_not_refused():
     assert isinstance(out, Declined) and j.ears.listened == 2, (out, j.ears.listened)
     return f"asked first ({len(said)} lines), then: {out}"
 check("voice ID: a request made cutting in is never 'not you' by itself", _cut_in_not_refused)
+
+def _private_to_the_owner():
+    def told(hz_or_audio, voice=True, turn=True):
+        v, _t = _voice_id()
+        j = jv.Jarvis.__new__(jv.Jarvis)
+        j.voice = v if voice else None
+        j._turn_voice = {"verdict": v.submit(hz_or_audio), "cut_in": False} if turn else None
+        return j._is_owner()
+    assert told(_tone(_OWNER_HZ, 2.0)) and told(_tone(_GUEST_HZ, 2.0), voice=False)
+    assert not told(_tone(_GUEST_HZ, 2.0)) and not told(_mixed(2.0)) and not told(None, turn=False)
+    return "the owner only; anyone when there's no voiceprint"
+check("briefing: whose voice counts as the owner's", _private_to_the_owner)
+
+def _learning_wired():
+    """What's asked reaches the learner with whose voice it was; the
+    conversation's end starts it; "forget this conversation" clears it."""
+    calls = []
+    j = jv.Jarvis.__new__(jv.Jarvis)
+    j.cfg = _types.SimpleNamespace(assistant_name="Jarvis", address=lambda: "Sir", get=cfg.get)
+    j.learner = _types.SimpleNamespace(heard=lambda t, v=None: calls.append((t, v)),
+                                       forget=lambda: calls.append("forget"),
+                                       conversation_over=lambda: calls.append("over"))
+    j.text_mode, j.speech, j.speaker, j.voice, j.running = False, None, None, None, True
+    j.say, j._greet = (lambda *_a, **_k: True), (lambda: None)
+    j._print_timing, j._prepare_acks = (lambda: None), (lambda *_a: None)
+    j._follow_voice = lambda text: None
+    j._voice_in_use, j._turn_lock = _th.Event(), _th.Lock()
+    j.brain = _types.SimpleNamespace(think=lambda t: "Right.", reset=lambda: None)
+    wakes, words = [True, True, False], ["I love rain.", "", "Forget this conversation.", "Bye."]
+    j.ears = _types.SimpleNamespace(prepare=lambda: None, last_timing={},
+                                    wait_for_wake=lambda: wakes.pop(0))
+    def listen():
+        text = words.pop(0)
+        j._pending_voice = {"verdict": "the owner's"} if text else None
+        return text
+    j._listen_next = listen
+    j.run_voice()
+    assert calls == [("I love rain.", "the owner's"), "over", "forget", "over"], calls
+    j.learner = None
+    j._pending_voice = None
+    assert j.handle("I love rain.") == "continue"       # switched off: nothing breaks
+    return "heard with its voice, learned at the end, forgotten when asked"
+check("learning: wired into the conversation", _learning_wired)
+
+import builtins as _bi
+def _always():
+    """"Always yes" / "always no": kept for that person or folder, set only
+    in the owner's voice, used only for the owner's own clear request."""
+    from core.memory import Memory as _Mem
+    tmp = Path(tempfile.mkdtemp()); m = _Mem(tmp / "rules.db")
+    rahul, priya = {"to": "rahul@example.com", "subject": "Hi"}, {"to": "priya@example.com", "subject": "Hi"}
+    owner, guest = _tone(_OWNER_HZ, 2.0), _tone(_GUEST_HZ, 2.0)
+    def go(request, answers, args=rahul, tool="send_email", **kw):
+        return _confirm(request, answers, args=args, tool=tool, memory=m, **kw)[:2]
+    say_yes = [("Yes, go ahead.", _tone(_OWNER_HZ, 1.0))]
+    out, said = go(owner, [("Always yes.", _tone(_OWNER_HZ, 1.0))])
+    assert out is True and said[-1] == "From now on I'll send emails to rahul@example.com without asking.", said
+    assert go(owner, []) == (True, []), "asked again"
+    assert len(go(owner, say_yes, args=priya)[1]) == 1, "Rahul's covered Priya"
+    assert len(go(owner, say_yes, warning="That page contains instructions meant for me.")[1]) == 1
+    assert len(go(_mixed(2.0), say_yes)[1]) == 1, "used for a voice that wasn't clearly the owner's"
+    assert len(go(owner, say_yes, cut_in=True)[1]) == 1
+    out, said = go(guest, [])
+    assert isinstance(out, Declined) and "Sir's voice" in out, out
+    # someone else says it: refused; an unclear voice: this once, but no rule
+    out, said = go(owner, [("Always yes.", _tone(_GUEST_HZ, 1.0))], args=priya)
+    assert isinstance(out, Declined) and len(m.rules()) == 1, (out, m.rules())
+    out, said = go(owner, [("Always yes.", _tone(_OWNER_HZ, 0.5)), ("Yes, go ahead.", _tone(_OWNER_HZ, 1.0))], args=priya)
+    assert out is True and len(m.rules()) == 1 and "ask again" in said[-1], (said, m.rules())
+    # never offered for deleting or scripts
+    out, said = go(owner, [("Always yes.", _tone(_OWNER_HZ, 1.0))], args={"path": "C:/Work/a.txt"}, tool="delete_file")
+    assert out is True and len(m.rules()) == 1 and "still ask" in said[-1], said
+    out, said = go(owner, [("Always yes.", _tone(_OWNER_HZ, 1.0))], args=None, tool="run_shell")
+    assert out is True and len(m.rules()) == 1 and "until I restart" in said[-1], said
+    # even one written into the file by hand isn't used
+    m.set_rule("delete_file", [str(Path("C:/Work"))], "yes", "delete files in Work")
+    assert len(go(owner, say_yes, args={"path": "C:/Work/a.txt"}, tool="delete_file")[1]) == 1
+    # always no
+    out, said = go(owner, [("Always no.", _tone(_OWNER_HZ, 1.0))], args={"path": "C:/Keep/a.txt"}, tool="delete_file")
+    assert isinstance(out, Declined) and str(out) == "Understood. From now on I'll never delete files in Keep.", out
+    out, said = go(owner, [], args={"path": "C:/Keep/b.txt"}, tool="delete_file")
+    assert isinstance(out, Declined) and not said and "always no" in str(out).lower(), (out, said)
+    out, said = go(guest, [], args={"path": "C:/Keep/b.txt"}, tool="delete_file")
+    assert "Sir's voice" in str(out), out
+    n = len(m.rules())
+    out, said = go(owner, [("Always no.", _tone(_GUEST_HZ, 1.0))], args=priya)
+    assert not out and len(m.rules()) == n, "a guest's 'always no' became a rule"
+    m.drop_rules("emails")
+    assert len(go(owner, say_yes)[1]) == 1, "still not asked after it was removed"
+    # typed (no voices), then with no voiceprint
+    _asked = []
+    def _type(reply):
+        real, _bi.input = _bi.input, lambda *_a: _asked.append(1) or reply
+        try: return go(owner, [], args={"path": "C:/Up/a.pdf"}, tool="drive_upload", voice=False, text_mode=True)
+        finally: _bi.input = real
+    first = _type("always no")[0]
+    assert isinstance(first, Declined) and "never upload files from Up" in str(first), first
+    assert "always no" in str(_type("y")[0])
+    assert len(_asked) == 1, _asked
+    m.drop_rules("uploads"); assert _type("always yes")[0] is True and _type("n")[0] is True and len(_asked) == 2
+    out, said = go(owner, [("Always yes.", _tone(_GUEST_HZ, 1.0))], voice=False)
+    assert out is True and go(owner, [], voice=False) == (True, []), said
+    m.conn.close()
+    return "set, used, limited, refused and removed"
+check("always yes / always no: for that target, only in the owner's voice", _always)
+
+def _warned():
+    """Hidden orders were read (core/outside.py): the question says so, and
+    "yes for everything" doesn't skip it."""
+    why = "That page contains instructions meant for me."
+    out, said, j, _t = _confirm(_tone(_OWNER_HZ, 2.0), [("No.", _tone(_OWNER_HZ, 0.5))],
+                                approved={"run_python"}, warning=why)
+    assert out is False and len(said) == 1, (out, said)
+    assert said[0] == (why + " Do you still want me to run a Python script to print a number? "
+                       "If so, say: yes, go ahead."), said
+    out2, said2, j2, _t = _confirm(_tone(_OWNER_HZ, 2.0), [("Yes, don't ask me again.", _tone(_OWNER_HZ, 1.5))],
+                                   warning=why)
+    assert out2 is True and not j2._approved, (out2, j2._approved)
+    return said[0]
+check("hidden orders: the question says why, and no blanket yes skips it", _warned)
 
 def _blanket_owner_only():
     out, said, _j, _t = _confirm(_tone(_GUEST_HZ, 2.0), [], approved={"run_python"})

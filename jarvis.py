@@ -45,9 +45,11 @@ except Exception:                       # not installed, or Python < 3.10
 from core.brain import Brain          # noqa: E402
 from core.config import Config        # noqa: E402
 from core import greeting             # noqa: E402
-from core.consent import Declined, describe_action, parse_yes_no, wants_no_more_questions  # noqa: E402
+from core.consent import (ALWAYS_YES_OK, Declined, always_answer, describe_action,  # noqa: E402
+                          parse_yes_no, standing_rule, wants_no_more_questions)
 from core.hud import Hud              # noqa: E402
 from core.speech_stream import SentenceSplitter  # noqa: E402
+from core.speech_stream import spoken as spoken_text
 from core.memory import Memory        # noqa: E402
 from skills.registry import Registry  # noqa: E402
 
@@ -107,24 +109,12 @@ SIGN_OFFS = {"bye", "bye bye", "that's all", "thats all", "that is all", "that's
              "thats all for now", "stop listening", "go to sleep"}
 _AROUND_SIGN_OFF = {"ok", "okay", "so", "alright", "well", "then", "thanks"}
 
-# Said the instant a reply has to wait for a tool (the tool, then another
-# model call: seconds of silence otherwise). Rendered ahead of time, so they
-# play with no delay: English at start-up, Hindi or Marathi in the background
-# the first time replies are in it (an English "One moment" before a Hindi
-# answer is the language mixing users notice). voice.acknowledge_tools:
-# false turns them off. {addr} is user.address_as ("Sir"), {alt} the form
-# used now and then (user.address_sometimes, "Boss"); some say neither, as a
-# person would. Played in a shuffled order, so no line comes round twice
-# before the others have.
-ACKS = {
-    "english": ("One moment, {addr}.", "On it, {alt}.", "Just a second, {addr}.",
-                "Right away, {addr}.", "Working on it.", "Bear with me, {addr}.",
-                "Give me a moment.", "Leave it with me, {alt}."),
-    "hindi": ("एक पल, {addr}।", "अभी करता हूँ, {alt}।", "बस एक सेकंड, {addr}।",
-              "जी, {addr}, देखता हूँ।"),
-    "marathi": ("एक क्षण, {addr}.", "लगेच करतो, {alt}.", "एक सेकंद, {addr}.",
-                "हो, {addr}, बघतो."),
-}
+_CUT_IN_LOG = threading.Lock()
+
+# Requests that may lead to a yes/no question (safety.confirm_before): no
+# "One moment" on its own just before "Shall I go ahead?".
+_MAY_ASK = re.compile(r"\b(?:delet\w*|remov\w*|eras\w*|cancel\w*|send\w*|upload\w*|run|"
+                      r"script|python|command|install\w*)\b", re.I)
 
 
 def _plain(text: str) -> str:
@@ -175,6 +165,7 @@ class Jarvis:
     _pending_voice = None           # who said what was just heard (Ears.take_voice)
     _turn_voice = None              # ... for the turn in progress (handle())
     _answer_voice = None            # ... for the last answer to a confirmation
+    learner = None                  # core.learn.Learner: facts about the owner, picked up quietly
 
     def __init__(self, text_mode: bool = False):
         self.cfg = Config()
@@ -190,9 +181,9 @@ class Jarvis:
         self.speaker = None
         self.ears = None
         self.speech = None      # SpeechQueue: streamed replies, sentence by sentence
-        self._acks: dict[str, list[tuple[str, Path]]] = {}   # language -> (text, file), ACKS
+        self._acks: dict[str, list[tuple[str, Path]]] = {}   # language -> (text, file)
         self._acks_started: set[str] = set()
-        self._ack_count = 0
+        self._ack_kinds: dict[str, str] = {}    # text -> kind (core/reactions.py)
         self._first_line = True     # next spoken sentence starts a new "Jarvis:" line
         self._acked = False         # this turn opened with an acknowledgement
         self._answer_at = None      # when this turn's real answer started playing
@@ -267,6 +258,11 @@ class Jarvis:
                                                 int(self.cfg.get("cache.voice_clips", 500)))
         self.brain = Brain(self.cfg, self.registry, self.memory,
                            confirm_fn=self.confirm, cache=self.cache)
+        self.registry.is_owner = self._is_owner
+        if self.cfg.get("learning.enabled", True):
+            from core.learn import Learner
+
+            self.learner = Learner(self.cfg, self.memory, has_voiceprint=self.voice is not None)
         if self.speaker:
             # Devanagari is read in the voice of the language replies are in.
             self.speaker.language_source = lambda: self.brain.language
@@ -282,37 +278,45 @@ class Jarvis:
         self._greeted = threading.Event()
 
     # ------------------------------------------------------------------
-    def say(self, text: str, pin: bool = False) -> None:
+    def say(self, text: str, pin: bool = False) -> bool:
         """`pin`: a fixed line written in code, kept by the voice cache the
-        first time it's said (Phase 9)."""
+        first time it's said (Phase 9). False if the user started talking
+        before any of it could be heard."""
+        text = spoken_text(text)
         print(f"\n  {self.cfg.assistant_name}: {text}\n")
         self.hud.subtitle(text)
         self._first_line = True         # streamed lines after this get their own label
         self._voice_in_use.set()        # real speech now: stop keeping the voice warm
         if not self.speaker:
-            return
+            return True
         if self.speech:
             self.speech.wait_idle()     # never talk over a streamed reply
         if self.text_mode or not self.ears:
             self.speaker.say(text, pin=True) if pin else self.speaker.say(text)
-            return
-        self._speak_interruptibly(text, pin=True) if pin else self._speak_interruptibly(text)
+            return True
+        self._last_said = text
+        return (self._speak_interruptibly(text, pin=True) if pin
+                else self._speak_interruptibly(text))
 
-    def _speak_interruptibly(self, text: str, pin: bool = False) -> None:
+    def _speak_interruptibly(self, text: str, pin: bool = False) -> bool:
         """Speak, but stop the instant the user tries to interrupt: a key in
         push mode, or their voice (the echo guard tells it from JARVIS's
         own). What they said over it goes to the next listen()."""
         self._forget_earlier_keys()
         guard = self._arm_guard()
+        sounding = getattr(self.speaker, "is_speaking", None)
+        sounded = False
         thread = threading.Thread(target=self.speaker.say, args=(text,),
                                   kwargs={"pin": True} if pin else {}, daemon=True)
         thread.start()
         try:
             while thread.is_alive():
+                sounded = sounded or sounding is None or sounding.is_set()
                 if guard is not None and guard.barged.is_set():
                     self._wait_for_echo_tail()
                     audio, since = guard.capture()
                     self._lead_in = (audio, since, time.perf_counter(), guard.heard)
+                    self._log_cut_in("over a fixed line", guard.heard or "", voice=False)
                 elif not self._interrupt_requested():
                     time.sleep(0.05)
                     continue
@@ -321,7 +325,8 @@ class Jarvis:
                 if self.speech:
                     self.speech.stop()        # releases the pause the guard put on
                 thread.join(timeout=1.0)
-                return
+                return sounded
+            return True
         finally:
             if guard is not None:
                 guard.disarm()
@@ -360,7 +365,17 @@ class Jarvis:
             return lead["heard"]
         text = self.ears.listen(**lead) or ""
         self._pending_voice = self._voice_of()
+        if lead:
+            from core.voice_in import own_words
+
+            if not text or own_words(text, self._last_said):
+                # Nobody was there: its own voice, louder than it expects.
+                if hasattr(self.guard, "relearn"):
+                    self.guard.relearn()
+                return ""
         return text
+
+    _last_said = ""         # the last fixed line, to know its own words by
 
     def _voice_of(self, word: bool = False, judge: bool = True) -> dict | None:
         """Who said what was just heard (Phase 8): from listen(), or from
@@ -410,16 +425,30 @@ class Jarvis:
         request that was itself clearly the owner's (_blanket_covers)."""
         action = describe_action(tool_name, args)
         request = self._request_verdict()      # None without voice ID
-        if tool_name in self._approved and self._blanket_covers(request):
+        # Hidden orders were read (core/outside.py): always ask, and say why.
+        warning = getattr(self.brain, "warning", "")
+        standing = self._standing_answer(tool_name, args)
+        if standing == "no" and not (request is not None and request.who == "not_you"):
+            print(f"  [confirm] {action}: always no")
+            return Declined(f"You've told me always no to that, so I won't {action}.")
+        if standing == "yes" and not warning and self._blanket_covers(request):
+            print(f"  [confirm] {action}: always yes")
+            return True
+        if tool_name in self._approved and not warning and self._blanket_covers(request):
             print(f"  [confirm] {action}: approved for this session")
             return True
         if self.text_mode or not self.ears:
+            if warning:
+                print(f"\n  [careful] {warning}")
             print(f"\n  [confirm] {action}\n            {json.dumps(args)[:200]}")
             reply = input("  Proceed? (y/n): ")
             answer = bool(parse_yes_no(reply))
+            if warning:
+                return answer
             if answer:
-                self._maybe_stop_asking(tool_name, reply)
-            return answer
+                self._maybe_stop_asking(tool_name, reply, args)
+                return True
+            return self._always_no(tool_name, args, reply)
         if self.speech:
             self.speech.wait_idle()     # let the streamed sentences finish first
         if self.brain.cancelled:        # the user cut in meanwhile: nothing to ask
@@ -437,7 +466,8 @@ class Jarvis:
         try:
             # With a voiceprint, ask for an answer long enough to tell who
             # gave it: a lone "Yes." never approves by itself (_owner_approves).
-            ask = f"That will {action}. Shall I go ahead?" + (
+            ask = (f"{warning} Do you still want me to {action}?" if warning
+                   else f"That will {action}. Shall I go ahead?") + (
                 " If so, say: yes, go ahead." if self.voice is not None else "")
             for attempt in range(2):
                 self._answer_since = time.time()     # word checks over the question count too
@@ -452,10 +482,13 @@ class Jarvis:
                 answer = parse_yes_no(reply)
                 self._log_answer(action, reply, answer)
                 if answer is not None:
+                    heard = self._answer_voice      # _owner_approves may hear another
                     if answer:
                         answer = self._owner_approves(action)
-                    if answer:
-                        self._maybe_stop_asking(tool_name, reply)
+                        if answer and not warning:
+                            self._maybe_stop_asking(tool_name, reply, args, heard)
+                    elif not warning:
+                        return self._always_no(tool_name, args, reply, heard)
                     return answer
             self.say("I didn't catch a yes, so I'll leave it.", pin=True)
             return False
@@ -509,6 +542,14 @@ class Jarvis:
                 print(f"  [voice id] {e}")
 
         turn["verdict"].add_done_callback(judged)
+
+    def _is_owner(self) -> bool:
+        """Whether this turn is clearly in the owner's voice (anyone's, with
+        no voiceprint): what's private is told to nobody else."""
+        if self.voice is None:
+            return True
+        verdict = self._request_verdict()
+        return verdict is not None and verdict.who == "you"
 
     def _blanket_covers(self, request) -> bool:
         """Whether "yes for everything" skips the question for this request.
@@ -646,7 +687,47 @@ class Jarvis:
             for _t, text, sure, ok in checks) or "none"))
         return "; ".join(parts)
 
-    def _maybe_stop_asking(self, tool_name: str, reply: str) -> None:
+    # -- "Always yes", "always no" (core/consent.py, Memory's rules) ------
+    def _standing_answer(self, tool_name: str, args: dict) -> str | None:
+        memory = getattr(self, "memory", None)
+        found = standing_rule(tool_name, args, "no")
+        if memory is None or found is None:
+            return None
+        answer = memory.rule_for(tool_name, found[0])
+        return None if answer == "yes" and tool_name not in ALWAYS_YES_OK else answer
+
+    def _owner_said(self, heard) -> bool:
+        """Whether this one answer is the owner's on its own: a standing
+        answer outlives the session, so a doubtful voice never sets one."""
+        if self.voice is None:
+            return True
+        heard = heard or {}
+        return (heard.get("audio") is not None and not heard.get("cut_in")
+                and self.voice.approves(heard["audio"]).who == "you")
+
+    def _always_no(self, tool_name: str, args: dict, reply: str, heard=None):
+        """After a no: "always no" is remembered, and said back as the
+        refusal; an ordinary no is just False."""
+        memory = getattr(self, "memory", None)
+        found = standing_rule(tool_name, args, "no")
+        if (always_answer(reply) != "no" or memory is None or found is None
+                or not self._owner_said(heard)):
+            return False
+        memory.set_rule(tool_name, found[0], "no", found[1])
+        return Declined(f"Understood. From now on I'll never {found[1]}.")
+
+    def _maybe_stop_asking(self, tool_name: str, reply: str, args: dict | None = None,
+                           heard=None) -> None:
+        memory = getattr(self, "memory", None)
+        found = standing_rule(tool_name, args or {}, "yes")
+        if always_answer(reply) == "yes" and memory is not None and found is not None:
+            if not self._owner_said(heard):
+                self.say("All right, but I couldn't be sure whose voice said always, so I'll "
+                         "ask again next time.")
+                return
+            memory.set_rule(tool_name, found[0], "yes", found[1])
+            self.say(f"From now on I'll {found[1]} without asking.")
+            return
         if not wants_no_more_questions(reply):
             return
         if tool_name in self.BLANKET_OK:
@@ -654,7 +735,9 @@ class Jarvis:
             self.say(f"Understood. I won't ask about {self.BLANKET_OK[tool_name]} again "
                      f"until I restart.")
         else:
-            self.say("I'll still ask each time before deleting anything.")
+            self.say("I'll still ask each time before deleting anything." if found is None else
+                     f"I'll still ask next time. To let me {found[1]} without asking, "
+                     f"answer: always yes.")
 
     def _interrupt_requested(self) -> bool:
         """ENTER, Space or Esc in push mode. Voices are the echo guard's
@@ -682,6 +765,9 @@ class Jarvis:
     def _on_speech(self) -> None:
         """The user started speaking: wake Gemini, and the voice, early."""
         self.brain.llm.warm_up()
+        second = getattr(self.brain, "second", None)
+        if second is not None and self.cfg.get("assistant.simple_questions", True):
+            second.warm_up()
         self._keep_voice_warm()
 
     def _on_pause(self) -> None:
@@ -722,8 +808,7 @@ class Jarvis:
         """Subtitles: each sentence is printed the moment JARVIS starts
         saying it, so the text keeps pace with the voice instead of the
         whole reply appearing after it's been spoken."""
-        acks = {t for ready in self._acks.values() for t, _ in ready}
-        if self._answer_at is None and text not in acks:
+        if self._answer_at is None and text != self._acked_text:
             self._answer_at = time.perf_counter()
         name = self.cfg.assistant_name
         lead = f"  {name}: " if self._first_line else " " * (len(name) + 4)
@@ -732,17 +817,36 @@ class Jarvis:
         print(f"{lead}{text}\n", end="", flush=True)
         self.hud.subtitle(text)
 
+    def _nobody_talking(self) -> bool:
+        """Standing by for five seconds or more, and not speaking: a moment
+        for heavy loading that would slow Whisper down."""
+        since = self._standing_since
+        return (since is not None and time.monotonic() - since >= 5
+                and not (self.speech is not None and self.speech.busy))
+
     def _prepare_acks(self, language: str = "english") -> None:
-        """Render one language's acknowledgements, once (a background thread)."""
+        """Render one language's reactions (core/reactions.py), once, on a
+        background thread: said the instant a reply has to wait, so they must
+        play with no delay. English at start-up, Hindi or Marathi the first
+        time replies are in it (an English "Let me look" before a Hindi
+        answer is the language mixing users notice). The first of every kind
+        comes first. voice.acknowledge_tools: false turns them off."""
+        from core.reactions import LINES
         if (not self.speech or not self.cfg.get("voice.acknowledge_tools", True)
-                or language in self._acks_started or language not in ACKS):
+                or language in self._acks_started or language not in LINES):
             return
         self._acks_started.add(language)
         devanagari = language != "english"      # "Sir" is सर there (PERSONA)
         main = self.cfg.address(devanagari, chance=1.0)
         alt = self.cfg.address(devanagari, chance=0.0)
-        ready = []
-        for i, phrase in enumerate(ACKS[language]):
+        lines = LINES[language]
+        ordered = [(kind, texts[n]) for n in range(max(map(len, lines.values())))
+                   for kind, texts in lines.items() if n < len(texts)]
+        random.shuffle(ordered)
+        ordered.sort(key=lambda kt: lines[kt[0]].index(kt[1]))
+        ready = self._acks.setdefault(language, [])     # usable as they come
+        self._ack_kinds = dict(self._ack_kinds)
+        for i, (kind, phrase) in enumerate(ordered):
             text = phrase
             for key, form in (("addr", main), ("alt", alt)):
                 text = (text.replace("{%s}" % key, form) if form
@@ -751,13 +855,13 @@ class Jarvis:
             try:
                 # Fixed lines: the voice cache keeps them, so the next start
                 # loads them from disk instead of asking Microsoft again.
-                ready.append((text, self.speaker.render(text, base, pin=True)
-                              if getattr(self.speaker, "clips", None) is not None
-                              else self.speaker.render(text, base)))
+                clip = (self.speaker.render(text, base, pin=True)
+                        if getattr(self.speaker, "clips", None) is not None
+                        else self.speaker.render(text, base))
+                self._ack_kinds[text] = kind
+                ready.append((text, clip))
             except Exception:
                 pass                    # no acknowledgements, nothing else lost
-        random.shuffle(ready)
-        self._acks[language] = ready
 
     def _think_and_speak(self, text: str) -> str:
         """Phase 2: speak the reply sentence by sentence while it's still
@@ -765,13 +869,25 @@ class Jarvis:
         nothing, it only watches for an interruption while JARVIS talks and
         returns once the last sentence has been spoken. Each sentence is
         printed as it starts playing (_show_spoken)."""
+        from core.reactions import AT_ONCE, kind_for, pick, without_opener
+
+        names = tuple(a for a in (self.cfg.address_as, self.cfg.address_also) if a)
         splitter = SentenceSplitter(int(self.cfg.get("voice.first_chunk_min_chars", 80)),
-                                    keep_with=tuple(a for a in (self.cfg.address_as,
-                                                                self.cfg.address_also) if a))
+                                    keep_with=names)
         spoken: list[str] = []
         self._first_line, self._acked, self._answer_at = True, False, None
+        self._acked_text, self._sentence_at = "", None
 
         def speak(sentence: str) -> None:
+            if (not spoken and self._acked
+                    and _plain(sentence).strip() == _plain(self._acked_text).strip()):
+                return                          # it opens with what was just said
+            if not spoken and self._acked:
+                sentence = without_opener(sentence, names)      # "Hmm." then "Right, ..."
+                if not sentence:
+                    return
+            if not spoken:
+                self._sentence_at = time.perf_counter()
             spoken.append(sentence)
             self._voice_in_use.set()            # it's being synthesised now: warm enough
             if not self.speech.say(sentence):
@@ -783,6 +899,30 @@ class Jarvis:
             for sentence in splitter.feed(delta):
                 speak(sentence)
 
+        # A yes/no question may follow: no chatter.
+        may_ask = bool(_MAY_ASK.search(text)) or self.brain.will_ask("open_url")
+        asking = threading.Event()              # a confirmation question is on its way
+        ack_lock = threading.Lock()
+
+        still_wait = self.still_waiting_seconds
+        if still_wait is None:
+            still_wait = float(self.cfg.get("voice.still_waiting_seconds", 4.0))
+        never = float("inf")
+        still_at = never                        # when to say "Still thinking, Sir."
+
+        def acknowledge(acks, kind: str) -> None:
+            nonlocal still_at
+            with ack_lock:                      # a tool's and a slow reply's: one a turn
+                if (self._acked and kind != "still") or spoken or not acks:
+                    return
+                line = pick(acks, kind, self._ack_kinds)
+                if line is None:
+                    return
+                self._acked_text, path = line
+                self._acked = self.speech.say(self._acked_text, audio=path, keep=True) or self._acked
+                if kind != "still" and self._acked and still_wait > 0 and not may_ask:
+                    still_at = time.perf_counter() + still_wait
+
         def on_tool(name: str, _args: dict) -> None:
             self.hud.tool(name)
             # A tool call before anything's been said means seconds of
@@ -793,12 +933,10 @@ class Jarvis:
                 # First tool call in this language: ready for the next one.
                 threading.Thread(target=self._prepare_acks, args=(self.brain.language,),
                                  daemon=True, name="acks").start()
-            if (self._acked or spoken or not acks
-                    or self.cfg.needs_confirmation(name)):
+            if self.brain.will_ask(name):
+                asking.set()
                 return
-            ack_text, path = acks[self._ack_count % len(acks)]
-            self._ack_count += 1
-            self._acked = self.speech.say(ack_text, audio=path, keep=True)
+            acknowledge(acks, kind_for(text, name))
 
         result: dict = {}
 
@@ -818,8 +956,37 @@ class Jarvis:
         worker = threading.Thread(target=work, daemon=True, name="think")
         worker.start()
         flushed = False
+        slow = self.slow_reply_seconds
+        if slow is None:
+            slow = float(self.cfg.get("voice.slow_reply_seconds", 2.0))
+            if self._reacted:           # not a "Hmm" before every single answer
+                slow += 1.0
+        # Feelings and good news get their reaction at once, as from a person;
+        # not the same kind two turns running.
+        kind = kind_for(text)
+        at_once = kind in AT_ONCE and self._reacted != kind
+        self._reacted = ""
+        begun = time.perf_counter()
+        stopped = (self._turn_heard or {}).get("speech_end") or begun
+        slow_at = (stopped if 0 <= begun - stopped < 30 else begun) + slow
+        if slow <= 0 or may_ask or not self.cfg.get("voice.acknowledge_tools", True):
+            slow_at = never
+        elif at_once:
+            slow_at = begun
         try:
             while True:
+                now = time.perf_counter()
+                if (now >= min(slow_at, still_at) and worker.is_alive() and not spoken
+                        and not asking.is_set() and not self._confirming.is_set()
+                        and not (guard is not None and guard.barged.is_set())):
+                    acks = self._acks.get(self.brain.language)
+                    if now >= slow_at:
+                        slow_at = never
+                        acknowledge(acks, kind)
+                        self._reacted = kind if self._acked else ""
+                    elif not self.speech.busy:      # the reaction is over, still no answer
+                        still_at = never
+                        acknowledge(acks, "still")
                 if not flushed and not worker.is_alive():
                     for sentence in splitter.flush():
                         speak(sentence)
@@ -871,7 +1038,8 @@ class Jarvis:
         noise Whisper made words of: "boy.", "Timing.", 4 Dec): a false
         alarm, and the reply carries on where it paused. When the guard's
         word check already heard a stop word, that's the answer at once."""
-        from core.voice_in import is_aside, is_filler, is_stop_request, own_words, strip_own_words
+        from core.voice_in import (is_aside, is_filler, is_stop_request, one_phrase_over_and_over,
+                                   own_words, strip_own_words)
 
         self.hud.listening("you cut in")
         heard = self.guard.heard
@@ -887,15 +1055,18 @@ class Jarvis:
         text = self.ears.listen(lead_in=audio, since=since) or ""
         self._pending_voice = self._voice_of()
         confirmed = (getattr(self.ears, "last_timing", None) or {}).get("confirmed", True)
-        acks = [t for ready in self._acks.values() for t, _ in ready]
-        said = " ".join(spoken[-3:] + acks)       # what JARVIS was saying around then
+        said = " ".join(spoken[-3:] + [self._acked_text])     # what JARVIS was saying around then
         text = strip_own_words(text, said)
         # Before the answer has started, "Thank you." or "Okay." stops
         # nothing (and it's Whisper's usual reading of a cough).
         aside = self._answer_at is None and is_aside(text)
         stray = (not confirmed and len(re.findall(r"[\w']+", text)) <= 2
                  and not is_stop_request(text))
-        if not text or is_filler(text) or own_words(text, said) or aside or stray:
+        if (not text or is_filler(text) or own_words(text, said) or aside or stray
+                or one_phrase_over_and_over(text)):
+            self._log_cut_in("carried on", text)
+            if hasattr(self.guard, "relearn"):
+                self.guard.relearn()           # perhaps its own voice, louder than expected
             print(f"  (nothing for me{': ' + repr(text) if text else ''}; carrying on)")
             return None
         return text
@@ -910,12 +1081,52 @@ class Jarvis:
         print(f"  [you] {heard}")
         self.hud.heard(heard)
         if is_stop_request(heard):
+            self._log_cut_in("stop", heard)
             return "continue"
         if self._answer_at is None and not (self.brain.timing or {}).get("tools"):
             taken = self.brain.retract_last_turn()
             if taken is not None:
+                self._log_cut_in("joined the request", heard)
                 return self.handle(f"{taken.rstrip()} {heard.lstrip()}")
+        self._log_cut_in("new request", heard)
         return self.handle(heard)
+
+    # Tests point this elsewhere; None is data/cutins.log.
+    cut_in_log = None
+    slow_reply_seconds = None           # None: voice.slow_reply_seconds
+    still_waiting_seconds = None        # None: voice.still_waiting_seconds
+    _reacted = ""                       # the kind of reaction the last turn had, while it waited
+    _sentence_at = None                 # when this turn's first whole sentence was ready
+    _standing_since = None              # waiting for ENTER or the wake word since then
+    _ack_kinds: dict = {}
+    _acked_text = ""
+
+    def _log_cut_in(self, outcome: str, words: str, voice: bool = True) -> None:
+        """One line per cut-in, to find why JARVIS stops itself: what the
+        guard saw, whose voice, the words, what came of it. No audio. The
+        voice check may still be running, so the line is written off this
+        thread."""
+        why = dict(getattr(self.guard, "why", None) or {})
+        heard = self._pending_voice if voice else None
+        when = time.strftime("%Y-%m-%d %H:%M:%S")
+        path = self.cut_in_log or self.cfg.data_dir / "cutins.log"
+
+        def write() -> None:
+            who = "-"
+            try:
+                if self.voice is not None and heard and heard.get("verdict") is not None:
+                    who = heard["verdict"].result(timeout=5).describe()
+            except Exception:
+                pass
+            try:
+                with _CUT_IN_LOG, open(path, "a", encoding="utf-8") as f:   # appends can clash
+                    f.write(f"{when}\t{outcome}\t{words!r}\t"
+                            + ", ".join(f"{k} {v}" for k, v in why.items())
+                            + f"\tvoice: {who}\n")
+            except OSError:
+                pass
+
+        threading.Thread(target=write, daemon=True, name="cut-in-log").start()
 
     def _print_timing(self) -> None:
         """One line per turn: where the time went. In voice mode it counts
@@ -928,12 +1139,16 @@ class Jarvis:
             return
         heard = self._turn_heard or {}
         stopped, heard_at = heard.get("speech_end"), heard.get("heard")
+        if stopped is not None and heard_at is not None and heard_at - stopped > 120:
+            stopped = None              # the laptop slept in between: not a wait you felt
         started = self.speech.turn_started if self.speech else None
         first = self.speech.first_audio if self.speech else None
         parts = []
         if stopped is not None and heard_at is not None and started is not None:
             bits = [f"heard you {heard_at - stopped:.1f}s"
-                    + (" (waited: sounded unfinished)" if heard.get("held") else "")]
+                    + (" (waited: sounded unfinished)" if heard.get("held") else "")
+                    + (f" (transcribing {heard.get('transcribing') or 0:.1f}s)"
+                       if heard_at - stopped > 3 else "")]
             if first is not None:
                 bits.append(f"first word {started + first - stopped:.1f}s")
             if self._acked and self._answer_at is not None:
@@ -946,7 +1161,16 @@ class Jarvis:
                 parts.append(f"first text {t['first_text']:.1f}s")
             parts.append(f"reply done {t['total']:.1f}s")
         if heard_at is not None and t.get("first_text") is not None:
-            parts.append(f"model {t['first_text']:.1f}s to first words")
+            # Google sometimes pauses after its first word or two (28 Dec, 5 s).
+            sentence = ((self._sentence_at or 0) - started if started is not None else 0)
+            parts.append(f"model {t['first_text']:.1f}s to first words"
+                         + (f", {sentence:.1f}s to a whole sentence"
+                            if sentence - t["first_text"] >= 1 else ""))
+        making = getattr(self.speech, "first_render", None) if self.speech else None
+        if making is not None and making >= 1:
+            parts.append(f"making the voice {making:.1f}s")
+        if t.get("service") in ("simple", "limited"):
+            parts.append("second service" + (" (Google down)" if t["service"] == "limited" else ""))
         if t.get("tools"):
             parts.append("tools: " + ", ".join(f"{n} {s:.1f}s" for n, s in t["tools"]))
         voice = self._request_verdict(wait=0.2)
@@ -975,6 +1199,33 @@ class Jarvis:
                 pass
             time.sleep(15)
 
+    def _remind_google_signin(self, now: float | None = None) -> None:
+        """A day before the Google sign-in ends, and when it has: said once
+        each, and on the card once per session."""
+        from skills import google_services as g
+        due = g.signin_reminder(now)
+        stage = due[0] if due else ""
+        if stage == getattr(self, "_signin_stage", ""):
+            return
+        self._signin_stage = stage
+        if not due:
+            return
+        print(f"  [google] {due[2]}")
+        self.hud.alert(due[2], seconds=300)
+        if not g.reminder_said(stage):
+            with self._turn_lock:
+                self.say(f"{self.cfg.address()}, {due[1]}")
+
+    def google_signin_watcher(self) -> None:
+        """Background thread: the sign-in's reminders, on time."""
+        self._greeted.wait(60)              # after the start-up greeting
+        while self.running:
+            try:
+                self._remind_google_signin()
+            except Exception as e:
+                print(f"  [google] {e}")
+            time.sleep(30)
+
     def claude_job_watcher(self) -> None:
         """Background thread — announces Claude jobs as they finish. The
         brain hears at once (the next turn knows, even mid-conversation);
@@ -988,6 +1239,11 @@ class Jarvis:
             try:
                 for job in claude_code.pop_finished():
                     self.brain.add_note(self._job_note(job))
+                    try:
+                        if job["status"] == "done":
+                            self.memory.note("build", job["name"], job["workdir"])
+                    except Exception as e:      # never at the announcement's cost
+                        print(f"  [memory] {e}")
                     if greeted is not None:
                         greeted.wait(60)        # after the start-up greeting
                     with self._turn_lock:
@@ -1055,15 +1311,23 @@ class Jarvis:
         while self.running:
             try:
                 for item in background.pop_finished():
-                    with self._turn_lock:
-                        self.announce_background(item)
+                    self.announce_background(item)
             except Exception as e:
                 print(f"  [background] {e}")
             time.sleep(2)
 
     def announce_background(self, item: dict) -> None:
+        """Said again in the next gap (twice at most) if the user started
+        talking before any of it could be heard."""
         self.brain.add_note(item["note"])
-        self.say(f"{self.cfg.address()}, {item['spoken']}")
+        line = f"{self.cfg.address()}, {item['spoken']}"
+        for _ in range(3):
+            with self._turn_lock:
+                if self.say(line) is not False or not self.running:
+                    return
+            time.sleep(self.announce_pause)     # the user's turn comes first
+
+    announce_pause = 2.0
 
     # ------------------------------------------------------------------
     def handle(self, text: str) -> str:
@@ -1082,6 +1346,8 @@ class Jarvis:
             return "end"
         if clean in {"reset", "clear context", "forget this conversation"}:
             self.brain.reset()
+            if self.learner is not None:
+                self.learner.forget()
             self.say("Context cleared.")
             return "continue"
 
@@ -1089,6 +1355,8 @@ class Jarvis:
         self._turn_heard = dict(self.ears.last_timing) if self.ears else {}
         self._turn_voice, self._pending_voice = self._pending_voice, None
         self._follow_voice(text)
+        if self.learner is not None:
+            self.learner.heard(text, (self._turn_voice or {}).get("verdict"))
         if self.speech:
             self._interruption = None
             self._think_and_speak(text)
@@ -1112,6 +1380,10 @@ class Jarvis:
         try:
             line, reasons = greeting.startup_line(self.memory, self.cfg)
             greeting.record(self.memory, reasons, line)
+            if reasons.get("briefing"):
+                self.brain.offered_briefing = True
+                self.brain.add_note("At start-up you asked whether to give the morning briefing. If this is a "
+                                    "yes to that, call morning_briefing; otherwise don't bring it up.")
             return line
         except Exception:
             return f"Systems online, {self.cfg.address_as}."
@@ -1134,7 +1406,8 @@ class Jarvis:
     def run_voice(self) -> None:
         print("  warming up the microphone...")
         if self.speaker:
-            self.speaker.prepare_extras()   # AI colour imports, Kokoro backup later
+            # AI colour imports now; the Kokoro backup once nobody is in a conversation
+            self.speaker.prepare_extras(quiet=self._nobody_talking)
             self.speaker.warm_up()   # the first render in a process takes ~6 s
         self.ears.prepare()          # mic (kept open from now on), Silero, Whisper
         if self.voice is not None:
@@ -1156,8 +1429,10 @@ class Jarvis:
         while self.running:
             try:
                 self.hud.idle(standing_by)
+                self._standing_since = time.monotonic()
                 if not self.ears.wait_for_wake():
                     break
+                self._standing_since = None
                 keep_going = True
                 first = True
                 while keep_going:
@@ -1190,6 +1465,8 @@ class Jarvis:
                         if outcome == "end":
                             break   # back to waiting for the wake word / ENTER
                     keep_going = follow_up
+                if self.learner is not None:
+                    self.learner.conversation_over()    # in the background
             except KeyboardInterrupt:
                 break
             except Exception as e:
@@ -1208,6 +1485,16 @@ class Jarvis:
         if "google" in self.registry.loaded:
             from skills import google_services
             google_services.prewarm(float(self.cfg.get("google.prewarm_after_seconds", 15)))
+            threading.Thread(target=self.google_signin_watcher, daemon=True).start()
+        if "web" in self.registry.loaded:
+            from skills import web
+
+            def credits_alarm(text: str) -> None:
+                print(f"  [search] {text}")
+                self.hud.alert(text)
+            web.on_credits = credits_alarm
+            threading.Thread(target=web.check_credits_at_start, daemon=True,
+                             name="search-credits").start()
         if "claude_code" in self.registry.loaded:
             from skills import claude_code
             claude_code.recover()    # builds that ran on, or finished, while JARVIS was off
@@ -1215,6 +1502,8 @@ class Jarvis:
         if self.cache is not None and self.cfg.get("cache.refresh", True):
             # Home weather and today's calendar, kept fresh (Phase 9, layer 2).
             self.cache.start_refresh(self.registry, lambda: self.running)
+        if self.learner is not None:
+            self.learner.catch_up()
         try:
             if self.text_mode:
                 self.run_text()
@@ -1222,6 +1511,8 @@ class Jarvis:
                 self.run_voice()
         finally:
             self.running = False
+            if self.learner is not None:
+                self.learner.close()        # kept for the next start
             self.hud.close()
             if self.ears:
                 self.ears.close()
@@ -1329,6 +1620,35 @@ def _check_gemini(cfg: Config) -> bool:
     return True
 
 
+def _check_second(cfg: Config) -> None:
+    """The optional second service: simple questions, and carrying on in a
+    limited way when Google is down."""
+    import time
+
+    from core import openai_chat
+
+    service = openai_chat.service(cfg)
+    if service is None:
+        env = cfg.get("assistant.second.key_env") or "assistant.second"
+        print(f"    note  no backup service: when Google is down, JARVIS can't answer. "
+              f"A free key as {env} in .env adds one (see .env.example).")
+        return
+    seen = dict.fromkeys([cfg.get("assistant.second.simple_model"),
+                          cfg.get("assistant.second.backup_model")])
+    for model in filter(None, seen):
+        t0 = time.monotonic()
+        try:
+            service.generate(model, "Answer briefly.", [
+                {"role": "user", "content": "Reply with the single word: ready"}], [],
+                options=cfg.get("assistant.second.options") or {})
+        except openai_chat.Busy as e:
+            print(f"    note  {model:26s} {e}. A 401 means the key was refused.")
+            continue
+        left = service.left(model)
+        print(f"    ok    {model:26s} answering in {time.monotonic() - t0:.1f}s"
+              + (f", {left} requests left today" if left is not None else ""))
+
+
 def _check_work_tools(cfg: Config) -> None:
     """Documents, data science and search: the packages, Office's equation
     converter, and which search service actually answers (live)."""
@@ -1365,6 +1685,10 @@ def _check_work_tools(cfg: Config) -> None:
         from skills import web
         services = web.search_services()
         keyed = [s for s in services if s in ("tavily", "brave", "serper")]
+        if "tavily" in services:
+            web.sync_tavily()
+            used, limit = web.tavily_credits()
+            print(f"    ok    Tavily: {used:,} of {limit:,} search credits used this month")
         if not keyed:
             print("    note  no search key: web search tries ddgs (from this network it "
                   "mostly finds nothing, 4-10 s), then Wikipedia. A free key fixes it: "
@@ -1499,7 +1823,8 @@ def _check_speaker(cfg: Config) -> None:
     print(f"    ok    voice ID on: enrolled {voice.enrolled_at} ({len(voice.enrolled)} lines), "
           f"{len(voice.learned)} turns learned since; {ms:.0f} ms a 3 s check; "
           f"you from {voice.accept:.2f}, not you below {voice.reject:.2f}; a yes approves "
-          f"from {voice.approve:.2f} over {voice.approve_seconds:.1f} s on its own")
+          f"from {voice.approve:.2f} over {voice.approve_seconds:.1f} s on its own"
+          + ("; it knows your \"yes, go ahead\"" if voice.yes_used else ""))
 
 
 def _check_voice_extras(cfg: Config) -> None:
@@ -1598,11 +1923,11 @@ def _check_barge_in(cfg: Config) -> None:
                  else "only a loud voice interrupts, and JARVIS's own can set it off."))
         return
     try:
-        from core.echo import system_gain
+        from core.echo import _volume, system_gain
 
         state = cfg.data_dir / "echo.json"
         saved = json.loads(state.read_text()) if state.exists() else None
-        gain = system_gain()
+        system_gain()                            # starts the volume reader
         if saved:
             print(f"    ok    interrupt by voice: on; JARVIS's echo learned {saved.get('saved', '')} "
                   f"(arrives {saved.get('delay_ms', '?')} ms after it speaks), re-learned "
@@ -1610,9 +1935,11 @@ def _check_barge_in(cfg: Config) -> None:
         else:
             print("    ok    interrupt by voice: on; it learns how loud its own voice is at "
                   "the mic from its first sentence")
-        if gain == 1.0 and sys.platform == "win32":
-            time.sleep(0.7)                      # the volume reader's first reading
-            if system_gain() == 1.0:
+        if sys.platform == "win32":
+            until = time.monotonic() + 2         # the volume reader's first reading
+            while not _volume["read"] and time.monotonic() < until:
+                time.sleep(0.05)
+            if not _volume["read"]:
                 print("    note  couldn't read the Windows volume (pycaw): turning JARVIS up "
                       "mid-session may make it stop itself until it re-learns")
     except Exception as e:
@@ -1758,8 +2085,9 @@ def _check_screens_and_google(cfg: Config) -> None:
             state = "on" if cfg.skill_enabled("google") else "off (set skills.google: true)"
             print(f"    ok    Google account signed in; its tools are {state}")
             since = g.signed_in_at()
-            if since:
-                due = since + 7 * 86400
+            days = float(cfg.get("google.signin_days", 7) or 0)
+            if since and days > 0:
+                due = since + days * 86400
                 left = (due - time.time()) / 86400
                 print(f"    note  Google: signed in {time.strftime('%d %b', time.localtime(since))}. "
                       f"If the app is in Testing (test users), sign in again by "
@@ -1832,6 +2160,12 @@ def preflight() -> None:
         except Exception as e:
             print(f"    note  couldn't run the live model check: {e}")
 
+    print("\n  Checking the second model service (optional)...")
+    try:
+        _check_second(cfg)
+    except Exception as e:
+        print(f"    note  couldn't check it: {e}")
+
     if cfg.skill_enabled("claude_code"):
         print("\n  Checking Claude Code (big builds, on your Claude plan)...")
         _check_claude_code(cfg)
@@ -1893,6 +2227,8 @@ def main() -> None:
                     help="approve JARVIS's access to your Google account (once)")
     ap.add_argument("--enrol-voice", action="store_true",
                     help="record your voiceprint, so only your voice approves risky steps (~1 min)")
+    ap.add_argument("--enrol-yes", action="store_true",
+                    help="teach JARVIS your \"yes, go ahead\", with a guest to compare (~1 min)")
     ap.add_argument("--check-voice", action="store_true",
                     help="say a few things and see whose voice JARVIS thinks it is")
     ap.add_argument("--clear-cache", action="store_true",
@@ -1908,9 +2244,10 @@ def main() -> None:
     if args.setup:
         preflight()
         return
-    if args.enrol_voice or args.check_voice:
+    if args.enrol_voice or args.enrol_yes or args.check_voice:
         from core import enrol
-        (enrol.enrol if args.enrol_voice else enrol.check)(Config())
+        (enrol.enrol if args.enrol_voice else
+         enrol.enrol_yes if args.enrol_yes else enrol.check)(Config())
         return
     if args.google_signin:
         from skills import google_services

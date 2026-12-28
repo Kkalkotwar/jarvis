@@ -45,6 +45,8 @@ STARTUP_LINES = {
     "again": ("Systems online, {addr}.", "Back online, {addr}.", "Online and ready, {addr}."),
 }
 
+BRIEFING_OFFER = " Shall I brief you?"      # once a day, in the morning (skills/briefing.py)
+
 
 def part_of_day(now: datetime) -> str:
     h = now.hour
@@ -98,6 +100,9 @@ def due(memory, cfg, now: datetime | None = None, last_seen: float | None = None
                 reasons["back_days"] = int(gap)
     if _is_birthday(cfg, now) and memory.get_state("birthday_greeted") != today:
         reasons["birthday"] = True
+    if (reasons.get("first_today") and part_of_day(now) == "morning" and cfg.skill_enabled("briefing")
+            and cfg.get("briefing.offer", True) and memory.get_state("briefed_day") != today):
+        reasons["briefing"] = True
     if (now.hour >= 23 or now.hour < DAY_STARTS_AT) and memory.get_state("late_noted") != today:
         reasons["late"] = True
     if reasons:
@@ -125,6 +130,11 @@ def prompt_line(reasons: dict, memory, user: str) -> str:
         line += f". It's {when} here"
     line += (". Open this reply with a brief greeting that fits (a few words, in the "
              "reply language), then answer. If the request is urgent, keep it to two words.")
+    if reasons.get("briefing"):
+        line += (" End it by asking if they'd like their morning briefing, unless that's what this "
+                 "request is (a good morning by itself is): then call morning_briefing.")
+    if part == "night":
+        line += " Never \"good night\": that's a goodbye."
     recent = _recent(memory)
     if recent:
         line += " Don't open with any of these, used lately: " + "; ".join(
@@ -146,6 +156,8 @@ def record(memory, reasons: dict, reply: str, now: datetime | None = None) -> No
     now = now or datetime.now()
     today = day_key(now)
     memory.set_state("greeted_day", today)
+    if reasons.get("briefing"):             # offered, or given: once a day
+        memory.set_state("briefed_day", today)
     if reasons.get("birthday"):
         memory.set_state("birthday_greeted", today)
     if reasons.get("late") or part_of_day(now) == "night":
@@ -174,4 +186,4 @@ def startup_line(memory, cfg, now: datetime | None = None, rng=random) -> tuple[
     fill = dict(addr=cfg.address(), days=reasons.get("back_days", ""), part=part_of_day(now))
     lines = [p.format(**fill) for p in pool]
     fresh = [line for line in lines if line not in recent] or lines
-    return rng.choice(fresh), reasons
+    return rng.choice(fresh) + (BRIEFING_OFFER if reasons.get("briefing") else ""), reasons

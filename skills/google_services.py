@@ -46,6 +46,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/presentations",
 ]
 _services: dict = {}
+_services_since: float | None = None    # the sign-in _services was made with
 # Each thread's own connection to Google (_per_thread_request): since Phase 9
 # the cache's refresh and shortcut threads call these tools beside the turn's own.
 _thread_http = threading.local()
@@ -141,7 +142,47 @@ def signed_in_at() -> float:
         return 0.0
 
 
+def signin_reminder(now: float | None = None) -> tuple[str, str, str] | None:
+    """(stage, what JARVIS says, what its card shows) from a day before the
+    sign-in ends ("soon") and once it has ("over"), else None. Google ends a
+    Testing app's sign-in after 7 days; google.signin_days 0: it doesn't end."""
+    now = time.time() if now is None else now
+    days, since = float(_cfg.get("google.signin_days", 7) or 0), signed_in_at()
+    if not since or days <= 0:
+        return None
+    ends = since + days * 86400
+    if now >= ends:
+        return ("over", "your Google sign-in has run out. Calendar, mail and Drive wait until "
+                        "you sign in again; the command is on my card.",
+                "Google sign-in ended. Run: python jarvis.py --google-signin")
+    if now < ends - 86400:
+        return None
+    t = time.localtime(ends)
+    clock = f"{t.tm_hour % 12 or 12}:{t.tm_min:02d} {'a.m.' if t.tm_hour < 12 else 'p.m.'}"
+    day = "today" if t.tm_yday == time.localtime(now).tm_yday else "tomorrow"
+    return ("soon", f"your Google sign-in runs out {day} at {clock}. Please sign in again before then.",
+            f"Google sign-in ends {day}: python jarvis.py --google-signin")
+
+
+def reminder_said(stage: str) -> bool:
+    """True if `stage` was already said for this sign-in; otherwise notes that
+    it is now. Signing in again rewrites the file, which starts over."""
+    data = json.loads(_signin_path().read_text(encoding="utf-8"))
+    said = data.setdefault("reminded", [])
+    if stage in said:
+        return True
+    said.append(stage)
+    _signin_path().write_text(json.dumps(data), encoding="utf-8")
+    return False
+
+
 def _service(api: str, version: str):
+    global _services_since
+    since = signed_in_at()
+    if since != _services_since:           # signed in again, perhaps in another window
+        if _services_since is not None:
+            _services.clear()
+        _services_since = since
     if api not in _services:
         creds = _credentials()             # says "sign in" before any slow import
         from googleapiclient.discovery import build

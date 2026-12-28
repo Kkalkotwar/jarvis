@@ -1,7 +1,7 @@
 # Reliability phase: smaller requests, a free backup, fewer false stops
 
-Written 28 Dec 2026. **Waiting for approval; no code until then.** Comes after
-Phase 9 (the cache) is committed and before the Live Development Monitor.
+Written 28 Dec 2026. **Approved 28 Dec, being built.** Comes after
+Phase 9 (pushed, 3f9b8a8) and before the Live Development Monitor.
 
 **Goal:** JARVIS answers sooner and more dependably using free services only,
 with as few tokens as possible.
@@ -188,13 +188,43 @@ across chunks; a slow reply gets one line, a fast one none; no double opening.
 - `[timing]` leaves out a wait of over two minutes instead of printing it.
 - An empty sound file left by a failed render is deleted.
 
-### 7. Check and document
+### 7. Short-term and long-term memory
+**Files:** `core/memory.py`, `core/brain.py`, `skills/knowledge.py`, `config.yaml`
+
+Added at the user's request (28 Dec). All local, no model call, nothing the
+user waits for.
+
+**Today:** 6 facts (286 characters), all sent with every request; the last 12
+exchanges, with every tool result in full (up to 12,000 characters each);
+searches of facts and past conversations find only the exact phrase.
+
+- **Short-term:** a tool result more than two turns old shrinks to its first
+  400 characters and a note to look it up again. The user's words and
+  JARVIS's replies stay whole. This is where the tokens are.
+- **Long-term:** a `kind` for each memory (about the user, project, research,
+  decision) and a date. Research and finished documents and builds are noted
+  automatically in one line each (title, date, where it is), never their text.
+- **Only what matters is sent:** facts about the user always (at most 1,500
+  characters), and up to five other memories whose words match the request.
+- **Finding things:** SQLite's built-in word search (FTS5) over memories and
+  past conversations, ranked by match and date.
+- The cache stays separate: it holds recent lookups for minutes, memory holds
+  what should last.
+- `forget` removes a memory everywhere, including the automatic notes.
+- Memories never go to Groq.
+
+**Tests:** old results shrink and the history stays valid for Gemini; the right
+project comes back for "carry on with the caliper work"; unrelated requests
+attach nothing; today's database upgrades with nothing lost; a search over
+10,000 rows takes under 20 ms.
+
+### 8. Check and document
 - All four test files green. The replay from Task 1 before and after, paced to
   stay inside the free limits.
 - Update `CLAUDE.md`, the README (Groq key, how to add a provider), `--setup`.
 
 ## Order
-1, then 2, then 2b (each depends on the one before); 3, 4, 5 and 6 in any order; 7 last.
+1, then 2, then 2b (each depends on the one before); 3, 4, 5 and 6 in any order, 7 after them; 8 last.
 
 ## What could go wrong
 1. The right tool isn't sent, and JARVIS says it can't do something it can.
@@ -202,6 +232,20 @@ across chunks; a slow reply gets one line, a fast one none; no double opening.
 3. Groq's daily allowance runs out: JARVIS must carry on with Gemini, quietly.
 4. An acknowledgement plays just as the answer arrives and delays it.
 5. Cleaning speech damages maths, file names or Hindi and Marathi text.
+
+## Changed while building
+
+- "Yes, go ahead" is its own command (`--enrol-yes`), so the whole voiceprint
+  needn't be recorded again and a guest can come later.
+- The slow-reply line is skipped for requests that sound like they lead to a
+  question (delete, send, run...); which tool the model will pick isn't known yet.
+- In limited mode the backup gets only its own earlier turns, not Google's:
+  those may have used what JARVIS remembers.
+- The backup never starts builds (the table in 2b said it could): asked
+  something vague, it started one. It can still check and show them.
+- The time, news and headlines go to Google: Groq said "4:38 p.m. this morning".
+- Added at the user's request: Tavily's 1,000 searches a month are counted, with
+  a warning on JARVIS's card from 80% and 90% and a stop at 95%.
 
 ## Not in this phase
 - Starting the model at your first pause: faster, but it spends extra requests.

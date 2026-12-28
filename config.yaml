@@ -367,6 +367,32 @@ web:
   # no key, about 1 s, encyclopaedia articles only.
   search_order: ["tavily", "brave", "serper", "ddgs", "wikipedia"]
 
+cache:
+  # Phase 9 (doc/specs/2026-12-17-cache-design.md): skip work already done.
+  # Lookups only; anything in safety.confirm_before is never cached or run
+  # ahead. Every kept result tells the model how old it is.
+  # python jarvis.py --clear-cache empties it (never your memory).
+  enabled: true
+  voice: true                  # 1: sentences said twice, and fixed lines, play from disk
+  voice_clips: 500
+  results: true                # 2: recent lookup results, kept this many minutes
+  fresh_minutes:
+    get_weather: 15
+    get_news: 15
+    web_search: 10             # live prices and scores
+    read_webpage: 60
+    search_papers: 1440
+    define_word: 43200
+    get_calendar_events: 10
+  refresh: true                # home weather and today's calendar kept fresh in the background
+  shortcuts: true              # 3: a repeat lookup runs before the model asks for it
+  shortcut_match: 0.8          # word overlap for a near repeat (no place or topic in it)
+  shortcut_wait_seconds: 0.8   # never waits longer than this for one
+  answers: true                # 4: checked maths answers and paper searches
+  answers_days: 7              # paper answers older than this aren't offered
+  papers_match: 0.6
+  clock_in_message: true       # 5: the time rides in your message, so Google can reuse the rest
+
 safety:
   # JARVIS will ask out loud before doing anything on this list.
   confirm_before:

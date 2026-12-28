@@ -58,6 +58,9 @@ class Registry:
         # The user's own words this turn, for rules a tool enforces itself
         # (build_ui's advanced level only when they asked for more).
         self.user_text = ""
+        # The session's cache (core/cache.py, Phase 9), set by the brain when
+        # it has one: solve_carefully keeps and reuses checked answers there.
+        self.cache = None
 
     # ------------------------------------------------------------------
     def add(self, name: str, description: str, schema: dict, handler, precheck=None) -> None:

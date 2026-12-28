@@ -221,6 +221,13 @@ class Speaker:
         self._warming = False
         self.last_route = None        # how the last sentence was made (--setup shows it)
         self.last_voice = None        # and which Microsoft voice made it
+        # The same, per thread: sentences, acknowledgements and say() render
+        # on different threads, and the voice cache must know which voice
+        # made THIS clip before keeping it (core/voice_cache.py).
+        self._made = threading.local()
+        # Layer 1 of the cache (Phase 9): sentences said before play from
+        # disk. Set by jarvis.py; None (tests, --setup) renders as before.
+        self.clips = None
 
         # One connection to Microsoft kept open between sentences: 0.35 to
         # 0.6 s a sentence instead of 0.9 to 3 s (see core/live_voice.py).
@@ -383,9 +390,46 @@ class Speaker:
         if out_path.stat().st_size <= 64:   # a WAV header and nothing else
             raise NoSystemVoice("the Windows voice made no audio for that")
 
-    def render(self, text: str, base: Path) -> Path:
+    def render(self, text: str, base: Path, pin: bool = False) -> Path:
         """Turn text into an audio file next to `base` (no extension) and
-        return its path: _render_raw, then the AI colour (voice.ai_filter,
+        return its path. With the voice cache (self.clips, Phase 9): a
+        sentence said before comes from disk; one said for the second time,
+        or a fixed line (`pin`), is made into the cache's folder and kept,
+        if the language's own voice made it over Microsoft's service.
+        keeps() says which files must not be deleted after playing."""
+        clips = getattr(self, "clips", None)
+        if clips is None:
+            return self._render_coloured(text, base)
+        voice = self.voices.get(self.language_of(text)) or self.voice
+        key = clips.key(text, voice, self.rate, self.pitch, self.fx, getattr(self, "gap", 0.3))
+        hit = clips.get(key)
+        if hit is not None:
+            self.last_route = "cache"
+            return hit
+        target = clips.wants(key, pin)
+        self._made.route = self._made.voice = None
+        out = self._render_coloured(text, target or base)
+        if (target is not None and getattr(self._made, "route", None) in ("live", "edge")
+                and getattr(self._made, "voice", None) == voice):
+            clips.add(key, out)
+        return out
+
+    def keeps(self, path: Path) -> bool:
+        """A clip the voice cache keeps: play it, never delete it."""
+        clips = getattr(self, "clips", None)
+        return clips is not None and path is not None and clips.owns(path)
+
+    def _made_by(self, route: str, voice: str | None = None) -> None:
+        """Record how this thread's clip was made (and the last one overall)."""
+        made = getattr(self, "_made", None)
+        if made is not None:
+            made.route, made.voice = route, voice
+        self.last_route = route
+        if voice is not None:
+            self.last_voice = voice
+
+    def _render_coloured(self, text: str, base: Path) -> Path:
+        """_render_raw, then the AI colour (voice.ai_filter,
         core/voice_fx.py) as a WAV. If colouring fails the plain clip is
         used: a sentence is never lost to the effect."""
         out, coloured = self._render_raw(text, base)
@@ -418,7 +462,7 @@ class Speaker:
         if self.eleven_key and self.eleven_voice:
             out = base.with_suffix(".mp3")
             if self._elevenlabs_to_file(text, out):
-                self.last_route = "elevenlabs"
+                self._made_by("elevenlabs")
                 return out, False
         if time.time() >= self._edge_down_until:
             from core.live_voice import TooLong
@@ -462,7 +506,7 @@ class Speaker:
                 and self.language_of(text) == "english"):
             try:
                 out = self.kokoro.to_file(text, base.with_suffix(".wav"), self.fx)
-                self.last_route = "kokoro"
+                self._made_by("kokoro")
                 return out, True
             except Exception as e:
                 self.warn(f"the offline voice (Kokoro) failed ({type(e).__name__}: {e}); "
@@ -475,7 +519,7 @@ class Speaker:
                 out.unlink(missing_ok=True)
                 raise NoSystemVoice(f"Microsoft's voices didn't answer, and {e}; "
                                     f"the reply is on screen") from e
-            self.last_route = "system"
+            self._made_by("system")
             return out, False
         raise RuntimeError("the online voice is unavailable")
 
@@ -509,8 +553,7 @@ class Speaker:
             self._live_failures = 0
         self._no_audio = 0
         self._last_edge = time.time()
-        self.last_route = route
-        self.last_voice = voice
+        self._made_by(route, voice)
 
     def _rest(self, voice: str, exc: Exception, instead: str) -> None:
         """Try `voice` last for a while: VOICE_REST_SECONDS, doubling with
@@ -639,8 +682,9 @@ class Speaker:
         return True
 
     # ------------------------------------------------------------------
-    def say(self, text: str) -> None:
-        """Speak the text. Blocks until finished, so replies don't overlap."""
+    def say(self, text: str, pin: bool = False) -> None:
+        """Speak the text. Blocks until finished, so replies don't overlap.
+        `pin`: a fixed line, kept by the voice cache the first time."""
         text = (text or "").strip()
         if not text:
             return
@@ -653,7 +697,7 @@ class Speaker:
             audio = None
             try:
                 try:
-                    audio = self.render(text, base)
+                    audio = self.render(text, base, pin=True) if pin else self.render(text, base)
                 except Exception as e:
                     if not self._say_with_system_voice(text):
                         self.warn(f"couldn't speak that ({e}).", key="couldn't speak")
@@ -665,7 +709,7 @@ class Speaker:
                 print(f"[voice] couldn't speak that ({e}).")
             finally:
                 self.is_speaking.clear()
-                if audio is not None:
+                if audio is not None and not self.keeps(audio):
                     try:
                         audio.unlink(missing_ok=True)
                     except Exception:
@@ -887,12 +931,19 @@ class SpeechQueue:
                 self._finished_one()
                 continue
             error = None
+            if audio is not None and not Path(audio).exists():
+                # A pre-rendered clip (an acknowledgement the voice cache
+                # kept) evicted or cleared since: make it again, never silence.
+                audio = None
             if audio is None:
                 self._count += 1
                 base = Path(tempfile.gettempdir()) / f"jarvis_tts_{os.getpid()}_{self._count}"
                 keep = False
                 try:
                     audio = self.speaker.render(text, base)
+                    # A clip the voice cache keeps is played, never deleted.
+                    keeps = getattr(self.speaker, "keeps", None)
+                    keep = bool(keeps(audio)) if callable(keeps) else False
                 except Exception as e:
                     audio, error = None, e   # the play loop tries the system voice instead
             self._audio.put((generation, audio, text, keep, error))

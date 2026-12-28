@@ -811,6 +811,237 @@ print("  PASS  a bad request from the hedge doesn't sink the model still answeri
 b.llm.hedge_after = hedge_was
 b.llm._bench.clear(); FAIL.clear()
 
+print("\n=== 26. Phase 9: the clock rides in the message (Google's prompt cache) ===")
+import core.brain as brain_mod
+from datetime import datetime as _real_dt
+class _Clock(_real_dt):
+    at = _real_dt(2026, 12, 17, 10, 1)
+    @classmethod
+    def now(cls, tz=None):
+        return cls.at
+brain_mod.datetime = _Clock
+b.reset(); FAIL.clear(); b.llm._bench.clear(); CALLS.clear(); ATTEMPTS.clear()
+cfg._raw.setdefault("cache", {})["clock_in_message"] = True
+cfg._raw["cache"]["enabled"] = True
+_Clock.at = _real_dt(2026, 12, 17, 10, 1)
+prompt_1001 = b.system_prompt()
+_Clock.at = _real_dt(2026, 12, 17, 10, 2)
+prompt_1002 = b.system_prompt()
+assert prompt_1001 == prompt_1002, "the system prompt changes by the minute"
+assert "10:01" not in prompt_1001 and "[Now:" in prompt_1001
+SCRIPT[:] = [FakeResponse([text_part("Two minutes past ten.")])]
+b.think("what time is it")
+sent = CALLS[-1]["contents"][-1].parts[0].text
+assert sent.startswith("[Now: ") and "10:02 AM" in sent and sent.endswith("what time is it"), sent
+assert "10:02" not in CALLS[-1]["config"].system_instruction
+print("  PASS  the system prompt holds still across minutes; the time rides in the message")
+cfg._raw["cache"]["clock_in_message"] = False
+assert "10:02 AM" in b.system_prompt(), "switched off: the time is back in the system prompt"
+cfg._raw["cache"]["clock_in_message"] = True
+print("  PASS  cache.clock_in_message: false puts the time back where it was")
+class _Usage(FakeResponse):
+    def __init__(self, parts, cached):
+        super().__init__(parts)
+        self.usage_metadata = Attr(cached_content_token_count=cached, prompt_token_count=12000)
+SCRIPT[:] = [_Usage([text_part("Hello.")], 9914)]
+b.think("hello")
+assert b.timing.get("cached_tokens") == 9914, b.timing
+SCRIPT[:] = [Stream([text_part("Hi.")]), ]
+b.think("hi", on_text=lambda t: None)
+assert b.timing.get("cached_tokens") is None, b.timing
+print("  PASS  Google's cached tokens are recorded for the [timing] line")
+brain_mod.datetime = _real_dt
+
+print("\n=== 27. Phase 9: lookups kept for minutes ===")
+import tempfile as _tf
+from core.cache import Cache, Store
+_ctmp = Path(_tf.mkdtemp(prefix="jarvis_loop_cache_"))
+cache = Cache(cfg, Store(_ctmp / "c.db"))
+bc = Brain(cfg, reg, mem, confirm_fn=confirm, cache=cache)
+assert reg.cache is cache
+weather_calls = []
+def _stub_weather(location: str = ""):
+    weather_calls.append(location)
+    return f"{location}: 24 degrees, clear."
+_real_weather = reg.get("get_weather")["handler"]
+reg.get("get_weather")["handler"] = _stub_weather
+FAIL.clear(); bc.llm._bench.clear(); CALLS.clear()
+for q in ("weather in Mumbai?", "and Mumbai again?"):
+    SCRIPT[:] = [FakeResponse([call_part("get_weather", {"location": "Mumbai"})]),
+                 FakeResponse([text_part("Twenty-four and clear.")])]
+    bc.think(q)
+assert weather_calls == ["Mumbai"], weather_calls
+fr = CALLS[-1]["contents"][-1].parts[0].function_response["response"]["result"]
+assert fr.startswith("(Looked up just now.) Mumbai: 24"), fr
+assert [n for n, _a in bc.timing["cache"]["tools"]] == ["get_weather"], bc.timing
+print("  PASS  the second ask is answered from the first lookup, and the model is told its age")
+
+_saved = {n: reg._tools.get(n) for n in ("get_calendar_events", "create_calendar_event")}
+_props = {"type": "object", "properties": {}}
+reg.add("get_calendar_events", "test", _props, lambda days_ahead=1, query="": "10:00 AM - Standup")
+reg.add("create_calendar_event", "test", _props, lambda title="", start_iso="": f"Added {title}.")
+_cal = reg.get("get_calendar_events")["handler"]
+cache.keep("get_calendar_events", {"days_ahead": 1}, _cal, "10:00 AM - Standup")
+assert cache.recent("get_calendar_events", {"days_ahead": 1}, _cal) is not None
+SCRIPT[:] = [FakeResponse([call_part("create_calendar_event",
+                                     {"title": "Review", "start_iso": "2026-12-18T15:00"})]),
+             FakeResponse([text_part("Added.")])]
+bc.think("add a review tomorrow at three")
+assert cache.recent("get_calendar_events", {"days_ahead": 1}, _cal) is None, "stale calendar kept"
+# Review I1: deleting asks first (safety.confirm_before), and must clear it too.
+_saved["delete_calendar_event"] = reg._tools.get("delete_calendar_event")
+reg.add("delete_calendar_event", "test", _props, lambda event="": f"Deleted '{event}'.")
+cache.keep("get_calendar_events", {"days_ahead": 1}, _cal, "10:00 AM - Standup")
+b_yes = Brain(cfg, reg, mem, confirm_fn=lambda n, a: True, cache=cache)
+SCRIPT[:] = [FakeResponse([call_part("delete_calendar_event", {"event": "Standup"})]),
+             FakeResponse([text_part("Deleted.")])]
+b_yes.think("delete the standup")
+assert cache.recent("get_calendar_events", {"days_ahead": 1}, _cal) is None, \
+    "a deleted event still listed from the cache"
+for n, t in _saved.items():
+    if t is None:
+        reg._tools.pop(n, None)
+    else:
+        reg._tools[n] = t
+print("  PASS  JARVIS's own calendar change drops the cached calendar at once")
+
+cfg._raw["cache"]["fresh_minutes"]["delete_file"] = 60
+confirmed["asked"].clear()
+SCRIPT[:] = [FakeResponse([call_part("delete_file", {"path": "~/Desktop/old.txt"})]),
+             FakeResponse([text_part("Left it.")])]
+out = bc.think("delete old.txt")
+assert confirmed["asked"] == ["delete_file"] and "won't" in out, (confirmed, out)
+assert cache.fresh_minutes("delete_file") == 0
+assert not any(e[0] == "delete_file" for e in cache._results.values()), cache._results
+del cfg._raw["cache"]["fresh_minutes"]["delete_file"]
+print("  PASS  a tool that asks first is never cached, even if listed")
+reg.get("get_weather")["handler"] = _real_weather
+reg.cache = None
+
+print("\n=== 28. Phase 9: shortcuts for repeat lookups ===")
+def _fresh_cache_brain(name):
+    c = Cache(cfg, Store(_ctmp / f"{name}.db"))
+    return c, Brain(cfg, reg, mem, confirm_fn=confirm, cache=c)
+_real_status = reg.get("system_status")["handler"]
+status_delay = [0.0]
+def _stub_status(processes: bool = False):
+    time.sleep(status_delay[0])
+    return {"battery": {"percent": 81}}
+reg.get("system_status")["handler"] = _stub_status
+sc, bs = _fresh_cache_brain("sc1")
+for _ in range(2):
+    sc.learn("what's my battery at", "system_status", {})
+order = []
+def _ack(name, args):
+    order.append(("ack", name, len(CALLS)))
+CALLS.clear()
+SCRIPT[:] = [FakeResponse([text_part("Eighty-one percent.")])]
+out = bs.think("What's my battery at?", on_tool=_ack, on_tool_done=lambda *a: order.append(("done",)))
+assert out == "Eighty-one percent." and len(CALLS) == 1, (out, len(CALLS))
+assert order[0] == ("ack", "system_status", 0), order          # "One moment" before the model is asked
+sent = CALLS[-1]["contents"][-1].parts[0].text
+assert "[Looked up just now" in sent and "81" in sent and sent.endswith("What's my battery at?"), sent
+assert bs.timing["cache"]["shortcut"]["used"] is True, bs.timing
+print("  PASS  a repeat lookup runs at once, 'One moment' plays, one model call answers it")
+
+status_delay[0] = 1.5
+CALLS.clear()
+SCRIPT[:] = [FakeResponse([text_part("Let me see.")])]
+t_start = time.perf_counter()
+bs.think("What's my battery at?")
+sent = CALLS[-1]["contents"][-1].parts[0].text
+assert "[Looked up" not in sent, sent
+sc_t = bs.timing["cache"]["shortcut"]
+assert sc_t["used"] is False and sc_t["seconds"] < 1.0, sc_t
+status_delay[0] = 0.0
+# Review I4: a lookup too slow to attach is forgotten, so it doesn't delay every repeat.
+assert sc.shortcut_for("what's my battery at", lambda n: True) is None, "slow shortcut kept"
+print(f"  PASS  a slow lookup is dropped after {sc_t['seconds']:.2f} s and forgotten; "
+      f"the model is asked anyway")
+for _ in range(2):
+    sc.learn("what's my battery at", "system_status", {})
+
+SCRIPT[:] = [FakeResponse([call_part("get_weather", {"location": "Mumbai"})]),
+             FakeResponse([text_part("Twenty-four in Mumbai.")])]
+reg.get("get_weather")["handler"] = _stub_weather
+out = bs.think("What's my battery at?")
+assert out == "Twenty-four in Mumbai." and sc.shortcut_for("what's my battery at", lambda n: True) is None
+print("  PASS  the model wanted another lookup: the turn still works, and that shortcut is forgotten")
+
+sc2, bl = _fresh_cache_brain("sc2")
+for q in ("how's my battery", "how's my battery doing"):
+    SCRIPT[:] = [FakeResponse([call_part("system_status", {})]),
+                 FakeResponse([text_part("Eighty-one.")])]
+    bl.think("how's my battery")
+CALLS.clear()
+SCRIPT[:] = [FakeResponse([text_part("Still eighty-one.")])]
+bl.think("How's my battery?")
+assert len(CALLS) == 1 and "[Looked up just now" in CALLS[-1]["contents"][-1].parts[0].text
+print("  PASS  learned from the model's own choice twice, then used")
+
+class _CallThenCut(Stream):
+    def __iter__(self):
+        bl.cancel()
+        yield FakeResponse([call_part("list_reminders", {})])
+for _ in range(2):
+    SCRIPT[:] = [_CallThenCut()]
+    bl.think("any reminders today", on_text=lambda t: None)
+assert bl.cache.shortcut_for("any reminders today", lambda n: True) is None, "learned from a cut-off turn"
+class _TextThenCut(Stream):
+    def __iter__(self):
+        bl.cancel()
+        yield FakeResponse([text_part("Eighty")])
+SCRIPT[:] = [_TextThenCut()]
+bl.think("How's my battery?", on_text=lambda t: None)
+assert sc2.shortcut_for("how's my battery", lambda n: True) == ("system_status", {}), "forgot on a cut-in"
+print("  PASS  a cut-off turn learns nothing and forgets nothing")
+reg.get("system_status")["handler"] = _real_status
+reg.get("get_weather")["handler"] = _real_weather
+reg.cache = None
+
+print("\n=== 29. Phase 9: checked answers ===")
+pc, bp = _fresh_cache_brain("papers")
+assert reg.get("drop_checked_answer") is not None, "no drop_checked_answer tool"
+_real_papers = reg.get("search_papers")["handler"]
+reg.get("search_papers")["handler"] = (lambda query="", max_results=5, newest_first=False:
+    "1. Lattice calipers (2026) https://doi.org/10.1/a\n2. SIMP for discs https://arxiv.org/abs/2412.1")
+SCRIPT[:] = [FakeResponse([call_part("search_papers", {"query": "topology optimisation brake calipers"})]),
+             FakeResponse([text_part("Two stand out: lattice calipers, and SIMP for discs.")])]
+bp.think("find recent papers on topology optimisation of brake calipers")
+CALLS.clear()
+SCRIPT[:] = [FakeResponse([text_part("The same two are still the ones to read.")])]
+bp.think("any new papers on topology optimisation for brake calipers?")
+sent = CALLS[-1]["contents"][-1].parts[0].text
+assert "[An earlier answer to a similar question" in sent, sent
+assert "https://doi.org/10.1/a" in sent and "https://arxiv.org/abs/2412.1" in sent, sent
+assert bp.timing["cache"]["answer"] == "papers", bp.timing
+print("  PASS  a paper search's answer is kept and offered to the model for a similar question")
+SCRIPT[:] = [FakeResponse([call_part("drop_checked_answer", {"problem": ""})]),
+             FakeResponse([text_part("Forgotten.")])]
+bp.think("that answer was wrong, forget it")
+assert pc.papers_for("any new papers on topology optimisation for brake calipers") is None
+print("  PASS  'forget that answer': the model calls drop_checked_answer and it's gone")
+# Review I3: a failed search, or a turn that also used live search, is never kept.
+reg.get("search_papers")["handler"] = (lambda query="", max_results=5, newest_first=False:
+    "No papers found for 'graphene brakes' (OpenAlex: timeout; arXiv: 403).")
+SCRIPT[:] = [FakeResponse([call_part("search_papers", {"query": "graphene brakes"})]),
+             FakeResponse([text_part("I couldn't reach the paper databases just now.")])]
+bp.think("find papers on graphene brake pads")
+assert pc.papers_for("find papers on graphene brake pads") is None, "a failed search was kept"
+reg.get("search_papers")["handler"] = (lambda query="", max_results=5, newest_first=False:
+    "1. Solid-state batteries (2026) https://doi.org/10.1/sb")
+_real_news = reg.get("get_news")["handler"]
+reg.get("get_news")["handler"] = lambda topic="", max_results=5: "Battery maker shares up 4% today."
+SCRIPT[:] = [FakeResponse([call_part("search_papers", {"query": "solid-state batteries"}),
+                           call_part("get_news", {"topic": "solid-state batteries"})]),
+             FakeResponse([text_part("One paper, and the shares are up four percent today.")])]
+bp.think("papers and news on solid-state batteries")
+assert pc.papers_for("papers and news on solid-state batteries") is None, "a live-news turn was kept"
+reg.get("get_news")["handler"] = _real_news
+print("  PASS  failed searches and turns with live news are never kept")
+reg.get("search_papers")["handler"] = _real_papers
+reg.cache = None
+
 print("\n=== 20. conversation persisted to disk ===")
 print("  turns logged:", len(mem.search_history("", 100)) if False else "ok")
 rows = mem.conn.execute("SELECT COUNT(*) c FROM conversations").fetchone()["c"]

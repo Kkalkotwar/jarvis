@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from google.genai import types
 
 from core import gemini, greeting, language
+from core.cache import INVALIDATES, age_words, looks_failed
 from core.config import known_folders
 from core.language import LANGUAGES
 from core.consent import Declined, describe_action
@@ -160,8 +161,7 @@ likely intent from context; if you can't, ask what {user} meant in one short \
 question. Never answer the garbled words literally or joke about them.
 
 Current context:
-- Local time: {now} (current to the minute; answer time and date questions \
-from this)
+- {clock_rule}
 - The next seven days: {week}. Take dates for weekdays from this list, \
 never by counting.
 - Platform: {os} ({release})
@@ -180,12 +180,17 @@ What you already know about {user}:
 
 
 class Brain:
-    def __init__(self, cfg, registry, memory, confirm_fn=None, verbose=True):
+    def __init__(self, cfg, registry, memory, confirm_fn=None, verbose=True, cache=None):
         self.cfg = cfg
         self.registry = registry
         self.memory = memory
         self.confirm_fn = confirm_fn          # called before dangerous tools
         self.verbose = verbose
+        # The cache (core/cache.py, Phase 9): lookups kept for minutes,
+        # shortcuts, checked answers. None (tests, scripts): as before.
+        self.cache = cache
+        if cache is not None:
+            registry.cache = cache
         self.messages: list[dict] = []
         # Things that happened in the background (a Claude job finishing)
         # while the user wasn't talking. Queued rather than appended straight
@@ -215,6 +220,18 @@ class Brain:
                 f"Never say you've switched language without calling this.",
                 obj({"language": s("english, hindi or marathi.")}, ["language"]),
                 self._set_language_tool)
+        # Layer 4 of the cache: a stored answer that turns out wrong leaves.
+        if cache is not None and cfg.get("cache.answers", True):
+            from skills.registry import obj, s
+            registry.add(
+                "drop_checked_answer",
+                f"Forget a stored worked answer, so it's never reused: call it when "
+                f"{cfg.user_name} says an answer from solve_carefully or a paper search "
+                f"was wrong, doubts it, or asks you to forget it, before working it out "
+                f"again. Leave problem blank for the answer just given.",
+                obj({"problem": s("Words from the problem or question whose answer to "
+                                  "forget; blank for the last one.")}),
+                lambda problem="": self.cache.drop_answer(problem))
 
         key = cfg.secret("GEMINI_API_KEY")
         if not key:
@@ -245,7 +262,15 @@ class Brain:
                       if self._greeting else ""),
             os=platform.system(),
             release=platform.release(),
-            now=datetime.now().strftime("%A %d %B %Y, %I:%M %p"),
+            # Phase 9, layer 5: a system prompt that changes every minute made
+            # Google read all ~12,500 tokens again on every request (0 cached
+            # in 6 of 6); with the time in the message instead, 9,914 cached.
+            clock_rule=(f"Local time: at the start of each of {self.cfg.user_name}'s "
+                        f"messages, as [Now: ...]; answer time and date questions "
+                        f"from the newest one."
+                        if self._clock_in_message() else
+                        f"Local time: {self._now()} (current to the minute; answer "
+                        f"time and date questions from this)"),
             # 11 Dec: "a meeting on Saturday" (Friday the 11th) went in on
             # Sunday the 13th: the model counted wrong from the date alone.
             week=", ".join(f"{d:%A} {d:%Y-%m-%d}" for d in
@@ -260,6 +285,27 @@ class Brain:
             profile=self.memory.profile_block(skip=language.is_language_preference),
             language=language.prompt_line(self.language, self.cfg.user_name),
         )
+
+    def _clock_in_message(self) -> bool:
+        return bool(self.cfg.get("cache.enabled", True)
+                    and self.cfg.get("cache.clock_in_message", True))
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now().strftime("%A %d %B %Y, %I:%M %p")
+
+    def _user_content(self, user_text: str, notes: list[str], extras: list[str]) -> str:
+        """The user message as the model sees it: the time (when it rides
+        here, not in the system prompt), background notes, what the cache
+        attached (a shortcut's lookup, an earlier answer), then the words."""
+        head = f"[Now: {self._now()}]\n" if self._clock_in_message() else ""
+        if notes:
+            head += ("[Background updates since the user last spoke: "
+                     + " ".join(notes) + "]\n\n")
+        for extra in extras:
+            if extra:
+                head += extra + "\n\n"
+        return head + user_text
 
     def _trim(self) -> None:
         """Keep about the last context_turns exchanges, cutting only where a
@@ -352,6 +398,17 @@ class Brain:
                     self._declined_words = str(answer)     # said instead of "Understood, ..."
                 return DECLINED
 
+        # Layer 2 of the cache (Phase 9): a lookup done minutes ago answers
+        # at once, with its age, so the model can say so. Gated tools never.
+        cache = self.cache if not self.cfg.needs_confirmation(name) else None
+        if cache is not None:
+            hit = cache.recent(name, args, tool["handler"])
+            if hit is not None:
+                kept, age = hit
+                cache.turn["tools"].append((name, age))
+                cache.count("results")
+                return f"(Looked up {age_words(age)}.) {kept}"[:12000]
+
         try:
             result = tool["handler"](**args)
         except TypeError as e:
@@ -365,6 +422,13 @@ class Brain:
         if isinstance(result, (dict, list)):
             result = json.dumps(result, ensure_ascii=False, default=str)
         result = str(result)
+        if cache is not None:
+            cache.keep(name, args, tool["handler"], result)
+        # A change JARVIS made drops what it made stale, gated or not (deleting
+        # an event asks first, and must clear the cached calendar too).
+        if self.cache is not None and name in INVALIDATES and not looks_failed(result):
+            for stale in INVALIDATES[name]:
+                self.cache.forget_tool(stale)
         return result[:12000] if len(result) > 12000 else result
 
     # ------------------------------------------------------------------
@@ -397,8 +461,10 @@ class Brain:
         `on_tool_done(name, seconds)` once it has finished (the HUD's spinner).
         Afterwards self.timing holds first_text / total / per-tool seconds."""
         t0 = time.perf_counter()
-        self.timing = {"first_text": None, "total": None, "tools": []}
+        self.timing = {"first_text": None, "total": None, "tools": [], "cached_tokens": None}
         self._cancel.clear()
+        if self.cache is not None:
+            self.cache.start_turn()
         self.set_language_from(user_text)
         # A greeting due (first today, back after days, a birthday, late):
         # named in the system prompt, said as the reply's opening words.
@@ -412,6 +478,8 @@ class Brain:
             return reply
         finally:
             self.timing["total"] = time.perf_counter() - t0
+            if self.cache is not None:
+                self.timing["cache"] = self.cache.turn
             self._emit = _ignore
             self.registry.speak = lambda _text: False
             if self._greeting and reply and not self._cancel.is_set():
@@ -473,11 +541,14 @@ class Brain:
 
         with self._notes_lock:
             notes, self._notes = self._notes, []
-        content = user_text
-        if notes:
-            content = ("[Background updates since the user last spoke: "
-                       + " ".join(notes) + "]\n\n" + user_text)
-        self.messages.append({"role": "user", "content": content})
+        extras: list[str] = [self._try_shortcut(user_text, on_tool, on_tool_done),
+                             self._earlier_papers(user_text)]
+        paper_results: list[str] = []
+        content = self._user_content(user_text, notes, extras)
+        # "said" and "notes" let retract_last_turn() give back the user's own
+        # words and requeue the notes, whatever else rides in the message.
+        self.messages.append({"role": "user", "content": content,
+                              "said": user_text, "notes": list(notes)})
         self.memory.log_turn("user", user_text)
         self._trim()
 
@@ -517,8 +588,12 @@ class Brain:
                                           f"connection there.", heard=partial)
                 return self._end_turn(
                     f"My connection to the model failed: {gemini.short_error(e)}")
+            if _hop == 0:
+                self.timing["cached_tokens"] = getattr(self, "_cached_tokens", None)
             if cut:
                 return self._interrupted(text, used)
+            if _hop == 0:
+                self._learn_shortcut(user_text, call_parts)
 
             if quiet:
                 quiet = False
@@ -595,6 +670,8 @@ class Brain:
                     if out == DECLINED:
                         asked = getattr(self, "_asked", None)
                         declined = asked if asked and asked[0] == name else (name, args)
+                    if name == "search_papers":
+                        paper_results.append(str(out))
                 self.messages.append({"role": "tool", "tool_name": name, "content": out})
             if declined:
                 # A "no" ends the request, and JARVIS says what didn't happen
@@ -618,8 +695,37 @@ class Brain:
         if not final_text:
             final_text = "Done."
             emit(final_text + "\n")
+        # A paper answer is kept only from a search that found papers, and
+        # never from a turn that also used live search: answers built on
+        # current things must not outlive their minutes (spec, layer 4).
+        found = [r for r in paper_results if not looks_failed(r)]
+        live = {"web_search", "get_news"} & {n for n, _s in self.timing["tools"]}
+        if found and not live and self.cache is not None and not self._cancel.is_set():
+            links = re.findall(r"https?://[^\s)\]>,]+", "\n".join(found))
+            if links:
+                try:
+                    self.cache.keep_papers(user_text, final_text, list(dict.fromkeys(links))[:5])
+                except Exception:
+                    pass
         self.memory.log_turn("assistant", final_text)
         return final_text
+
+    def _earlier_papers(self, user_text: str) -> str:
+        """Layer 4 of the cache: an earlier paper search's answer to a similar
+        question (at most cache.answers_days old), offered to the model as a
+        starting point; it decides whether it answers this one."""
+        if self.cache is None:
+            return ""
+        try:
+            found = self.cache.papers_for(user_text)
+        except Exception:
+            found = None
+        if not found:
+            return ""
+        links = ", ".join(found["links"]) or "none recorded"
+        return (f"[An earlier answer to a similar question, from {age_words(found['age'])}: "
+                f"{found['reply'][:1500]} Papers: {links}. Use it if it answers this; "
+                f"search again if it doesn't.]")
 
     def _call_model(self, config, streaming: bool, emit):
         """One model call. Returns (call_parts, text, candidate, model, cut);
@@ -630,8 +736,10 @@ class Brain:
         its own chunk, with its thought_signature on the part as usual; the
         last chunk holds an empty or signature-only part, which is skipped."""
         contents = lambda model: [self._to_content(m, model) for m in self.messages]  # noqa: E731
+        self._cached_tokens = None
         if not streaming:
             resp, used = self.llm.generate(contents=contents, config=config)
+            self._note_usage(resp)
             cand = resp.candidates[0] if resp.candidates else None
             content = getattr(cand, "content", None)
             parts = (getattr(content, "parts", None) or []) if content else []
@@ -642,6 +750,7 @@ class Brain:
         chunks = self.llm.stream(contents=contents, config=config)
         try:
             for chunk, used in chunks:
+                self._note_usage(chunk)
                 c = chunk.candidates[0] if chunk.candidates else None
                 cand = c if c is not None else cand
                 content = getattr(c, "content", None)
@@ -667,6 +776,94 @@ class Brain:
         if texts:
             emit("\n")      # this hop's text is complete: speak its last sentence now
         return calls, "".join(texts), cand, used, False
+
+    def _try_shortcut(self, user_text: str, on_tool=None, on_tool_done=None) -> str:
+        """Layer 3 of the cache (Phase 9): a request that has needed the same
+        lookup at least twice gets it run now, before the model is asked, so
+        one round trip answers it instead of two. "One moment" plays at once
+        (on_tool), as it would for the tool. Waits at most
+        cache.shortcut_wait_seconds; a slower lookup carries on in the
+        background (its result lands in layer 2) and isn't attached. Returns
+        the note for the user message, or ""."""
+        cache = self.cache
+        if cache is None:
+            return ""
+
+        def usable(name: str) -> bool:
+            return self.registry.get(name) is not None and not self.cfg.needs_confirmation(name)
+
+        try:
+            found = cache.shortcut_for(user_text, usable)
+        except Exception:
+            found = None
+        if not found:
+            return ""
+        name, args = found
+        if self.verbose:
+            print(f"   [shortcut] {name}({json.dumps(args)[:120]})\n", end="", flush=True)
+        if on_tool is not None:
+            try:
+                on_tool(name, dict(args))
+            except Exception as e:      # a voice problem must not break the turn
+                print(f"   [voice] {e}")
+        box: dict = {}
+        started = time.perf_counter()
+        worker = threading.Thread(target=lambda: box.update(out=self._run_tool(name, dict(args))),
+                                  daemon=True, name="shortcut")
+        worker.start()
+        worker.join(float(self.cfg.get("cache.shortcut_wait_seconds", 0.8)))
+        seconds = time.perf_counter() - started
+        out = box.get("out")
+        used = out is not None and not isinstance(out, SpokenAnswer) and not looks_failed(out)
+        cache.turn["shortcut"] = {"tool": name, "seconds": seconds, "used": used}
+        if on_tool_done is not None:
+            try:
+                on_tool_done(name, seconds)
+            except Exception as e:      # a display problem must not break the turn
+                print(f"   [hud] {e}")
+        if not used:
+            # Too slow (or failed): it only delayed the model. Forgotten, so it
+            # doesn't do that on every repeat; two more choices relearn it.
+            if not self._cancel.is_set():
+                cache.forget_shortcut(user_text)
+                cache.count("shortcut_slow")
+            return ""
+        out = str(out)[:2000]
+        when = "" if out.startswith("(Looked up ") else " just now"
+        return (f"[Looked up{when}, because this request usually needs it: "
+                f"{name} returned: {out}]")
+
+    def _learn_shortcut(self, user_text: str, call_parts) -> None:
+        """After the first model hop: learn the lookup the model chose for
+        this request, or, when a shortcut was attached and the model asked for
+        a lookup anyway, forget that shortcut (it cost a wait and wasn't
+        trusted)."""
+        cache = self.cache
+        if cache is None:
+            return
+        from core.cache import SHORTCUT_TOOLS
+
+        calls = [(p.function_call.name, dict(p.function_call.args or {})) for p in call_parts]
+        attached = (cache.turn.get("shortcut") or {}).get("used")
+        try:
+            if attached:
+                if any(n in SHORTCUT_TOOLS for n, _a in calls):
+                    cache.forget_shortcut(user_text)
+                    cache.count("shortcut_miss")
+                else:
+                    cache.count("shortcuts")
+            elif cache.turn.get("shortcut") is None and len(calls) == 1:
+                cache.learn(user_text, *calls[0])
+        except Exception:
+            pass
+
+    def _note_usage(self, response) -> None:
+        """Google's cached tokens for this request (Phase 9, layer 5), from
+        whichever response or chunk carries the usage."""
+        usage = getattr(response, "usage_metadata", None)
+        cached = getattr(usage, "cached_content_token_count", None) if usage else None
+        if cached is not None:
+            self._cached_tokens = cached
 
     def _spoken_answer(self, answer: SpokenAnswer, emit) -> str:
         """A tool already gave the whole answer (solve_carefully streams the
@@ -707,6 +904,10 @@ class Brain:
                        for t in tail):
                     return None
                 del self.messages[i:]
+                if "said" in m:
+                    for note in m.get("notes") or []:
+                        self.add_note(note)
+                    return str(m["said"])
                 content = str(m.get("content") or "")
                 if content.startswith("[Background updates since the user last spoke: "):
                     note, _, content = content.partition("]\n\n")

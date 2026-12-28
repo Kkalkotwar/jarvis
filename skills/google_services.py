@@ -25,6 +25,7 @@ import base64
 import datetime as dt
 import json
 import re
+import threading
 import time
 import webbrowser
 from email.mime.text import MIMEText
@@ -45,6 +46,9 @@ SCOPES = [
     "https://www.googleapis.com/auth/presentations",
 ]
 _services: dict = {}
+# Each thread's own connection to Google (_per_thread_request): since Phase 9
+# the cache's refresh and shortcut threads call these tools beside the turn's own.
+_thread_http = threading.local()
 
 DOC = "application/vnd.google-apps.document"
 SHEET = "application/vnd.google-apps.spreadsheet"
@@ -141,8 +145,27 @@ def _service(api: str, version: str):
     if api not in _services:
         creds = _credentials()             # says "sign in" before any slow import
         from googleapiclient.discovery import build
-        _services[api] = build(api, version, credentials=creds, cache_discovery=False)
+        _services[api] = build(api, version, credentials=creds, cache_discovery=False,
+                               requestBuilder=_per_thread_request(creds))
     return _services[api]
+
+
+def _per_thread_request(creds):
+    """Google's own recipe for thread safety: httplib2 isn't thread-safe, so
+    every request is built on its thread's own authorised connection (made
+    once per thread, then reused). Since Phase 9 the cache refreshes today's
+    calendar and runs shortcut lookups on threads of their own, beside the
+    turn's calls."""
+    def build_request(_shared_http, *args, **kwargs):
+        import google_auth_httplib2
+        from googleapiclient.http import HttpRequest, build_http
+
+        mine = getattr(_thread_http, "http", None)
+        if mine is None or getattr(_thread_http, "creds", None) is not creds:
+            mine = google_auth_httplib2.AuthorizedHttp(creds, http=build_http())
+            _thread_http.http, _thread_http.creds = mine, creds
+        return HttpRequest(mine, *args, **kwargs)
+    return build_request
 
 
 def _fail(what: str, e: Exception) -> str:

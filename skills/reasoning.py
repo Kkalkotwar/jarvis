@@ -49,10 +49,28 @@ WRITTEN = ("You solve hard problems for {name}, an AI assistant. Work it out car
 # character, so it works on streamed pieces that split a "**" in two.
 _UNSPEAKABLE = str.maketrans("", "", "*`#$\\")
 
+# Said before an answer from the cache's store (Phase 9, layer 4): the same
+# problem, worked out before, answered in under a second instead of 4-14 s.
+EARLIER = "I worked this one out earlier. "
+_DROPPED = " (The connection dropped before the end.)"
+
 
 def solve_carefully(reg, problem: str, speak_answer: bool = True,
                     check_with_code: bool = False, llm=None) -> str:
     cfg = reg.cfg
+    mode = "spoken" if speak_answer else "written"
+    cache = getattr(reg, "cache", None)
+    # Checking with code is a request for fresh work: never from the store.
+    if cache is not None and not check_with_code:
+        try:
+            known = cache.answer_for(problem, mode)
+        except Exception:
+            known = None
+        if known:
+            if not speak_answer:
+                return known
+            text = EARLIER + known
+            return SpokenAnswer(text, bool(reg.speak(text)))
     llm = llm or gemini.shared(cfg)
     chain = list(cfg.get("assistant.reasoning_models") or []) or cfg.models
     level = str(cfg.get("assistant.reasoning_thinking", "low")).upper()
@@ -74,8 +92,10 @@ def solve_carefully(reg, problem: str, speak_answer: bool = True,
     )
     pieces: list[str] = []
     spoken = False
+    complete = True         # kept for next time only if it came back whole
+    model = ""
     try:
-        for chunk, _model in llm.stream(contents=[problem], config=config, models=chain):
+        for chunk, model in llm.stream(contents=[problem], config=config, models=chain):
             cand = chunk.candidates[0] if chunk.candidates else None
             content = getattr(cand, "content", None)
             for p in (getattr(content, "parts", None) or []) if content else []:
@@ -86,6 +106,7 @@ def solve_carefully(reg, problem: str, speak_answer: bool = True,
                 if speak_answer and reg.speak(text):
                     spoken = True
             if reg.cancelled():
+                complete = False
                 break               # the user cut in: keep what they heard
     except gemini.AllModelsBusy:
         return ("NOT SOLVED: every reasoning model is busy right now. Answer from "
@@ -93,10 +114,16 @@ def solve_carefully(reg, problem: str, speak_answer: bool = True,
     except Exception as e:
         if not pieces:
             return f"Couldn't reach the reasoning model: {gemini.short_error(e)}"
-        pieces.append(" (The connection dropped before the end.)")
+        complete = False
+        pieces.append(_DROPPED)
     answer = "".join(pieces).strip()
     if not answer:
         return "The reasoning model sent back no answer. Answer it yourself if you can."
+    if cache is not None and complete:
+        try:
+            cache.keep_answer(problem, mode, answer, str(model or ""))
+        except Exception:
+            pass
     return SpokenAnswer(answer, spoken) if speak_answer else answer
 
 

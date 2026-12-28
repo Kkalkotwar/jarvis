@@ -2027,7 +2027,7 @@ def _watcher_tells_brain_first():
     j = jv.Jarvis.__new__(jv.Jarvis)
     j.cfg, j.running, j._turn_lock = cfg, True, _th.Lock()
     j.brain = types.SimpleNamespace(add_note=notes.append)
-    j.say = said.append
+    j.say = lambda text, **_kw: said.append(text)   # say(text, pin=...) since Phase 9
     pending = [dict(_done[0])]
     real_pop = cc.pop_finished
     cc.pop_finished = lambda: [pending.pop()] if pending else []
@@ -2233,7 +2233,7 @@ def _advanced_wording():
     j = jv.Jarvis.__new__(jv.Jarvis)
     j.cfg = cfg
     j.brain = types.SimpleNamespace(add_note=notes.append)
-    j.say = said.append
+    j.say = lambda text, **_kw: said.append(text)   # say(text, pin=...) since Phase 9
     real_show = cc.show_claude_job
     cc.show_claude_job = lambda job: "On screen now"
     try:
@@ -3785,7 +3785,7 @@ def _confirm(request, answers, cut_in=False, approved=(), voice=True, tool="run_
     j._confirming, j._approved = _th.Event(), set(approved)
     j.ears = _VoiceEars(v, answers)
     said = []
-    j.say = said.append
+    j.say = lambda text, **_kw: said.append(text)   # say(text, pin=...) since Phase 9
     j._turn_voice = {"verdict": v.submit(request), "audio": request, "cut_in": cut_in}
     out = j.confirm(tool, {"code": "print(1)", "purpose": "print a number"})
     return out, said, j, tmp
@@ -4007,6 +4007,23 @@ check("system prompt lists the next seven days with their dates (11 Dec: Saturda
 check("confirm gate blocks", lambda: b._run_tool("delete_file", {"path": "~/Desktop/x"}))
 check("unknown tool", lambda: b._run_tool("nope", {}))
 check("bad args", lambda: b._run_tool("calculate", {"wrong": 1}))
+def _drop_checked_answer_tool():
+    # Phase 9: registered only by a Brain that has a cache (here a temp one).
+    import tempfile as _tf
+    from core.cache import Cache, Store
+    _d = Path(_tf.mkdtemp(prefix="jarvis_skills_cache_"))
+    _c = Cache(cfg, Store(_d / "c.db"))
+    b2 = brain_mod.Brain(cfg, reg, mem, confirm_fn=lambda n, p: False, cache=_c)
+    try:
+        _c.keep_answer("Integrate x squared from 0 to 3", "spoken", "Nine.")
+        said = b2._run_tool("drop_checked_answer", {})
+        _assert("Forgotten" in said and _c.answer_for("Integrate x squared from 0 to 3",
+                                                       "spoken") is None, said)
+        return b2._run_tool("drop_checked_answer", {"problem": "anything"})
+    finally:
+        reg.cache = None
+        reg._tools.pop("drop_checked_answer", None)     # the shared registry, as it was
+check("drop_checked_answer tool (Phase 9)", _drop_checked_answer_tool)
 check("project edits need confirmation", lambda: _assert(
     "declined" in b._run_tool("claude_edit_project", {"folder": "~", "task": "x"}), "no gate"))
 # Background notes ride along with the next turn (think() fails on the stub

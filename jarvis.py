@@ -166,6 +166,10 @@ def exit_intent(text: str, name: str = "jarvis") -> str | None:
 # ======================================================================
 class Jarvis:
     hud = Hud(enabled=False)        # replaced in __init__ (tests build Jarvis without it)
+    # The cache (Phase 9, core/cache.py): set in __init__ when it's on.
+    store = None                    # core.cache.Store: data/cache.db
+    cache = None                    # core.cache.Cache: layers 2-4
+    _clip_hits_at_turn = 0          # the voice cache's hits when the turn began
     # Know who's talking (Phase 8): set in __init__ once the owner has enrolled.
     voice = None                    # core.speaker.VoiceID
     _pending_voice = None           # who said what was just heard (Ears.take_voice)
@@ -249,8 +253,20 @@ class Jarvis:
             self.guard.on_unduck = lambda: self.speaker.duck(1.0)
             self.guard.on_barge = self._on_barge
 
+        # The cache (Phase 9): one file, data/cache.db, never jarvis.db.
+        # Layers 2-4 in any mode; layer 1 (spoken lines) in voice mode.
+        from core import cache as cache_mod
+
+        self.store = cache_mod.open_store(self.cfg)
+        if self.store is not None:
+            self.cache = cache_mod.Cache(self.cfg, self.store)
+            if self.speaker is not None and self.cfg.get("cache.voice", True):
+                from core.voice_cache import VoiceClips
+
+                self.speaker.clips = VoiceClips(self.store, self.cfg.data_dir / "voice_cache",
+                                                int(self.cfg.get("cache.voice_clips", 500)))
         self.brain = Brain(self.cfg, self.registry, self.memory,
-                           confirm_fn=self.confirm)
+                           confirm_fn=self.confirm, cache=self.cache)
         if self.speaker:
             # Devanagari is read in the voice of the language replies are in.
             self.speaker.language_source = lambda: self.brain.language
@@ -266,7 +282,9 @@ class Jarvis:
         self._greeted = threading.Event()
 
     # ------------------------------------------------------------------
-    def say(self, text: str) -> None:
+    def say(self, text: str, pin: bool = False) -> None:
+        """`pin`: a fixed line written in code, kept by the voice cache the
+        first time it's said (Phase 9)."""
         print(f"\n  {self.cfg.assistant_name}: {text}\n")
         self.hud.subtitle(text)
         self._first_line = True         # streamed lines after this get their own label
@@ -276,17 +294,18 @@ class Jarvis:
         if self.speech:
             self.speech.wait_idle()     # never talk over a streamed reply
         if self.text_mode or not self.ears:
-            self.speaker.say(text)
+            self.speaker.say(text, pin=True) if pin else self.speaker.say(text)
             return
-        self._speak_interruptibly(text)
+        self._speak_interruptibly(text, pin=True) if pin else self._speak_interruptibly(text)
 
-    def _speak_interruptibly(self, text: str) -> None:
+    def _speak_interruptibly(self, text: str, pin: bool = False) -> None:
         """Speak, but stop the instant the user tries to interrupt: a key in
         push mode, or their voice (the echo guard tells it from JARVIS's
         own). What they said over it goes to the next listen()."""
         self._forget_earlier_keys()
         guard = self._arm_guard()
-        thread = threading.Thread(target=self.speaker.say, args=(text,), daemon=True)
+        thread = threading.Thread(target=self.speaker.say, args=(text,),
+                                  kwargs={"pin": True} if pin else {}, daemon=True)
         thread.start()
         try:
             while thread.is_alive():
@@ -422,7 +441,11 @@ class Jarvis:
                 " If so, say: yes, go ahead." if self.voice is not None else "")
             for attempt in range(2):
                 self._answer_since = time.time()     # word checks over the question count too
-                self.say(ask if attempt == 0 else "Sorry, was that a yes or a no?")
+                # The question names the action, so only the re-ask is a fixed line.
+                if attempt == 0:
+                    self.say(ask)
+                else:
+                    self.say("Sorry, was that a yes or a no?", pin=True)
                 self.hud.listening("yes or no?")
                 reply = self._listen_for_answer()    # a yes said over the question counts
                 print(f"  [you] {reply}")
@@ -434,7 +457,7 @@ class Jarvis:
                     if answer:
                         self._maybe_stop_asking(tool_name, reply)
                     return answer
-            self.say("I didn't catch a yes, so I'll leave it.")
+            self.say("I didn't catch a yes, so I'll leave it.", pin=True)
             return False
         finally:
             self._confirming.clear()
@@ -520,7 +543,7 @@ class Jarvis:
         if verdict.who == "not_you" and not first.get("cut_in"):
             return self._needs_owner(action)
         self._answer_since = time.time()
-        self.say("To be sure it's you, please say: yes, go ahead.")
+        self.say("To be sure it's you, please say: yes, go ahead.", pin=True)
         self.hud.listening("say 'yes, go ahead'")
         reply = self._listen_for_answer()
         print(f"  [you] {reply}")
@@ -726,7 +749,11 @@ class Jarvis:
                         else re.sub(r",\s*\{%s\}" % key, "", text))
             base = Path(tempfile.gettempdir()) / f"jarvis_ack_{os.getpid()}_{language}_{i}"
             try:
-                ready.append((text, self.speaker.render(text, base)))
+                # Fixed lines: the voice cache keeps them, so the next start
+                # loads them from disk instead of asking Microsoft again.
+                ready.append((text, self.speaker.render(text, base, pin=True)
+                              if getattr(self.speaker, "clips", None) is not None
+                              else self.speaker.render(text, base)))
             except Exception:
                 pass                    # no acknowledgements, nothing else lost
         random.shuffle(ready)
@@ -784,6 +811,8 @@ class Jarvis:
 
         self._forget_earlier_keys()
         self.hud.thinking()
+        clips = getattr(self.speaker, "clips", None)
+        self._clip_hits_at_turn = clips.hits if clips is not None else 0
         self.speech.start_turn()
         guard = self._arm_guard()       # from now on the user may carry on, or cut in
         worker = threading.Thread(target=work, daemon=True, name="think")
@@ -923,6 +952,14 @@ class Jarvis:
         voice = self._request_verdict(wait=0.2)
         if voice is not None:
             parts.append(f"voice: {voice.describe()} ({voice.ms:.0f} ms)")
+        from core.cache import cache_note
+
+        clips = getattr(self.speaker, "clips", None) if self.speaker else None
+        note = cache_note(t.get("cache"),
+                          (clips.hits - self._clip_hits_at_turn) if clips is not None else 0,
+                          t.get("cached_tokens"))
+        if note:
+            parts.append(note)
         print(f"   [timing] {' · '.join(parts)}")
 
     # ------------------------------------------------------------------
@@ -1080,7 +1117,7 @@ class Jarvis:
             return f"Systems online, {self.cfg.address_as}."
 
     def _greet(self) -> None:
-        self.say(self._startup_greeting())
+        self.say(self._startup_greeting(), pin=True)
         self._greeted.set()
 
     def run_text(self) -> None:
@@ -1175,6 +1212,9 @@ class Jarvis:
             from skills import claude_code
             claude_code.recover()    # builds that ran on, or finished, while JARVIS was off
             threading.Thread(target=self.claude_job_watcher, daemon=True).start()
+        if self.cache is not None and self.cfg.get("cache.refresh", True):
+            # Home weather and today's calendar, kept fresh (Phase 9, layer 2).
+            self.cache.start_refresh(self.registry, lambda: self.running)
         try:
             if self.text_mode:
                 self.run_text()
@@ -1187,12 +1227,22 @@ class Jarvis:
                 self.ears.close()
             if self.speaker:
                 self.speaker.close()
-            for _text, path in [item for ready in self._acks.values() for item in ready]:
-                try:
-                    path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            self._forget_acks()
+            if self.store is not None:
+                self.store.close()          # queued cache writes finish first
             print("\n  Jarvis offline.\n")
+
+    def _forget_acks(self) -> None:
+        """Delete this session's acknowledgement clips, except those the
+        voice cache keeps (they play instantly at the next start)."""
+        keeps = getattr(self.speaker, "keeps", None) if self.speaker else None
+        for _text, path in [item for ready in self._acks.values() for item in ready]:
+            if callable(keeps) and keeps(path):
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 # ======================================================================
@@ -1642,6 +1692,22 @@ def _check_claude_code(cfg: Config) -> None:
             pass
 
 
+def _check_cache(cfg: Config) -> None:
+    """Each cache layer's size and how often it has been used. Optional:
+    a note, never MISSING (JARVIS works the same without it)."""
+    if not cfg.get("cache.enabled", True):
+        print("    note  the cache is switched off (cache.enabled in config.yaml)")
+        return
+    try:
+        from core.cache import report
+
+        for line in report(cfg):
+            print(f"    ok    {line}")
+        print("    note  python jarvis.py --clear-cache empties it (never your memory)")
+    except Exception as e:
+        print(f"    note  couldn't read the cache: {e}")
+
+
 def _check_screens_and_google(cfg: Config) -> None:
     """Phase 7: the UI kit and its libraries, the map services, and the
     Google sign-in. All optional: notes, not MISSING."""
@@ -1776,6 +1842,9 @@ def preflight() -> None:
     except Exception as e:
         print(f"    note  couldn't finish the work-tools check: {e}")
 
+    print("\n  Checking the cache (Phase 9)...")
+    _check_cache(cfg)
+
     print("\n  Checking screens, maps and Google...")
     try:
         _check_screens_and_google(cfg)
@@ -1826,7 +1895,15 @@ def main() -> None:
                     help="record your voiceprint, so only your voice approves risky steps (~1 min)")
     ap.add_argument("--check-voice", action="store_true",
                     help="say a few things and see whose voice JARVIS thinks it is")
+    ap.add_argument("--clear-cache", action="store_true",
+                    help="empty the cache (kept results, shortcuts, answers, voice clips); "
+                         "never your memory")
     args = ap.parse_args()
+
+    if args.clear_cache:
+        from core.cache import clear
+        print(clear(Config().data_dir))
+        return
 
     if args.setup:
         preflight()
@@ -1844,6 +1921,7 @@ def main() -> None:
         j = Jarvis(text_mode=args.text or bool(args.say))
         if args.say:
             j.say(j.brain.think(args.say))
+            j._print_timing()
             # A one-shot that started a Claude job would otherwise exit and
             # orphan it — wait, then announce, like the live watcher would.
             if "claude_code" in j.registry.loaded:
@@ -1860,6 +1938,8 @@ def main() -> None:
                 background.wait(300)
             for item in background.pop_finished():
                 j.announce_background(item)
+            if j.store is not None:
+                j.store.close()     # the cache's queued writes, before the process ends
         else:
             j.start()
         # Let the process exit — close the hidden placeholder and any

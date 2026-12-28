@@ -49,7 +49,8 @@ speech, short- and long-term memory; `core/toolbox.py`, `core/router.py`,
 28 Dec, Groq and Tavily keys in; waiting for the user's live test. Five ideas
 from OpenJarvis (repeated steps, hidden orders, always yes / always no, learning
 about the owner, the morning briefing; plan `doc/plans/2026-12-28-five-ideas-plan.md`)
-built 29 Dec, waiting for the live test. Next: Phase 10, the
+built 29 Dec; first live test the same night, its faults fixed (see "First live
+test" below), waiting for the second. Next: Phase 10, the
 Live Development Monitor (`doc/specs/2026-12-17-live-monitor-design.md`).
 JARVIS will be open-sourced: free tiers only, and as few tokens as possible,
 never at the cost of accuracy (the user, 28 Dec).
@@ -177,7 +178,7 @@ mode when you're specifically changing voice code.
 | `skills/ui_builder.py` | `build_ui(request, name, level, title)` (Phase 7). Detailed (default): `_detailed` in the background (`core/background.py`) — the designer (`assistant.reasoning_models`, then the everyday models; `BUILDER` is the kit reference and the rules: honesty, SIMULATED tags, grid rows summing to 12) writes the page, it's loaded hidden, its errors go back to the designer once (`FIXER`), then it's revealed and announced. Changes start from the saved source. Advanced: `_advanced` starts a Claude Code job with `advanced=True` (`ADVANCED_BRIEF`; the simpler version beside it as `previous-version.html`); the user's rule is enforced against their own words (`ASKED_FOR_MORE` on `registry.user_text`): advanced only when they asked for more or the page already is advanced, and a page they call too simple shifts up even if the model forgot the level. |
 | `skills/maps.py` | `plan_route(origin, destination, via, vehicle, daily_km)` (Phase 7). At once: places (`find_place`: Open-Meteo's search shared with the weather, then Nominatim), the road route (`road_route`: Valhalla, motorcycle / motor_scooter costing obeys roads that ban two-wheelers; OSRM backup with a warning), `Line` (km along, distance off, ~60 km stretches), `_days`, the page (`PAGE`, built from the kit, no model) shown with Google Maps buttons per day. Background (`_enrich`): overnight town names (Nominatim, 1/s), elevation (Open-Meteo, 100 points), weather at the day ends, places per stretch (`places_in_piece`: an Overpass box query, two at a time on different servers, filtered by distance per kind, `thin_places` through towns) pushed live into the page (`jvRoute.*` via `visuals.run_js`), then `_summary` spoken (counts, the longest stretch with no fuel listed, day ends, weather). Cached in `data/routes/<key>.json`. `maps.places: google` uses `_google_places` (Places API searchAlongRoute, untested without a key). |
 | `skills/google_links.py` | `open_google(app, ...)` (Phase 7): Gmail compose, Calendar event template, Maps search and directions (two-wheeler mode), YouTube, Drive search, docs.new / sheets.new / slides.new / forms.new, meet.new, Translate, Keep, News, opened ready-filled in the browser (`link()` builds the URL). No sign-in; the user presses Send or Save. |
-| `skills/google_services.py` | The user's Google account (key `google`, off until signed in): Calendar (get, create, update in place with its own reminder, delete after looking it up), Gmail (list, read, draft, send), Tasks, Drive (search, read: Docs as text, Sheets as CSV; upload), Docs (`doc_requests`: simple Markdown to API requests, UTF-16 positions, lists grouped so numbering holds), Sheets (create from rows or CSV, read, append), Slides (title slide plus one per entry), `show_my_day` (a kit dashboard plus a summary). Sign-in only through `python jarvis.py --google-signin` (`sign_in`); a tool never opens a browser; `_credentials` checks the token before any import. `send_email`, `delete_calendar_event`, `drive_upload` are in `safety.confirm_before`. Since Phase 9, every request runs on its own thread's connection (`_per_thread_request`, Google's thread-safety recipe through `build(requestBuilder=)`): the cache's refresh and shortcut threads call these tools beside the turn's own, and httplib2 isn't thread-safe. |
+| `skills/google_services.py` | The user's Google account (key `google`, off until signed in): Calendar (get, create, update in place with its own reminder, delete after looking it up), Gmail (list, read, draft, send), Tasks, Drive (search, read: Docs as text, Sheets as CSV; upload), Docs (`doc_requests`: simple Markdown to API requests, UTF-16 positions, lists grouped so numbering holds), Sheets (create from rows or CSV, read, append), Slides (title slide plus one per entry), `show_my_day` (a kit dashboard plus a summary). Sign-in only through `python jarvis.py --google-signin` (`sign_in`); a tool never opens a browser; `_credentials` checks the token before any import. `send_email`, `delete_calendar_event`, `drive_upload` are in `safety.confirm_before`. httplib2 isn't thread-safe and the cache's threads call these tools beside the turn's own, so each connection serves one request at a time and is then kept for the next, on any thread (`_Connections`, `_pooled_request`; one per thread meant a new connection every turn). `check_recipient` is `send_email`'s precheck (29 Dec): "me", or an address made up for the user, becomes the signed-in Gmail (`own_address`); any other must come from the user, the conversation (`registry.seen`) or their mail. `_messages` reads all emails in one batch. |
 | `ui/kit/` | `jarvis-kit.css` / `jarvis-kit.js`: the look (scoped to `jv-*` and `body.jv`) and the components (`jv-app`, `jv-grid`, `jv-panel`, `jv-stat`, `jv-gauge`, `jv-ring`, `jv-bar`, `jv-chart`, `jv-table`, `jv-list`/`jv-item`, `jv-timeline`/`jv-event`, `jv-log`, `jv-tabs`, `jv-radar`, `jv-wave`, `jv-scene` with presets, `jv-map`, `jv-clock`, `jv-countdown`) and helpers (`JV.ready`, `JV.tick`, `JV.scene`, ...). Custom elements without shadow DOM, set up once the document is parsed; component errors go to `window.__jv.errors`. `ui/vendor/`: three.js r128 (+ OrbitControls), Leaflet 1.9.4, Chart.js 4.4.1, each checked byte-for-byte on two CDNs (`ui/vendor/README.md`; `--setup` checks the hashes). |
 | `skills/reasoning.py` | `solve_carefully` — hard problems to `assistant.reasoning_models` at `reasoning_thinking` ("low"), streamed straight into the voice through `reg.speak`, returned as a `SpokenAnswer`. `speak_answer=false` returns the full working (LaTeX) for a next step such as a document; `check_with_code` adds Google's Python sandbox (~2 s). Since Phase 9: with `reg.cache`, the same problem (same mode, numbers and operators) is answered from the store at once, spoken after `EARLIER`, unless asked again within 30 minutes or with `check_with_code` (fresh work then); only a complete answer is kept (not cut off, not broken off). |
 | `skills/documents.py` | `create_document` (content: built at once; brief: drafted in the background by the reasoning models, `core/background.py`), `add_to_document`, `read_document`. A Markdown dialect (`FORMAT`) → python-docx: native Word equations (LaTeX → latex2mathml → Office's MML2OMML.XSL; pictures without Office), numbered equations, captioned tables and figures, charts (`chart_png`, also used by the data tools), figure slots, code, A4. Drafts get a "check all values" note, and charts whose numbers aren't in the brief become figure slots. "The document" is resolved by `_resolve()`: blank path = the newest entry in `data/documents.json` (every document JARVIS made or edited), a title or name matches those first; additions to a draft still being written are queued (`_pending`) and applied once it's saved; `section` inserts at the end of that section (`_section_end`); a file open in Word is closed there first (only with no unsaved changes) and reopened (`_release_from_word`), and read through Word when it's locked (`_read_via_word`). `fill_figure_slots` (background: the reasoning models plan a computed figure per empty slot, keyword fallback, charts only of the document's own numbers via `_chart_from_tables`) and `remove_figure` (renumbers captions and references; `_drop_unused_images`). Drafts: `_keep_charts_with_data` drops invented charts, `_slots_to_figures` turns empty slots into figures or removes them. |
@@ -283,6 +284,7 @@ python tests/test_loop.py     # the agentic loop against a scripted fake model
 python tests/test_cache.py    # the cache (Phase 9), on temp files only; seconds
 python tests/test_reliability.py  # tool groups, second service, memory, clean speech; seconds
 python tests/test_ideas.py    # hidden orders, always yes / no, learning, the briefing; seconds
+python tests/test_live.py     # what the 29 Dec live test found: recipients, corrections, long waits; seconds
 # test_skills.py uses data/test.db: never run two of it at once
 ```
 
@@ -1381,7 +1383,32 @@ user's choices: the briefing is offered once each morning, learning is quiet,
   (`_blanket_covers`). A `Declined` is falsy: never `declined or answer`.
 - A test that needs a long chain of steps must use different arguments each
   time, or it's stopped as a repeat.
-Idea 6 (MCP) is left out. Not done: the live test.
+Idea 6 (MCP) is left out.
+
+**First live test (29 Dec, 00:53), and what it changed** (`tests/test_live.py`):
+- "Send me an email" went to an address the model made up from the Windows folder
+  names in its prompt (it existed: the user's work account), and "always yes" was
+  then kept for it. Hence `check_recipient`. Never let a model fill in an address.
+- "No, not from that one, I wanted ..." only got "I won't". `consent.correction`:
+  such a no ends the step ("All right, not like that.") and its words are the next
+  request at once (`Jarvis._correction`, `handle`), in the voice that said them.
+- "Can you help me with complex algebra?" called `solve_carefully` with no problem:
+  53 and 90 s. `reasoning.nothing_to_solve` answers at once. A real problem is
+  announced (`registry.heads_up`, reactions of kind "heavy"), asks the next model
+  after 12 s, gives up on first words after 45 s, and "Still on it" comes every
+  12 s (`still_again_seconds`). The same two requests replayed live: 5.5 and 6.1 s.
+- The briefing's 3 s ran out on email: the first Gmail call was cold (3 s), and five
+  emails took 1.8 s one by one (0.3 s in a batch). Gmail is warmed at start-up.
+- A sent email found by a search was said to be "in your inbox": listings now mark
+  SENT ones and to whom.
+- Whisper heard "brief me" as "please me", "believe me", "breathe me": 0 of 6 test
+  clips right, 6 of 6 with it in `voice.vocabulary`, same time.
+- On battery Windows slows a console program down: Whisper 1.5 s a sentence, 1.2 s
+  with `config.full_speed()`. The 5.1 s one (just after the browser opened) isn't
+  explained for certain.
+- `[timing]` counted the time spent on a yes/no question as the model's; it now says
+  "asked you N s" and "waiting for your yes or no N s".
+Not done: the second live test.
 
 ### A more human conversation, step one: BUILT (28 Dec 2026)
 The user wants it to feel like talking to a person. Quicker end of listening:

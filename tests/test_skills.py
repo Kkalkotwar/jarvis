@@ -1843,6 +1843,28 @@ def _turn_still_waiting():
     assert plays == ["It is a clamp."], ("a yes/no question may follow", plays)
     return "one more line when the answer is still missing, one only, none when it came"
 check("voice turn: a long wait gets one more line", _turn_still_waiting)
+def _turn_long_waits():
+    import types as _types
+    lines = {**_REACTIONS, "This needs my stronger model.": "heavy"}
+    real, jv.Jarvis.still_again_seconds = jv.Jarvis.still_again_seconds, 0.7
+    try:
+        plays, _ = _reaction_turn(slow=0.3, still=0.6, think_delay=3.2)
+        assert plays[0] == "Hm, let me think." and plays[-1] == "It is a clamp.", plays
+        assert plays[1:-1] in (["Still thinking, Sir.", "Still with you, Sir."],
+                               ["Still thinking, Sir.", "Still with you, Sir.", "Still thinking, Sir."]), plays
+        # the stronger model says so itself, right before the wait, and no "Let me think." first
+        reg = jv.Jarvis.registry = _types.SimpleNamespace(heads_up=None)
+        _th.Timer(0.35, lambda: reg.heads_up()).start()
+        acks = {"english": [(line, None) for line in lines]}
+        j, spk, plays, _c = _voice_turn(acks=acks, kinds=lines, slow=2.0, still=0.3, tool=("solve_carefully", 1.2),
+                                        says=["It is seven.", "Let me know if you need anything else."])
+        assert plays == ["This needs my stronger model.", "It is seven."], plays
+    finally:
+        jv.Jarvis.still_again_seconds = real
+        if "registry" in jv.Jarvis.__dict__:
+            del jv.Jarvis.registry
+    return "a line every so often while it lasts; the stronger model announced; no 'anything else'"
+check("voice turn: long waits are never silent", _turn_long_waits)
 def _turn_logged():
     j, *_ = _voice_turn(heard="boy.", force_barge_at=1.5)
     line = j.cut_in_log.read_text(encoding="utf-8")
@@ -2942,7 +2964,7 @@ class _Chunk:
 class _FakeReasoner:
     def __init__(self, chunks=(), error=None):
         self.chunks, self.error, self.calls = list(chunks), error, []
-    def stream(self, contents, config, models=None):
+    def stream(self, contents, config, models=None, **_kw):
         self.calls.append((contents, config, models))
         if self.error:
             raise self.error
@@ -4190,6 +4212,29 @@ def _always():
     m.conn.close()
     return "set, used, limited, refused and removed"
 check("always yes / always no: for that target, only in the owner's voice", _always)
+
+def _corrected():
+    """29 Dec: "No, not from that one. I wanted ..." is a no to this step and
+    the next request, in the voice that said it."""
+    words = "No, not the office one. I wanted to send it to my Gmail."
+    audio = _tone(_OWNER_HZ, 2.0)
+    out, said, j, _t = _confirm(_tone(_OWNER_HZ, 2.0), [(words, audio)], tool="send_email",
+                                args={"to": "a@office.com", "subject": "Hi"})
+    assert isinstance(out, Declined) and str(out) == "All right, not like that.", out
+    assert j._correction[0] == words and j._correction[1]["audio"] is audio and j._asking > 0, j._correction
+    out2, _s, j2, _t = _confirm(_tone(_OWNER_HZ, 2.0), [("No.", _tone(_OWNER_HZ, 0.5))])
+    assert out2 is False and j2._correction is None, (out2, j2._correction)
+    asked = []
+    j.cfg = _types.SimpleNamespace(assistant_name="Jarvis", address=lambda: "Sir", get=cfg.get)
+    j.learner, j._print_timing, j._pending_voice, j.speech = None, (lambda: None), None, None
+    j._follow_voice = lambda text: asked.append((text, (j._turn_voice or {}).get("verdict")))
+    j.brain = _types.SimpleNamespace(think=lambda t: "Right.")
+    j.ears.last_timing = {}
+    assert j.handle("Send me an email.") == "continue"
+    assert [a[0] for a in asked] == ["Send me an email.", words], asked
+    assert asked[1][1].result(timeout=5).who == "you" and j._correction is None, asked
+    return "not done, and what was wanted is asked for at once"
+check("a no that says what they do want is the next request", _corrected)
 
 def _warned():
     """Hidden orders were read (core/outside.py): the question says so, and

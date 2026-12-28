@@ -178,6 +178,8 @@ class Learner:
             types.GenerateContentConfig(
                 system_instruction=_RULES.format(user=self.cfg.user_name, n=MAX_FACTS),
                 response_mime_type="application/json", max_output_tokens=300,
+                # Without it the SDK prints a warning into the console.
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                 thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)))
         return response.text or ""
 

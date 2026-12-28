@@ -116,6 +116,11 @@ assistant:
   reasoning_thinking: "low"
   # Longest wait for one such answer (thinking included) before failing over.
   reasoning_timeout_seconds: 90
+  # No word from the first of them after this long: the next is asked too.
+  # None has said anything by the second: JARVIS answers without them.
+  # (Raise both if you set reasoning_thinking to medium or high.)
+  reasoning_hedge_seconds: 12
+  reasoning_first_words_seconds: 45
   # Send each request only the tools it seems to need (core/toolbox.py), not
   # all 77: about 10,000 fewer tokens. The model can still fetch any other
   # group itself. false = send every tool every time.
@@ -226,6 +231,8 @@ voice:
     - "Hindi"
     - "Marathi"
     - "English"
+    # 29 Dec: heard as "please me" and "believe me"; 0 of 6 right without it, 6 of 6 with.
+    - "brief me"
 
   # A pause this long ends your request, once what you've said so far has
   # been transcribed (about 1 to 1.5 s after you stop on this laptop) and

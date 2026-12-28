@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import re
 
-KINDS = ("look", "do", "think", "feel", "glad", "ok", "still")
+KINDS = ("look", "do", "think", "feel", "glad", "ok", "still", "heavy")
 AT_ONCE = ("feel", "glad")      # said as soon as the user has been heard
-_ONLY_WHEN_MEANT = ("feel", "glad", "still")
+_ONLY_WHEN_MEANT = ("feel", "glad", "still", "heavy")
 
 # {addr} is user.address_as ("Sir"), {alt} the form used now and then
 # (user.address_sometimes, "Boss"); most say neither, as a person would.
@@ -28,7 +28,11 @@ LINES = {
         "feel": ("Yeah, I hear you, {addr}.", "Ah, I understand.", "Yeah, I get that."),
         "glad": ("Oh, nice!", "Ah, that's great, {addr}."),
         "ok": ("Right.", "Okay.", "I see, {addr}."),
-        "still": ("Still thinking, {addr}.", "Still with you, {addr}.", "Bear with me, {addr}."),
+        "still": ("Still on it, {addr}.", "Still with you, {addr}.", "Bear with me, {addr}.",
+                  "Still thinking, {addr}."),
+        # The user, 29 Dec: "let me know earlier you are loading the model".
+        "heavy": ("This one needs my stronger model, {addr}. Give me up to half a minute.",
+                  "I'm handing this to my heavier model, {addr}. It'll take a little while."),
     },
     "hindi": {
         "look": ("जी, {addr}, देखता हूँ।", "एक पल, {addr}।"),
@@ -38,6 +42,7 @@ LINES = {
         "glad": ("अरे वाह, {addr}!",),
         "ok": ("अच्छा, {addr}।",),
         "still": ("अभी सोच रहा हूँ, {addr}।",),
+        "heavy": ("इसके लिए बड़ा मॉडल लगेगा, {addr}। आधा मिनट दीजिए।",),
     },
     "marathi": {
         "look": ("हो, {addr}, बघतो.", "एक क्षण, {addr}."),
@@ -47,6 +52,7 @@ LINES = {
         "glad": ("अरे वा, {addr}!",),
         "ok": ("बरं, {addr}.",),
         "still": ("अजून विचार करतोय, {addr}.",),
+        "heavy": ("यासाठी मोठं मॉडेल लागेल, {addr}. अर्धा मिनिट द्या.",),
     },
 }
 
@@ -95,13 +101,24 @@ def pick(ready: list, kind: str, kinds: dict[str, str]):
     never "On it" to someone who's upset, nor sympathy for a weather question,
     nor "still thinking" before anything else was said."""
     fits = [a for a in ready if kinds.get(a[0], kind) == kind]
-    if not fits and kind not in _ONLY_WHEN_MEANT:
+    if not fits and (kind == "heavy" or kind not in _ONLY_WHEN_MEANT):
         fits = [a for a in ready if kinds.get(a[0]) not in _ONLY_WHEN_MEANT]
     if not fits:
         return None
     ready.remove(fits[0])
     ready.append(fits[0])
     return fits[0]
+
+
+_CLOSER = re.compile(
+    r"\W*(?:just |please )?let me know if (?:you (?:need|want|would like|have)|you'd like|there(?:'s| is))\s+"
+    r"(?:anything|something) else\b.{0,40}|\W*(?:is there |do you need )?anything else\b[^?]{0,40}\?\W*", re.I)
+
+
+def is_closer(sentence: str) -> bool:
+    """"Let me know if you need anything else.": a help desk's line, not a
+    friend's. PERSONA rules it out and the model says it all the same."""
+    return bool(_CLOSER.fullmatch((sentence or "").strip().replace("’", "'")))
 
 
 def without_opener(sentence: str, names: tuple[str, ...] = ()) -> str:

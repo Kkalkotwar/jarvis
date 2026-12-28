@@ -247,7 +247,8 @@ class Gemini:
             return resp, model
         raise AllModelsBusy(failures)
 
-    def stream(self, contents, config, models: list[str] | None = None):
+    def stream(self, contents, config, models: list[str] | None = None,
+               hedge: float | None = None, first_within: float = 0.0):
         """Like generate(), but yields (chunk, model) as the reply arrives.
 
         Failover happens only BEFORE the first chunk: a busy model fails
@@ -264,9 +265,14 @@ class Gemini:
         show_visual page) sends nothing for 11-26 s from a model that's
         working fine (measured 8 Dec), and would be thrown away. At most two
         models are asked at once; a short reply's first words normally take
-        0.7-3 s, so ordinary turns never send a second request."""
+        0.7-3 s, so ordinary turns never send a second request.
+
+        For another chain, `hedge` is that wait (none by default), and with
+        `first_within` it raises AllModelsBusy when nobody has said anything
+        by then (seconds; 29 Dec: a silent model cost its whole 90)."""
         give_up = float(self.cfg.get("assistant.give_up_after_seconds", 40))
-        hedge = self.hedge_after if models is None else 0.0
+        if hedge is None:
+            hedge = self.hedge_after if models is None else 0.0
         start = time.monotonic()
         queued = list(self.models(models))
         results: queue.Queue = queue.Queue()
@@ -305,9 +311,17 @@ class Gemini:
             if (hedge > 0 and queued and running < 2 and fatal is None
                     and time.monotonic() - start <= give_up):
                 timeout = max(0.0, newest["started"] + hedge - time.monotonic())
+            left = start + first_within - time.monotonic() if first_within > 0 else None
+            if left is not None:
+                timeout = max(0.0, left if timeout is None else min(timeout, left))
             try:
                 attempt, chunks, first, err = results.get(timeout=timeout)
             except queue.Empty:
+                if left is not None and time.monotonic() - start >= first_within:
+                    self._settle_losers(results, running)
+                    waited = [(a["model"], TimeoutError(f"nothing after {first_within:.0f} s"))
+                              for a in attempts if not a.get("done")]
+                    raise AllModelsBusy(failures + waited)
                 model = queued.pop(0)
                 if self.verbose:
                     print(f"   [model] {newest['model']}: nothing after "

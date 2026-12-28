@@ -243,6 +243,7 @@ class Brain:
         if cache is not None:
             registry.cache = cache
         self.messages: list[dict] = []
+        registry.seen = self._seen
         # Things that happened in the background (a Claude job finishing)
         # while the user wasn't talking. Queued rather than appended straight
         # to self.messages: a background thread writing mid-think() could
@@ -579,6 +580,14 @@ class Brain:
             return self._run_tool(name, args)
         finally:
             done.set()
+
+    def _seen(self, text: str) -> bool:
+        """Whether the user, or something looked up, gave this text (an email
+        address). What the email tool itself answered doesn't count: it may
+        name an address the model made up."""
+        text = text.lower()
+        return any(text in str(m.get("content") or "").lower() for m in self.messages
+                   if m.get("tool_name") not in ("send_email", "draft_email"))
 
     def _warning(self, name: str) -> str:
         """Why this step must be asked about: something still in the

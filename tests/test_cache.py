@@ -660,7 +660,7 @@ class _Llm:
     def __init__(self, pieces, fail=False):
         self.pieces, self.fail, self.calls = pieces, fail, 0
 
-    def stream(self, contents, config, models=None):
+    def stream(self, contents, config, models=None, **_kw):
         self.calls += 1
         for p in self.pieces:
             yield _chunk(p), "gemini-test"
@@ -756,14 +756,23 @@ def _ack_file_gone():
 check("an acknowledgement whose file is gone is made again, never silent", _ack_file_gone)
 
 
-def _google_http_per_thread():
-    # I6: Google's httplib2 isn't thread-safe; each thread gets its own.
+def _google_connections():
+    # I6: Google's httplib2 isn't thread-safe: one request at a time on each
+    # connection, then kept for the next, on whatever thread (each turn is a new one).
     made = []
 
     class _AuthorizedHttp:
         def __init__(self, creds, http=None):
             self.creds, self.http = creds, http
+            self.uses = 0
             made.append(self)
+
+        def request(self, wait=0.0):
+            self.uses += 1
+            _assert(self.uses == 1, "two requests on one connection at once")
+            time.sleep(wait)
+            self.uses -= 1
+            return self
 
     class _HttpRequest:
         def __init__(self, http, *a, **k):
@@ -776,24 +785,39 @@ def _google_http_per_thread():
     sys.modules.update(fakes)
     try:
         from skills import google_services as gs
-        builder = gs._per_thread_request("creds")
-        here = [builder("shared", None, "uri").http for _ in range(2)]
-        there = []
-        t = threading.Thread(target=lambda: there.append(builder("shared", None, "uri").http))
-        t.start()
-        t.join()
+        builder = gs._pooled_request("creds")
+
+        def ask(wait=0.0, into=None):
+            got = builder("shared", None, "uri").http.request(wait)
+            if into is not None:
+                into.append(got)
+            return got
+
+        def on_threads(n, wait):
+            got = []
+            threads = [threading.Thread(target=ask, args=(wait, got)) for _ in range(n)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            return got
+        first = ask()
+        later = on_threads(1, 0.0)
+        together = on_threads(3, 0.1)
+        creds = builder("shared", None, "uri").http.credentials
     finally:
         for k, v in saved.items():
             if v is None:
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = v
-    _assert(here[0] is here[1], "one thread, two connections")
-    _assert(there[0] is not here[0] and len(made) == 2, (len(made), there, here))
-    return "one Http per thread, reused within it"
+    _assert(later == [first], "a new thread made a new connection")
+    _assert(len(set(map(id, together))) == 3 and len(made) == 3, (len(made), together))
+    _assert(creds == "creds", creds)
+    return "kept between threads, never shared at the same moment"
 
 
-check("Google requests: one connection per thread", _google_http_per_thread)
+check("Google requests: connections are kept, one request at a time on each", _google_connections)
 
 
 print("\n=== reporting ===")

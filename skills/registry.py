@@ -59,6 +59,10 @@ class Registry:
         # The user's own words this turn, for rules a tool enforces itself
         # (build_ui's advanced level only when they asked for more).
         self.user_text = ""
+        # Whether a text is somewhere in this conversation (set by the brain).
+        self.seen = lambda _text: False
+        # Called by a tool about to take long, so the user is told (jarvis.py).
+        self.heads_up = None
         # Whether this turn is clearly the owner's (jarvis.py, with voice ID):
         # morning_briefing tells anyone else only the weather.
         self.is_owner = lambda: True

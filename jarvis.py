@@ -45,7 +45,7 @@ except Exception:                       # not installed, or Python < 3.10
 from core.brain import Brain          # noqa: E402
 from core.config import Config        # noqa: E402
 from core import greeting             # noqa: E402
-from core.consent import (ALWAYS_YES_OK, Declined, always_answer, describe_action,  # noqa: E402
+from core.consent import (ALWAYS_YES_OK, Declined, always_answer, correction, describe_action,  # noqa: E402
                           parse_yes_no, standing_rule, wants_no_more_questions)
 from core.hud import Hud              # noqa: E402
 from core.speech_stream import SentenceSplitter  # noqa: E402
@@ -375,6 +375,8 @@ class Jarvis:
                 return ""
         return text
 
+    _correction = None      # a no that said what is wanted instead: (words, voice), the next request
+    _asked_at, _asking = None, 0.0      # this turn's yes/no question: when, and the seconds it took
     _last_said = ""         # the last fixed line, to know its own words by
 
     def _voice_of(self, word: bool = False, judge: bool = True) -> dict | None:
@@ -458,6 +460,8 @@ class Jarvis:
             self.voice.log("refused", request, action)
             return self._needs_owner(action)
         self._confirming.set()
+        asked = time.perf_counter()
+        self._asked_at = self._asked_at or asked
         # A quick "yes" or "no" said over the question is a short word the
         # guard checks with Whisper: let that count as well as stop words.
         from core.voice_in import is_stop_word
@@ -487,6 +491,9 @@ class Jarvis:
                         answer = self._owner_approves(action)
                         if answer and not warning:
                             self._maybe_stop_asking(tool_name, reply, args, heard)
+                    elif correction(reply):
+                        self._correction = (correction(reply), heard)
+                        return Declined("All right, not like that.")
                     elif not warning:
                         return self._always_no(tool_name, args, reply, heard)
                     return answer
@@ -494,6 +501,7 @@ class Jarvis:
             return False
         finally:
             self._confirming.clear()
+            self._asking += time.perf_counter() - asked
             self.hud.resume()
             if accept is not None:
                 self.ears.word_accept = accept
@@ -869,7 +877,7 @@ class Jarvis:
         nothing, it only watches for an interruption while JARVIS talks and
         returns once the last sentence has been spoken. Each sentence is
         printed as it starts playing (_show_spoken)."""
-        from core.reactions import AT_ONCE, kind_for, pick, without_opener
+        from core.reactions import AT_ONCE, is_closer, kind_for, pick, without_opener
 
         names = tuple(a for a in (self.cfg.address_as, self.cfg.address_also) if a)
         splitter = SentenceSplitter(int(self.cfg.get("voice.first_chunk_min_chars", 80)),
@@ -877,11 +885,14 @@ class Jarvis:
         spoken: list[str] = []
         self._first_line, self._acked, self._answer_at = True, False, None
         self._acked_text, self._sentence_at = "", None
+        self._asked_at, self._asking, self._correction = None, 0.0, None
 
         def speak(sentence: str) -> None:
             if (not spoken and self._acked
                     and _plain(sentence).strip() == _plain(self._acked_text).strip()):
                 return                          # it opens with what was just said
+            if spoken and is_closer(sentence):
+                return
             if not spoken and self._acked:
                 sentence = without_opener(sentence, names)      # "Hmm." then "Right, ..."
                 if not sentence:
@@ -913,7 +924,7 @@ class Jarvis:
         def acknowledge(acks, kind: str) -> None:
             nonlocal still_at
             with ack_lock:                      # a tool's and a slow reply's: one a turn
-                if (self._acked and kind != "still") or spoken or not acks:
+                if (self._acked and kind not in ("still", "heavy")) or spoken or not acks:
                     return
                 line = pick(acks, kind, self._ack_kinds)
                 if line is None:
@@ -921,7 +932,9 @@ class Jarvis:
                 self._acked_text, path = line
                 self._acked = self.speech.say(self._acked_text, audio=path, keep=True) or self._acked
                 if kind != "still" and self._acked and still_wait > 0 and not may_ask:
-                    still_at = time.perf_counter() + still_wait
+                    # Told it takes a while: no hurry with the next line.
+                    still_at = time.perf_counter() + (self.still_again_seconds if kind == "heavy"
+                                                      else still_wait)
 
         def on_tool(name: str, _args: dict) -> None:
             self.hud.tool(name)
@@ -936,8 +949,13 @@ class Jarvis:
             if self.brain.will_ask(name):
                 asking.set()
                 return
+            if name == "solve_carefully":
+                return                  # it says so itself if it takes long (heads_up)
             acknowledge(acks, kind_for(text, name))
 
+        registry = getattr(self, "registry", None)
+        if registry is not None:
+            registry.heads_up = lambda: acknowledge(self._acks.get(self.brain.language), "heavy")
         result: dict = {}
 
         def work() -> None:
@@ -985,8 +1003,10 @@ class Jarvis:
                         acknowledge(acks, kind)
                         self._reacted = kind if self._acked else ""
                     elif not self.speech.busy:      # the reaction is over, still no answer
-                        still_at = never
                         acknowledge(acks, "still")
+                        # And again now and then: 90 silent seconds felt like
+                        # JARVIS had "lost the way" (29 Dec).
+                        still_at = time.perf_counter() + self.still_again_seconds
                 if not flushed and not worker.is_alive():
                     for sentence in splitter.flush():
                         speak(sentence)
@@ -1095,6 +1115,7 @@ class Jarvis:
     cut_in_log = None
     slow_reply_seconds = None           # None: voice.slow_reply_seconds
     still_waiting_seconds = None        # None: voice.still_waiting_seconds
+    still_again_seconds = 12.0          # between further "Still on it" lines
     _reacted = ""                       # the kind of reaction the last turn had, while it waited
     _sentence_at = None                 # when this turn's first whole sentence was ready
     _standing_since = None              # waiting for ENTER or the wake word since then
@@ -1149,9 +1170,12 @@ class Jarvis:
                     + (" (waited: sounded unfinished)" if heard.get("held") else "")
                     + (f" (transcribing {heard.get('transcribing') or 0:.1f}s)"
                        if heard_at - stopped > 3 else "")]
-            if first is not None:
+            asked = self._asked_at
+            if asked is not None and (first is None or started + first > asked):
+                bits.append(f"asked you {asked - stopped:.1f}s")     # the question came first
+            elif first is not None:
                 bits.append(f"first word {started + first - stopped:.1f}s")
-            if self._acked and self._answer_at is not None:
+            if (self._acked or asked is not None) and self._answer_at is not None:
                 bits.append(f"answer {self._answer_at - stopped:.1f}s")
             parts.append("after you stopped: " + ", ".join(bits))
         else:
@@ -1163,7 +1187,8 @@ class Jarvis:
         if heard_at is not None and t.get("first_text") is not None:
             # Google sometimes pauses after its first word or two (28 Dec, 5 s).
             sentence = ((self._sentence_at or 0) - started if started is not None else 0)
-            parts.append(f"model {t['first_text']:.1f}s to first words"
+            waited = max(0.0, t["first_text"] - self._asking)
+            parts.append(f"model {waited:.1f}s to first words"
                          + (f", {sentence:.1f}s to a whole sentence"
                             if sentence - t["first_text"] >= 1 else ""))
         making = getattr(self.speech, "first_render", None) if self.speech else None
@@ -1172,7 +1197,9 @@ class Jarvis:
         if t.get("service") in ("simple", "limited"):
             parts.append("second service" + (" (Google down)" if t["service"] == "limited" else ""))
         if t.get("tools"):
-            parts.append("tools: " + ", ".join(f"{n} {s:.1f}s" for n, s in t["tools"]))
+            parts.append("tools: " + ", ".join(f"{n} {s:.1f}s" for n, s in t["tools"])
+                         + (f" (of that, waiting for your yes or no {self._asking:.1f}s)"
+                            if self._asking >= 1 else ""))
         voice = self._request_verdict(wait=0.2)
         if voice is not None:
             parts.append(f"voice: {voice.describe()} ({voice.ms:.0f} ms)")
@@ -1367,6 +1394,13 @@ class Jarvis:
         else:
             self.say(self.brain.think(text))
         self._print_timing()
+        again, self._correction = self._correction, None
+        if again:                   # "No, send it to Rahul instead.": now that
+            words, voice = again
+            if voice and voice.get("audio") is not None and self.voice is not None:
+                voice = {**voice, "verdict": self.voice.submit(voice["audio"])}
+            self._pending_voice = voice
+            return self.handle(words)
         if intent == "after":       # "...So bye.": answered; now it's over
             return "quit" if self.text_mode else "end"
         return "continue"
@@ -2253,6 +2287,9 @@ def main() -> None:
         from skills import google_services
         print(google_services.sign_in())
         return
+
+    from core.config import full_speed
+    full_speed()
 
     def _run() -> None:
         j = Jarvis(text_mode=args.text or bool(args.say))

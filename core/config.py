@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import os
+import sys
 from pathlib import Path
 
 import yaml
@@ -140,6 +141,31 @@ def known_folders() -> dict[str, str]:
     except Exception:
         pass
     return out
+
+
+def full_speed() -> bool:
+    """Ask Windows not to slow this process down. On battery, or with another
+    window in front, it runs a console program on slower settings: Whisper
+    took 1.5 s a sentence instead of 1.2 (29 Dec, on battery)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Throttling(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
+                        ("StateMask", wintypes.ULONG)]
+
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                 wintypes.DWORD]
+        state = _Throttling(1, 1, 0)        # execution speed: ours to decide, never throttled
+        return bool(kernel.SetProcessInformation(kernel.GetCurrentProcess(), 4,
+                                                 ctypes.byref(state), ctypes.sizeof(state)))
+    except Exception:
+        return False
 
 
 def path_is_allowed(cfg: Config, target: str | Path) -> tuple[bool, str]:

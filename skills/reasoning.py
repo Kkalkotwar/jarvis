@@ -23,6 +23,8 @@ model (one round trip, ~1-2 s, saved, and nothing said twice).
 
 from __future__ import annotations
 
+import re
+
 from google.genai import types
 
 from core import gemini
@@ -55,8 +57,29 @@ EARLIER = "I worked this one out earlier. "
 _DROPPED = " (The connection dropped before the end.)"
 
 
+# "Can you help me with complex algebra questions?" reached here as "Complex
+# algebra assistance requested": 53 and 90 s for a problem nobody had given
+# (29 Dec). With none of these words, something is left if there is one.
+_NO_PROBLEM = re.compile(
+    r"\b(?:an?|the|some|any|his|her|their|my|your|of|with|in|on|for|to|by|and|or|about|from|"
+    r"complex|complicated|difficult|hard|tough|tricky|advanced|general|various|several|specific|certain|"
+    r"help\w*|assist\w*|support|solv\w*|work\w*|answer\w*|explain\w*|request\w*|ask\w*|want\w*|"
+    r"need\w*|like|would|could|can|please|user|he|she|they|i|me|you|is|are|be|not|no|yet|provided|given|"
+    r"questions?|problems?|issues?|equations?|exercises?|tasks?|topics?|sums?|things?|"
+    r"algebra\w*|maths?|mathematic\w*|calculus|geometry|trigonometry|statistics|probability|"
+    r"physics|chemistry|biology|engineering|science|logic|puzzles?)\b", re.I)
+NOTHING_YET = ("NOTHING TO SOLVE YET: the user hasn't given a problem, only asked for help. Say in one "
+               "short sentence that you can, and ask for the problem.")
+
+
+def nothing_to_solve(problem: str) -> bool:
+    return not re.search(r"\w", _NO_PROBLEM.sub(" ", problem or ""))
+
+
 def solve_carefully(reg, problem: str, speak_answer: bool = True,
                     check_with_code: bool = False, llm=None) -> str:
+    if nothing_to_solve(problem):
+        return NOTHING_YET
     cfg = reg.cfg
     mode = "spoken" if speak_answer else "written"
     cache = getattr(reg, "cache", None)
@@ -71,6 +94,9 @@ def solve_carefully(reg, problem: str, speak_answer: bool = True,
                 return known
             text = EARLIER + known
             return SpokenAnswer(text, bool(reg.speak(text)))
+    tell = getattr(reg, "heads_up", None)
+    if tell is not None:
+        tell()                  # "This one needs my stronger model, Sir."
     llm = llm or gemini.shared(cfg)
     chain = list(cfg.get("assistant.reasoning_models") or []) or cfg.models
     level = str(cfg.get("assistant.reasoning_thinking", "low")).upper()
@@ -95,7 +121,10 @@ def solve_carefully(reg, problem: str, speak_answer: bool = True,
     complete = True         # kept for next time only if it came back whole
     model = ""
     try:
-        for chunk, model in llm.stream(contents=[problem], config=config, models=chain):
+        for chunk, model in llm.stream(
+                contents=[problem], config=config, models=chain,
+                hedge=float(cfg.get("assistant.reasoning_hedge_seconds", 12)),
+                first_within=float(cfg.get("assistant.reasoning_first_words_seconds", 45))):
             cand = chunk.candidates[0] if chunk.candidates else None
             content = getattr(cand, "content", None)
             for p in (getattr(content, "parts", None) or []) if content else []:
@@ -134,7 +163,8 @@ def register(reg) -> None:
             "probability, proofs), physics, chemistry, biology and engineering "
             "calculations, statistics, logic puzzles, algorithms, design trade-offs "
             "with numbers. Use it when a wrong answer would matter and the question "
-            "needs more than recall or a single formula. Not for simple arithmetic "
+            "needs more than recall or a single formula. Only with the actual "
+            "problem in hand: asked whether you can help, say yes and ask for it. Not for simple arithmetic "
             "(calculate), unit conversions, definitions or facts: answer those "
             "yourself, it's faster. Takes about 5 to 15 seconds. With speak_answer "
             "its answer is spoken to the user directly and ends your reply.",

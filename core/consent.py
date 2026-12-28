@@ -93,7 +93,8 @@ def standing_rule(tool: str, args: dict, answer: str) -> tuple[list[str], str] |
             address = re.search(r"[^\s<>]+@[^\s<>]+", person)
             keys.append((address.group(0) if address else person).lower())
             names.append(person.split("<")[0].strip(' "') or keys[-1])
-        return (keys, f"send emails to {' and '.join(names)}") if keys else None
+        who = args.get("who") or " and ".join(names)
+        return (keys, f"send emails to {who}") if keys else None
     if tool == "claude_edit_project" and args.get("folder"):
         key, name = folder(args["folder"], up=False)
         return [key], f"change the files in {name}"
@@ -135,6 +136,26 @@ def parse_yes_no(reply: str) -> bool | None:
     return None
 
 
+# 29 Dec: "No, not from the office one. I wanted to send it from my Gmail"
+# only got "I won't", and everything had to be said again.
+_CORRECTS = re.compile(
+    r"\bi (?:want|wanted|mean|meant|asked|need|said)\b|\b(?:instead|rather)\b|"
+    r"\bnot (?:from|to|for|on|at|the)\b|\bit should\b|"
+    r"\b(?:send|change|make|use|put|set|open|call|move|save|upload|delete|run) (?:it|that|them|the|to|my)\b")
+_REFUSES = re.compile(r"\b(?:i )?(?:don'?t|do not|didn'?t)\b[^.,;!?]*|\bi said (?:no|stop|wait)\b|"
+                      r"\b(?:no|nope|nah|stop|wait|cancel)\b")
+
+
+def correction(reply: str) -> str:
+    """The reply, when it's a no that goes on to say what is wanted ("No,
+    send it to Rahul instead"): the next request. "" for a plain no."""
+    text = (reply or "").lower().replace("’", "'")
+    if parse_yes_no(text) is not False or always_answer(text):
+        return ""
+    rest = _REFUSES.sub(" ", text)
+    return reply.strip() if len(re.findall(r"[\w']+", rest)) >= 4 and _CORRECTS.search(rest) else ""
+
+
 _PLAINLY = {                    # tool: (the words, the argument they name)
     "open_app": ("open {}", "name"), "close_app": ("close {}", "name"),
     "open_google": ("open Google {}", "app"), "write_file": ("write {}", "path"),
@@ -172,6 +193,8 @@ def describe_action(tool: str, args: dict) -> str:
         return f"let Claude change the files in {short(args.get('folder'))}"
     if tool == "send_email":
         subject = str(args.get("subject") or "").strip()
+        if args.get("who"):             # themselves (google_services.check_recipient)
+            return f"send an email to {args['who']}" + (f" about {subject}" if subject else "")
         return (f"send an email to {args.get('to') or 'them'}"
                 + (f" about {subject}" if subject else "") + " from your Gmail")
     if tool == "delete_calendar_event":

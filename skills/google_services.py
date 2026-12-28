@@ -47,9 +47,7 @@ SCOPES = [
 ]
 _services: dict = {}
 _services_since: float | None = None    # the sign-in _services was made with
-# Each thread's own connection to Google (_per_thread_request): since Phase 9
-# the cache's refresh and shortcut threads call these tools beside the turn's own.
-_thread_http = threading.local()
+_own = ""                                # the signed-in Gmail address (own_address)
 
 DOC = "application/vnd.google-apps.document"
 SHEET = "application/vnd.google-apps.spreadsheet"
@@ -124,7 +122,7 @@ def sign_in() -> str:
         return f"Google didn't sign in ({type(e).__name__}: {e}). " + BLOCKED_HELP
     _token_path().write_text(creds.to_json(), encoding="utf-8")
     _signin_path().write_text(json.dumps({"signed_in": time.time()}), encoding="utf-8")
-    _services.clear()
+    _forget_services()
     return ("Signed in to Google. Now set skills.google: true in config.yaml and start JARVIS. "
             "(While the app is in Testing, run this again within 7 days: "
             "python jarvis.py --setup shows the date.)")
@@ -176,36 +174,57 @@ def reminder_said(stage: str) -> bool:
     return False
 
 
+def _forget_services() -> None:
+    global _own
+    _services.clear()
+    _own = ""                              # perhaps another account
+
+
 def _service(api: str, version: str):
     global _services_since
     since = signed_in_at()
     if since != _services_since:           # signed in again, perhaps in another window
         if _services_since is not None:
-            _services.clear()
+            _forget_services()
         _services_since = since
     if api not in _services:
         creds = _credentials()             # says "sign in" before any slow import
         from googleapiclient.discovery import build
         _services[api] = build(api, version, credentials=creds, cache_discovery=False,
-                               requestBuilder=_per_thread_request(creds))
+                               requestBuilder=_pooled_request(creds))
     return _services[api]
 
 
-def _per_thread_request(creds):
-    """Google's own recipe for thread safety: httplib2 isn't thread-safe, so
-    every request is built on its thread's own authorised connection (made
-    once per thread, then reused). Since Phase 9 the cache refreshes today's
-    calendar and runs shortcut lookups on threads of their own, beside the
-    turn's calls."""
-    def build_request(_shared_http, *args, **kwargs):
-        import google_auth_httplib2
-        from googleapiclient.http import HttpRequest, build_http
+class _Connections:
+    """Open connections to Google, each used by one request at a time
+    (httplib2 isn't thread-safe) and then kept for the next, whichever thread
+    it's on. One per thread, as before, was a new connection every turn: each
+    turn has a thread of its own."""
 
-        mine = getattr(_thread_http, "http", None)
-        if mine is None or getattr(_thread_http, "creds", None) is not creds:
-            mine = google_auth_httplib2.AuthorizedHttp(creds, http=build_http())
-            _thread_http.http, _thread_http.creds = mine, creds
-        return HttpRequest(mine, *args, **kwargs)
+    def __init__(self, creds):
+        self.credentials = creds
+        self._free: list = []               # append and pop are atomic
+
+    def request(self, *args, **kwargs):
+        try:
+            http = self._free.pop()         # the last one used: the likeliest still open
+        except IndexError:
+            import google_auth_httplib2
+            from googleapiclient.http import build_http
+            http = google_auth_httplib2.AuthorizedHttp(self.credentials, http=build_http())
+        try:
+            return http.request(*args, **kwargs)
+        finally:
+            self._free.append(http)
+
+
+def _pooled_request(creds):
+    connections = _Connections(creds)
+
+    def build_request(_shared_http, *args, **kwargs):
+        from googleapiclient.http import HttpRequest
+
+        return HttpRequest(connections, *args, **kwargs)
     return build_request
 
 
@@ -508,13 +527,16 @@ def delete_calendar_event(event: str, days_ahead: int = 30, date: str = "",
 
 
 def prewarm(delay: float = 15.0) -> None:
-    """Google's libraries, the calendar service and a fresh token, a little
-    after start-up: the first calendar request of the 11 Dec session took
-    4.2 s, the next ones 0.7 s."""
+    """Google's libraries, a fresh token, the services and an open connection,
+    a little after start-up: the first calendar request of the 11 Dec session
+    took 4.2 s, the next ones 0.7 s; the first email on 29 Dec took 6.9 s,
+    and the briefing gave up on it."""
     def go() -> None:
         time.sleep(delay)
         try:
             _service("calendar", "v3")     # _credentials() refreshes a stale token first
+            _service("tasks", "v1")
+            own_address()
         except Exception:
             pass
 
@@ -530,17 +552,100 @@ def _headers(msg: dict) -> dict:
     return {h["name"]: h["value"] for h in msg.get("payload", {}).get("headers", [])}
 
 
+def own_address() -> str:
+    """The Gmail address JARVIS is signed in with, asked for once."""
+    global _own
+    if not _own:
+        _own = _service("gmail", "v1").users().getProfile(userId="me").execute()["emailAddress"]
+    return _own
+
+
+# 29 Dec, "send me an email": nothing told the model the user's address, so it
+# made one up from their Windows folder names (it happened to exist: their work
+# account), asked about it, and "always yes" then stood for the wrong mailbox.
+_ME = ("me", "myself", "self", "my gmail", "my email", "the user")
+_TO_ME = re.compile(
+    r"\b(?:to|for) (?:me|myself)\b|\b(?:to|for|on|in) my (?:own |personal )?(?:g-?mail|e-?mail|mail|inbox|id|"
+    r"address|account)\b|\b(?:e-?mail|mail|message|send) (?:me|myself)\b", re.I)
+_ANOTHER_OF_MINE = re.compile(r"\b(?:work|office|official|company|business|corporate|college|"
+                              r"university|school|other|second)\b", re.I)
+_SPELLED = re.compile(r"@|\bat the rate\b|\bdot (?:com|in|org|net|co|edu)\b|\bat (?:gmail|outlook|"
+                      r"yahoo|hotmail)\b", re.I)
+NO_ADDRESS = ("NOT SENT: nobody gave you that address, it was a guess. Ask who it should go to and "
+              "their email address, in one short question.")
+
+
+def _written_to(address: str) -> bool:
+    found = _service("gmail", "v1").users().messages().list(
+        userId="me", q=f"from:{address} OR to:{address}", maxResults=1).execute()
+    return bool(found.get("messages"))
+
+
+def check_recipient(to: str = "", **_) -> str | dict:
+    """Runs before the user is asked (Registry precheck). "me" becomes their
+    own Gmail, and so does an address made up for them; anyone else's must
+    have come from somewhere: the user, this conversation, or their mail."""
+    said = str(getattr(_reg, "user_text", "") or "")
+    seen = getattr(_reg, "seen", None) or (lambda _text: False)
+    try:
+        own = own_address()
+        out = []
+        for person in filter(None, (p.strip() for p in re.split(r"[,;]", str(to or "")))):
+            found = re.search(r"[^\s<>\"]+@[^\s<>\"]+", person)
+            address = found.group(0).lower() if found else ""
+            if person.lower() in _ME or address == own.lower():
+                out.append(own)
+                continue
+            if not address:
+                return NO_ADDRESS
+            name, _at, firm = address.partition("@")
+            mine = re.sub(r"[^a-z]", "", own.lower().split("@")[0])
+            looks_mine = any(len(part) >= 4 and part in mine for part in re.split(r"[^a-z]+", name))
+            if (looks_mine and _TO_ME.search(said) and not _ANOTHER_OF_MINE.search(said)
+                    and firm.split(".")[0] not in said.lower()):
+                out.append(own)
+            elif _SPELLED.search(said) or seen(address) or _written_to(address):
+                out.append(person)
+            else:
+                return NO_ADDRESS
+    except Exception as e:
+        return _fail("reach Gmail, so nothing was sent", e)
+    if not out:
+        return NO_ADDRESS
+    out = list(dict.fromkeys(out))
+    return {"to": ", ".join(out), **({"who": "your own Gmail"} if out == [own] else {})}
+
+
+def _addressed(to: str) -> str:
+    return own_address() if str(to or "").strip().lower() in _ME else to
+
+
 def _messages(query: str, n: int) -> list[dict]:
+    """The newest `n` that match, in two trips to Google: the list, then all
+    of them at once (0.3 s for five; one by one took 1.8, 29 Dec)."""
     svc = _service("gmail", "v1")
     res = svc.users().messages().list(userId="me", q=query, maxResults=n).execute()
+    ids = [m["id"] for m in res.get("messages", [])]
+    if not ids:
+        return []
+
+    def ask(i: str):
+        return svc.users().messages().get(userId="me", id=i, format="metadata",
+                                          metadataHeaders=["From", "To", "Subject", "Date"])
+    got: dict = {}
+    batch = svc.new_batch_http_request(
+        callback=lambda i, msg, error: got.__setitem__(i, msg) if error is None else None)
+    for i in ids:
+        batch.add(ask(i), request_id=i)
+    batch.execute()
     out = []
-    for m in res.get("messages", []):
-        msg = svc.users().messages().get(userId="me", id=m["id"], format="metadata",
-                                         metadataHeaders=["From", "Subject", "Date"]).execute()
-        h = _headers(msg)
+    for i in ids:
+        msg = got.get(i) or ask(i).execute()        # one Google turned down (too many at once)
+        h, labels = _headers(msg), msg.get("labelIds") or []
         sender = re.sub(r"\s*<[^>]+>", "", h.get("From", "?")).strip('" ') or h.get("From", "?")
-        out.append({"id": m["id"], "from": sender, "subject": h.get("Subject", "(no subject)"),
-                    "snippet": msg.get("snippet", "")[:200], "date": h.get("Date", "")})
+        out.append({"id": i, "from": sender, "subject": h.get("Subject", "(no subject)"),
+                    "snippet": msg.get("snippet", "")[:200], "date": h.get("Date", ""),
+                    "to": h.get("To", ""), "sent_only": "SENT" in labels and "INBOX" not in labels})
     return out
 
 
@@ -551,7 +656,11 @@ def get_emails(query: str = "is:unread", max_results: int = 8) -> str:
         return _fail("reach Gmail", e)
     if not items:
         return f"No messages matching '{query}'."
-    return "\n\n".join(f"[{m['id']}] From {m['from']} — {m['subject']}\n  {m['snippet']}" for m in items)
+    # 29 Dec: a sent email turned up in a search and JARVIS said it was "right
+    # there in your inbox"; it had gone to another address.
+    return "\n\n".join(
+        f"[{m['id']}] " + (f"SENT to {m.get('to') or '?'} (not in their inbox)" if m.get("sent_only")
+                           else f"From {m['from']}") + f" — {m['subject']}\n  {m['snippet']}" for m in items)
 
 
 def _body_text(payload: dict) -> str:
@@ -575,7 +684,7 @@ def read_email(email_id: str) -> str:
         return _fail("open that email", e)
     h = _headers(msg)
     body = re.sub(r"\n{3,}", "\n\n", _body_text(msg.get("payload", {})).strip())
-    return (f"From: {h.get('From', '?')}\nSubject: {h.get('Subject', '')}\nDate: {h.get('Date', '')}"
+    return (f"From: {h.get('From', '?')}\nTo: {h.get('To', '?')}\nSubject: {h.get('Subject', '')}\nDate: {h.get('Date', '')}"
             f"\n\n{body[:6000] or msg.get('snippet', '')}")
 
 
@@ -587,6 +696,7 @@ def _raw(to: str, subject: str, body: str) -> str:
 
 def draft_email(to: str, subject: str, body: str) -> str:
     try:
+        to = _addressed(to)
         _service("gmail", "v1").users().drafts().create(
             userId="me", body={"message": {"raw": _raw(to, subject, body)}}).execute()
         return f"Saved a draft to {to} in Gmail; nothing was sent."
@@ -594,11 +704,13 @@ def draft_email(to: str, subject: str, body: str) -> str:
         return _fail("save the draft", e)
 
 
-def send_email(to: str, subject: str, body: str) -> str:
+def send_email(to: str, subject: str, body: str, who: str = "") -> str:
+    """`who` comes from check_recipient, for the question."""
     try:
+        to = _addressed(to)
         _service("gmail", "v1").users().messages().send(
             userId="me", body={"raw": _raw(to, subject, body)}).execute()
-        return f"Sent to {to}."
+        return f"Sent to {to}" + (", the user's own Gmail." if who else ".")
     except Exception as e:
         return _fail("send it", e)
 
@@ -1064,17 +1176,19 @@ def register(reg) -> None:
             delete_calendar_event, precheck=find_event_to_delete)
     reg.add("get_emails",
             "List the user's Gmail messages: unread by default, or any Gmail search ('from:mom', "
-            "'is:important newer_than:2d'). Each has an id in brackets for read_email.",
+            "'is:important newer_than:2d', 'in:sent'). Each has an id in brackets for read_email.",
             obj({"query": s("Gmail search query."), "max_results": integer("How many.")}), get_emails)
     reg.add("read_email", "Read one email in full, by the id get_emails gave.",
             obj({"email_id": s("The message id.")}, ["email_id"]), read_email)
     reg.add("draft_email", "Save an email as a Gmail draft without sending it. " + EMAIL_VOICE,
-            obj({"to": s("Recipient address."), "subject": s("Subject line."),
+            obj({"to": s("Recipient address, or 'me'."), "subject": s("Subject line."),
                  "body": s("Plain-text body.")}, ["to", "subject", "body"]), draft_email)
     reg.add("send_email", "Send an email from the user's Gmail (they're asked to confirm first). "
             + EMAIL_VOICE,
-            obj({"to": s("Recipient address."), "subject": s("Subject line."),
-                 "body": s("Plain-text body.")}, ["to", "subject", "body"]), send_email)
+            obj({"to": s("Recipient address, or 'me' for the user's own Gmail. Never guess one."),
+                 "subject": s("Subject line."),
+                 "body": s("Plain-text body.")}, ["to", "subject", "body"]), send_email,
+            precheck=check_recipient)
     reg.add("list_tasks", "The user's Google Tasks (their to-do list).",
             obj({"show_completed": boolean("Include finished tasks.")}), list_tasks)
     reg.add("add_task", "Add a task to the user's Google Tasks.",

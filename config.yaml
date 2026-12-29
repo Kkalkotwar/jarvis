@@ -256,7 +256,15 @@ voice:
   # Longest single request, however long you keep talking. Long spoken
   # requirements with pauses to think run past 15 seconds.
   max_listen_seconds: 60
-  # After the wake word or ENTER, how long to wait for you to start talking.
+  # How long an open conversation stays open with nobody speaking to JARVIS.
+  # "Bye", "that's all" or "hold on" end it sooner. Quiet costs nothing.
+  conversation_minutes: 5
+  # For this long after JARVIS speaks, even a short "okay" is taken as meant for
+  # it. Later, only your voice (or anyone saying "Jarvis").
+  reply_window_seconds: 15
+  # Move to a headset when one is plugged in or connected, and back.
+  follow_headset: true
+  # How long to wait for an answer to a question ("Shall I go ahead?").
   wait_for_speech_seconds: 5
   # Speech detection (Silero, runs locally): 0-1, how sure it must be that a
   # sound is a voice. Lower it if it misses quiet speech, raise it if
@@ -296,16 +304,18 @@ voice:
   still_waiting_seconds: 4.0
 
 hud:
-  # A small card on top of the screen in voice mode: what JARVIS is doing
+  # JARVIS's window. In voice mode a small card on top of the screen: what it's doing
   # (standing by, listening, thinking, speaking), a waveform while you talk,
   # what it heard, the sentence it's saying, and a spinner while a tool runs.
-  # It only shows things; turning it off changes nothing else. Drag it
+  # "Full screen" (or "show me the build") opens the same window up; "back to
+  # the corner", "put it on the TV", "bigger", "smaller", "hide my words" work too.
+  # It only shows things; turning the card off changes nothing else. Drag it
   # anywhere; it never takes the keyboard.
   enabled: true
   position: "bottom-right"   # bottom-right, bottom-left, top-right, top-left
   width: 460                 # pixels (at 100% scaling); 150 tall
   opacity: 0.92              # 1 = solid; lower lets what's behind show through
-  idle_opacity: 0.6          # while it waits for you (push ENTER / "Hey Jarvis")
+  idle_opacity: 0.6          # while it waits for you
 
 speaker:
   # Know who's talking: your voiceprint, checked on this laptop (nothing is
@@ -314,6 +324,9 @@ speaker:
   # (safety.confirm_before); anyone else gets a polite no. Everything else
   # works for anyone, and anyone can wake it. Typed answers are trusted.
   enabled: true
+  # In an open conversation, answer only you: other people in the room are
+  # let go unless they say "Jarvis". false = anyone. (Needs the voiceprint.)
+  only_owner: true
   model: "wespeaker_en_voxceleb_resnet34_LM"   # 26.5 MB, downloaded at enrolment
   # Scores are the cosine between a voice and your voiceprint. On your
   # recordings others stayed under 0.27; in the first live test (16 Dec) a
@@ -333,18 +346,18 @@ speaker:
   learn_seconds: 2.0
 
 wake_word:
-  # "openwakeword" = proper always-on wake word, fully local and free.
-  # "push"         = press ENTER to talk (good for testing).
-  # "always"       = no wake word, transcribes everything (uses more CPU).
-  mode: "push"
-  # openWakeWord's pretrained model name — this is a fixed catalog, not a
-  # free-form word: alexa, hey_jarvis, hey_mycroft, hey_google, timer.
-  # Switching phrases means switching models, not editing this string.
+  # "name" = just say the assistant's name: "Jarvis, open Chrome", "Hey Jarvis",
+  #          or "Jarvis" and then talk. Checked on this laptop: nothing is sent
+  #          until you've said it. If it doesn't know how you say it:
+  #          python jarvis.py --teach-name   (half a minute, once)
+  # "push" = press ENTER to start a conversation.
+  # Either way the conversation then stays open (voice.conversation_minutes),
+  # and pressing ENTER in JARVIS's window opens one too.
+  mode: "name"
+  # A small extra model that notices "Hey Jarvis" in noise, before the name is
+  # checked (openWakeWord's catalog: alexa, hey_jarvis, hey_mycroft...).
   keyword: "hey_jarvis"
-  sensitivity: 0.6       # 0.0 - 1.0. Higher = triggers more easily.
-  # After JARVIS replies, keep listening for a follow-up without needing
-  # "hey Jarvis" again — only falls back to requiring it once you go quiet.
-  # Set to false to require the wake word before every single turn.
+  # false = one request each time, then the name again.
   follow_up: true
 
 claude_code:
@@ -365,6 +378,14 @@ claude_code:
   # false = Claude can only read and write files in its job folder.
   # true  = it may also run shell commands (run tests, install packages).
   allow_shell: false
+
+monitor:
+  # Builds and JARVIS's own work, in its window when it's opened up.
+  # The hologram's light: auto = full, and plainer by itself if this computer
+  # falls behind; or full | light.
+  effects: auto
+  # Open the monitor whenever a build starts? Off: ask for it ("show me the build").
+  open_with_builds: false
 
 documents:
   # Where new Word documents go. Blank = your Documents folder.
@@ -495,6 +516,7 @@ skills:
   google_links: true      # open_google — Gmail draft, Calendar event, Maps, YouTube... (no sign-in)
   imagery: true           # generate_image — needs API billing enabled
   claude_code: true       # hand big builds to Claude Code (your Pro plan)
+  monitor: true           # "show me the build": a window with a build as it happens
   smart_home: false      # flip to true once Home Assistant is set up
   briefing: true         # "brief me": weather, meetings, reminders, tasks, unread email
   google: true          # flip to true once you've done the Google OAuth step

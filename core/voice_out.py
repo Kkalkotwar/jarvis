@@ -267,6 +267,21 @@ class Speaker:
 
             threading.Thread(target=load, daemon=True, name="kokoro-load").start()
 
+    def follow_device(self) -> None:
+        """Windows' default speakers changed: play the next sentence there."""
+        end = time.monotonic() + 60
+        while self.is_speaking.is_set() and time.monotonic() < end:
+            time.sleep(0.1)
+        try:
+            import pygame
+
+            if self._mixer_ready:
+                pygame.mixer.quit()
+                self._mixer_ready = False
+                self._ensure_mixer()
+        except Exception as e:
+            print(f"[voice] couldn't move to the new speakers ({e})")
+
     def _ensure_mixer(self) -> bool:
         if self._mixer_ready:
             return True
@@ -772,6 +787,25 @@ class Speaker:
             self.echo.clip_started(samples, t_call, system_gain())
         except Exception:
             self.echo.clip_unknown(t_call)
+            return
+        self._shape_of(samples, t_call)
+
+    _shape = None                       # (when it began, its loudness every 1/15 s)
+
+    def _shape_of(self, samples, began: float) -> None:
+        import numpy as np
+
+        n = len(samples) // 1067
+        rms = np.sqrt(np.mean(np.square(np.asarray(samples[:n * 1067], np.float32).reshape(n, 1067)), axis=1))
+        self._shape = began, np.clip((20 * np.log10(rms + 1e-6) + 45) / 35, 0, 1).round(3).tolist()
+
+    def level(self, now: float | None = None) -> float:
+        """How loud JARVIS's voice is right now, 0..1, for the window's waves."""
+        if self._shape is None:
+            return 0.0
+        began, shape = self._shape
+        i = int(((time.perf_counter() if now is None else now) - began) * 15)
+        return shape[i] if 0 <= i < len(shape) else 0.0
 
     def duck(self, gain: float) -> None:
         """JARVIS's own volume: lowered (0.25) while it checks it heard the

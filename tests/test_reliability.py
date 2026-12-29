@@ -536,7 +536,7 @@ h.idle(); h.subtitle("Hello.")
 shown = h.view()["alert"]
 time.sleep(0.5)
 check("the card shows the alarm for a while, whatever else happens",
-      shown == "Tavily: 800 of 1,000" and h.view()["alert"] == "" and 'id="alert"' in hud_mod.PAGE)
+      shown == "Tavily: 800 of 1,000" and h.view()["alert"] == "" and 'id="alert"' in hud_mod.desktop.page())
 
 import threading
 print("\n=== 8. the Google sign-in's reminders ===")

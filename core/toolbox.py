@@ -131,8 +131,8 @@ GROUPS: dict[str, Group] = {
     "builds": Group("big app builds in the background, and their progress",
                     ("delegate_to_claude", "refine_claude_job", "check_claude_jobs",
                      "show_claude_job", "cancel_claude_job", "claude_edit_project",
-                     "claude_usage"),
-                    _w(r"claude|build\w*|built|jobs?|apps? (?:for|that|to|which)|"
+                     "claude_usage", "show_monitor", "redirect_claude_job"),
+                    _w(r"claude|monitor\w*|full ?screen|bigger|windows?|redirect\w*|instead|watch|build\w*|built|jobs?|apps? (?:for|that|to|which)|"
                        r"applications?|websites?|web ?apps?|games?|projects?|develop\w*|"
                        r"make (?:it|the|this|that)|refactor\w*|codebase|progress|status|usage|"
                        r"finished|ready|how (?:long|much (?:time|longer))|time (?:is )?left|"

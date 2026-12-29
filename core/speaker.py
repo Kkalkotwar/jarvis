@@ -284,6 +284,79 @@ def _mean(vectors: np.ndarray) -> np.ndarray:
     return v / (np.linalg.norm(v) + 1e-9)
 
 
+class Follower:
+    """Whose voice a recording is in, as it goes on (29 Dec: one person talking
+    in the background kept a request open for up to 32 s and got into its
+    words). 0.8 s at a time, every 0.3 s, about 25 ms of work: the owner scored
+    0.46 to 0.73 on that little, a talker 10 dB under them barely changed it,
+    and other voices stayed under 0.21 mostly.
+
+    It judges only a change: until the owner has been heard in this recording
+    (`accept` or more), it says nothing."""
+
+    WINDOW, STEP = 0.8, 0.3
+    GONE, OTHER = 0.5, 0.35         # under half the owner's best here, and under this
+    MIXED, AS_LOUD = 0.15, 0.7      # unless it's as loud as they were and not clearly another's: both at once
+    ALIKE, QUIETER = 0.8, 0.4       # or a weaker match that's also 8 dB quieter (a voice much like theirs)
+    FAR_QUIETER = 4.0               # seconds that quiet without a break: someone else, however alike
+
+    def __init__(self, score, accept: float = 0.45):
+        self.score, self.accept = score, accept
+        self.best, self.loudest, self.looked = 0.0, 0.0, -1.0
+        self.began_at = 0.0             # seconds into the recording the owner starts
+        self.left_at = None             # ... and has stopped, while somebody else goes on
+        self._last_yours, self._others = 0.0, 0
+        self._top, self._quiet_from = 0.0, None     # the owner's loudest; since when it's been far under that
+        self._seen: list[tuple] = []
+
+    def look(self, audio: np.ndarray, start: float) -> None:
+        """The recording's `WINDOW` seconds from `start`."""
+        score = self.score(audio)
+        self.looked = start
+        if score is None:
+            return
+        loud = float(np.sqrt(np.mean(np.square(audio))))
+        self._seen.append((start, score, loud))
+        if score > self.best:
+            self.best, self.loudest = score, loud
+        if self.best < self.accept:
+            return
+        other = lambda s, l: ((s < self.best * self.GONE and s < self.OTHER
+                               and (s < self.MIXED or l < self.loudest * self.AS_LOUD))
+                              or (s < self.best * self.ALIKE and l < self.loudest * self.QUIETER))
+        if other(score, loud):
+            self._others += 1
+            if self._others >= 2:
+                self.left_at = self._last_yours
+        else:
+            # a window that's only partly theirs scores lower: count that part
+            self._others, self.left_at = 0, None
+            self._last_yours = start + self.WINDOW * min(1.0, score / self.best / 0.6)
+        if score >= self.accept:
+            self._top = max(self._top, loud)
+        if loud >= self._top * self.QUIETER:
+            self._quiet_from = None
+        elif self._quiet_from is None:
+            self._quiet_from = start
+        if self._quiet_from is not None and start - self._quiet_from >= self.FAR_QUIETER and self.left_at is None:
+            self.left_at = self._quiet_from + self.WINDOW / 2
+        first = next((i for i, (_at, s, l) in enumerate(self._seen) if not other(s, l)), 0)
+        self.began_at = self._seen[first][0] if first >= 2 else 0.0
+        self._first = self._seen[first][0] if first else 0.0
+
+    _first = 0.0
+
+    @property
+    def mixed(self) -> bool:
+        """The owner's voice and clearly somebody else's are both in it."""
+        return self.best >= self.accept and any(s < self.OTHER for _at, s, _l in self._seen)
+
+    def mine(self) -> tuple:
+        """(from, to) of the owner's part so far, on less evidence: enough to
+        look for the name in. `to` is None while they're still talking."""
+        return self._first, self._last_yours if self._others else None
+
+
 class VoiceID:
     """The owner's voiceprint, and the check against it. Threads: submit()
     runs checks on a worker of its own (Ears.take_voice starts one once
@@ -425,6 +498,19 @@ class VoiceID:
         v = self.judge(vec, seconds)
         v.ms = (time.perf_counter() - started) * 1000
         return v
+
+    def follower(self) -> "Follower | None":
+        """For one recording: when the owner stops and someone else goes on."""
+        return Follower(self._score, self.accept - 0.05) if self.ready else None
+
+    def _score(self, audio: np.ndarray) -> float | None:
+        speech, seconds = speech_only(audio)
+        if seconds < 0.35:
+            return None
+        try:
+            return float(np.dot(self.embedder()(speech), self.voiceprint()))
+        except Exception:
+            return None
 
     def approves(self, *audios: np.ndarray) -> Verdict:
         """Was this answer the owner's, on its own? Only the answers given

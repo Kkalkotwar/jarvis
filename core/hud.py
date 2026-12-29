@@ -1,50 +1,43 @@
-"""The HUD (Phase 5): a small card that stays on top of the screen and shows
-what JARVIS is doing. A ring, the state (standing by, listening, thinking,
-speaking), a waveform while you talk, the words it heard, the sentence it's
-saying, and a spinner with a plain label while a tool runs ("Searching the
-web").
+"""JARVIS's window (Phase 5's card; one window since 29 Dec): a small card on top
+of the screen that shows what JARVIS is doing, and the same window opened up to
+the whole screen, with the build or the request it's working on.
 
 It only shows what's happening; nothing is decided here. jarvis.py tells it
 what's going on with calls that only update a small dict under a lock
-(microseconds, never waiting on the window), and one thread of its own sends
-the latest view to the page:
-- whenever the view changed;
-- about 15 times a second while you're talking (the waveform, from the
-  microphone stream that's already open: Mic.level);
-- every 0.125 s otherwise, to notice JARVIS starting or stopping speaking
-  (Speaker.is_speaking).
+(microseconds, never waiting on the window), and one thread of its own does
+everything the window needs:
+- sends the latest view to the page (ui/jarvis) whenever it changed;
+- the waveform, about 15 times a second while you talk (Mic.level) or JARVIS
+  does (Speaker.level); in a quiet room twice a second, until the next sound;
+- every 0.125 s otherwise, to notice JARVIS starting or stopping speaking;
+- opens it up, puts it back, moves it to another screen (open_full, to_card,
+  move, bigger): asked from any thread, done on this one.
 
 pywebview's run_js waits until the page has run the script, which is why that
-happens only on the HUD's thread. With nothing changing (standing by) nothing
-is sent and the page has no animation running.
+happens only on the window's own thread (and skills/monitor.py's, for a build).
 
-The window is pywebview's (jarvis.py keeps pywebview's loop on the main
-thread for the whole session; see main()), created like show_visual's
-windows: frameless and on top. Two things don't work out of the box on this
-laptop (150% scaling), so the HUD handles them itself once the page has
-loaded (_fit):
-- Size and place came out wrong: off the right edge of the screen, or 445 x
-  112 instead of 460 x 150.
-- pywebview's "transparent" drew a white box around the card. Instead the
-  window is the card: Windows 11 rounds its corners, and the whole window is
-  translucent (a layered window, hud.opacity, fainter standing by).
+Open, it's an ordinary window that others may cover; when one does, the card
+comes back by itself. It never takes the keyboard: pywebview does that when a
+window opens, even with focus=False, so whatever had it gets it back. Where it
+goes, in physical pixels: core/window.py.
 
-pywebview takes the keyboard when a window opens, even with focus=False, so
-whatever had it gets it back (push mode: ENTER in the console). If the
-window can't be opened, or is closed, every call still works and does
-nothing.
+If the window can't be opened, or is closed, every call still works and does
+nothing. Without voice mode's card (text mode, --monitor-demo, hud.enabled
+false), skills/monitor.py makes one with stay=False: closed instead of put back.
 
 Config (config.yaml): hud.enabled, hud.position (bottom-right, bottom-left,
-top-right, top-left), hud.width, hud.opacity, hud.idle_opacity. Voice mode
-only."""
+top-right, top-left), hud.width, hud.opacity, hud.idle_opacity."""
 
 from __future__ import annotations
 
 import json
 import math
-import sys
 import threading
 import time
+from collections import deque
+from pathlib import Path
+
+from core import window as desktop
 
 # Plain labels for the tool spinner. Anything not listed shows its name.
 TOOL_LABELS = {
@@ -101,11 +94,46 @@ TOOL_LABELS = {
     "current_time": "Checking the time",
     "generate_image": "Making an image",
     "set_reply_language": "Switching language",
+    "get_calendar_events": "Checking the calendar",
+    "create_calendar_event": "Adding to the calendar",
+    "update_calendar_event": "Changing the calendar",
+    "delete_calendar_event": "Clearing it from the calendar",
+    "get_emails": "Checking the mail",
+    "read_email": "Reading the email",
+    "draft_email": "Drafting the email",
+    "send_email": "Sending the email",
+    "list_tasks": "Checking the tasks",
+    "add_task": "Adding a task",
+    "complete_task": "Ticking it off",
+    "show_my_day": "Laying out the day",
+    "morning_briefing": "Gathering the briefing",
+    "drive_search": "Searching Drive",
+    "drive_read": "Reading from Drive",
+    "drive_upload": "Uploading to Drive",
+    "create_google_doc": "Writing the Google Doc",
+    "add_to_google_doc": "Editing the Google Doc",
+    "create_google_sheet": "Making the sheet",
+    "read_google_sheet": "Reading the sheet",
+    "add_rows_to_google_sheet": "Adding to the sheet",
+    "create_google_slides": "Making the slides",
+    "open_google": "Opening it in the browser",
+    "build_ui": "Starting the display",
+    "plan_route": "Planning the route",
+    "more_tools": "Getting more tools",
+    "standing_answers": "Checking your standing answers",
+    "drop_checked_answer": "Dropping the old answer",
+    "list_devices": "Checking the devices",
+    "control_device": "Switching the device",
+    "run_scene": "Setting the scene",
 }
 
 HEIGHT = 150                # logical pixels, like hud.width
-LISTEN_PUSH = 1 / 15        # waveform updates while listening
+WAVE_PUSH = 1 / 15          # waveform updates while somebody talks
 POLL = 0.125                # otherwise: notice speaking starting or stopping
+CALM_AFTER, CALM_PUSH = 8.0, 0.5    # this long without a sound: the waveform hardly moves
+KEEP = Path(__file__).resolve().parent.parent / "data" / "window.json"
+
+current = None              # the session's window (skills/monitor.py shows the work on it)
 
 
 def tool_label(name: str) -> str:
@@ -113,7 +141,7 @@ def tool_label(name: str) -> str:
 
 
 def loudness(rms: float) -> float:
-    """Mic RMS as 0..1 for the waveform: -60 dBFS (a quiet room) is 0, -15 is 1."""
+    """RMS as 0..1 for the waveform: -60 dBFS (a quiet room) is 0, -15 is 1."""
     if not rms or rms <= 0:
         return 0.0
     db = 20 * math.log10(rms)
@@ -128,30 +156,43 @@ def _clip(text: str, limit: int) -> str:
 class Hud:
     """What jarvis.py calls: idle(hint), listening(note), heard(text),
     thinking() at the start of a turn, tool(name) / tool_done(), subtitle(text)
-    for each sentence as it starts playing. None of them wait."""
+    for each sentence as it starts playing, failed(text). None of them wait."""
 
     def __init__(self, cfg=None, level=None, speaking=None, enabled: bool | None = None,
-                 window_factory=None):
+                 window_factory=None, voice_level=None, work=None, calls=(), on_open=None,
+                 stay: bool = True, desk=None, keep: Path | None = None):
         get = cfg.get if cfg is not None else (lambda _key, default=None: default)
         self.enabled = bool(get("hud.enabled", True)) if enabled is None else bool(enabled)
         self.width = int(get("hud.width", 460))
         self.position = str(get("hud.position", "bottom-right") or "bottom-right").lower()
-        # The whole window's opacity: translucent normally, fainter standing by.
+        # The card's opacity: translucent normally, fainter standing by.
         self.opacity = float(get("hud.opacity", 0.92))
         self.idle_opacity = float(get("hud.idle_opacity", 0.6))
-        self.level = level          # () -> RMS of the latest mic audio
-        self.speaking = speaking    # () -> True while JARVIS's voice is playing
-        self._factory = window_factory
+        self.level = level              # () -> RMS of the latest mic audio
+        self.voice_level = voice_level  # () -> 0..1, JARVIS's own voice now
+        self.speaking = speaking        # () -> True while JARVIS's voice is playing
+        self.work = work                # () -> {"about", "now", "steps"} of a build under way, or None
+        self.calls = tuple(calls)       # what the page's buttons may call
+        self.on_open = on_open          # a click on the card (None: just open up)
+        self.stay = stay
+        self.keep = keep or KEEP        # how big it's shown on each screen
+        self._cfg, self._factory = cfg, window_factory
+        self._desk = desk or (desktop if window_factory is None and desktop.WINDOWS else None)
         self._lock = threading.Lock()
         self._view = {"state": "starting", "note": "", "tool": "", "you": "", "who": "", "reply": "",
-                      "alert": ""}
+                      "alert": "", "failed": False, "work": None}
         self._version = 0
         self._wake = threading.Event()
         self._closed = threading.Event()
+        self._orders: deque = deque()
+        self._still_until = 0.0
         self._thread: threading.Thread | None = None
         self.window = None
+        self.wanted = "card"                # "full" from the moment it's asked for
+        self._full, self._box, self._card = False, None, None
+        self._hide = False
         self.opened = threading.Event()     # the page is up and receiving
-        self.timing: dict = {"open": None, "pushes": []}   # seconds; the last 200 pushes
+        self.timing: dict = {"open": None, "change": [], "pushes": []}   # seconds; the last 200 pushes
         self.error: str | None = None
 
     # ------------------------------------------------------------------
@@ -170,25 +211,34 @@ class Hud:
             self._wake.set()
 
     def alert(self, text: str, seconds: float = 60) -> None:
-        """An amber strip across the top of the card, for a while, whatever
-        else it's showing (search credits running out)."""
-        self._set(alert=_clip(text, 70))
+        """An amber strip across the top, for a while, whatever else it's
+        showing (search credits running out)."""
+        self._set(alert=_clip(text, 70), failed=False)
+        self._clear_later(_clip(text, 70), seconds)
 
+    def failed(self, text: str, seconds: float = 12) -> None:
+        """Something went wrong: red, until the next request or a while."""
+        self._set(alert=_clip(text, 70), failed=True)
+        self._clear_later(_clip(text, 70), seconds)
+
+    def _clear_later(self, shown: str, seconds: float) -> None:
         def clear() -> None:
-            if self.view()["alert"] == _clip(text, 70):
-                self._set(alert="")
-
+            if self.view()["alert"] == shown:
+                self._set(alert="", failed=False)
         timer = threading.Timer(seconds, clear)
         timer.daemon = True
         timer.start()
 
+    def _recovered(self) -> dict:
+        return {"failed": False, "alert": ""} if self._view["failed"] else {}
+
     def idle(self, hint: str = "") -> None:
-        """Standing by (waiting for the wake word): the card dims."""
+        """Standing by (waiting for its name): the card dims."""
         self._set(state="idle", note=hint, tool="")
 
     def listening(self, note: str = "") -> None:
         """Recording the user: the waveform runs. note: "you cut in", "yes or no?"."""
-        self._set(state="listening", note=note)
+        self._set(state="listening", note=note, **self._recovered())
 
     def heard(self, text: str) -> None:
         self._set(you=_clip(text, 240), note="", who="")
@@ -200,7 +250,7 @@ class Hud:
 
     def thinking(self) -> None:
         """A turn has started: the last reply is cleared."""
-        self._set(state="thinking", note="", tool="", reply="")
+        self._set(state="thinking", note="", tool="", reply="", **self._recovered())
 
     def resume(self) -> None:
         """Back to the turn in progress (after a false alarm or a question),
@@ -214,8 +264,9 @@ class Hud:
         self._set(tool="")
 
     def subtitle(self, text: str) -> None:
-        """The sentence JARVIS has started saying (or is printing, with no voice)."""
-        self._set(reply=_clip(text, 320))
+        """The sentence JARVIS has started saying (or is printing, with no
+        voice), whole: the page shows a long one in parts."""
+        self._set(reply=_clip(text, 4000))
 
     def view(self) -> dict:
         """What the page shows now (tests, --setup)."""
@@ -223,6 +274,69 @@ class Hud:
             view = dict(self._view)
         view["state"] = self._shown(view["state"])
         return view
+
+    # ------------------------------------------------------------------
+    # Where and how big. Any thread may ask; the window's own thread does it.
+    # ------------------------------------------------------------------
+    @property
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._closed.is_set()
+
+    @property
+    def still(self) -> bool:
+        return self.wanted == "full" and self._still_until > time.monotonic()
+
+    def _order(self, what: str, *how) -> None:
+        self._orders.append((what, *how))
+        self._wake.set()
+
+    def open_full(self, screen=None) -> None:
+        self.wanted = "full"
+        self._order("shape", True, screen)
+
+    def to_card(self) -> None:
+        self.wanted = "card"
+        if self.stay:
+            self._order("shape", False, None)
+        else:
+            self.close()
+
+    def move(self, words: str) -> str:
+        """To "the TV", "the other screen", "back to the laptop". What happened, in words."""
+        every = self._desk.screens() if self._desk else []
+        words = words.lower()
+        if "back" in words and self.stay:
+            self.to_card()
+            return "Back in its corner."
+        screen = desktop.pick_screen(every, words, self._on(every, self._box))
+        if screen is None:
+            return ("There's no other screen connected." if len(every) < 2 else
+                    "None of the connected screens looks like that one.")
+        self.open_full(screen)
+        return "It's on that screen now."
+
+    def bigger(self, steps: int) -> None:
+        self._order("zoom", steps)
+
+    def words(self, shown: bool) -> None:
+        """Hide (or show again) what's said, both ways: others can see the screen."""
+        self._hide = not shown
+        self._order("arrange")
+
+    def quiet(self, seconds: float) -> None:
+        """Hold the open window still for up to `seconds` (0: carry on).
+        Called when you pause, while Whisper works out what you said: an open
+        window, drawing, cost it a quarter of a second a sentence (29 Dec).
+        The card hardly draws, so it carries on. Returns at once."""
+        self._still_until = time.monotonic() + seconds
+        self._wake.set()
+
+    def run(self, script: str) -> None:
+        """A script for the page, from another thread (skills/monitor.py)."""
+        window = self.window
+        if window is None:
+            raise RuntimeError("the window is closed")
+        window.run_js(script)
 
     # ------------------------------------------------------------------
     def _shown(self, state: str) -> str:
@@ -238,19 +352,24 @@ class Hud:
                 pass
         return state
 
-    def _loudness(self) -> float:
-        if self.level is None:
-            return 0.0
+    def _loudness(self, state: str) -> float | None:
+        """How loud the one who's talking is, or None: nobody is."""
         try:
-            return loudness(self.level())
+            if state == "listening":
+                return loudness(self.level()) if self.level is not None else 0.0
+            if state == "speaking" and self.voice_level is not None:
+                return round(float(self.voice_level()), 3)
         except Exception:
             return 0.0
+        return None
 
     def start(self) -> None:
         """Open the window on a thread of its own (it takes a moment and
         must never hold up start-up)."""
+        global current
         if not self.enabled or self._thread is not None:
             return
+        current = self
         self._thread = threading.Thread(target=self._run, daemon=True, name="hud")
         self._thread.start()
 
@@ -258,7 +377,7 @@ class Hud:
         self._closed.set()
         self._wake.set()
         window, self.window = self.window, None
-        if window is not None and self._factory is None:
+        if window is not None and hasattr(window, "destroy"):
             try:
                 window.destroy()
             except Exception:
@@ -268,8 +387,9 @@ class Hud:
         try:
             window = self._open()
         except Exception as e:
+            self._closed.set()
             self.error = str(e) or type(e).__name__
-            print(f"  [hud] couldn't open the HUD ({self.error}); carrying on without it.")
+            print(f"  [window] couldn't open it ({self.error}); carrying on without it.")
             return
         self.window = window
         self.opened.set()
@@ -277,20 +397,27 @@ class Hud:
             self._loop(window)
         except Exception as e:      # the window went away under us: stop quietly
             self.error = str(e) or type(e).__name__
+        self._closed.set()
 
     def _open(self):
         started = time.perf_counter()
-        foreground = _foreground_window()
+        desk = self._desk
+        before = desk.foreground() if desk else None
         if self._factory is not None:
-            window = self._factory(width=self.width, height=HEIGHT, page=PAGE)
+            window = self._factory(width=self.width, height=HEIGHT)
         else:
             import webview
 
-            x, y = self._place(webview)
+            page = KEEP.with_name("window.html")
+            page.parent.mkdir(parents=True, exist_ok=True)
+            page.write_text(desktop.page(self._cfg), encoding="utf-8")
+            x = y = None
+            if desk:                    # roughly; placed exactly once it has loaded
+                x, y = (int(v / desk.screens()[0].scale) for v in self._corner(desk.screens())[:2])
             window = webview.create_window(
-                "JARVIS HUD", html=PAGE, width=self.width, height=HEIGHT, x=x, y=y,
-                resizable=False, frameless=True, easy_drag=True, shadow=False,
-                focus=False, on_top=True, background_color="#06101c")
+                "JARVIS", url=page.as_uri(), width=self.width, height=HEIGHT, x=x, y=y,
+                resizable=False, frameless=True, easy_drag=False, shadow=False,
+                focus=False, on_top=True, background_color="#010508")
             if window is None:
                 raise RuntimeError("pywebview made no window")
         try:
@@ -299,9 +426,21 @@ class Hud:
             pass
         if not window.events.loaded.wait(20):
             raise RuntimeError("the page didn't load within 20 s")
-        if self._factory is None:
-            _fit(window, self.width, HEIGHT, self.position)
-        _give_back_focus(foreground)
+
+        def open_up() -> None:
+            (self.on_open or self.open_full)()
+
+        def to_corner() -> None:
+            self.to_card()
+        if hasattr(window, "expose"):
+            window.expose(open_up, to_corner, *self.calls)
+        if desk:
+            self._handle = desk.hwnd(window)
+            self._sizes = self._read_sizes()
+            self._box = self._corner(desk.screens())
+            desk.place(self._handle, self._box, True)
+            desk.corners(self._handle, True)
+            desk.give_back_focus(before)
         self.timing["open"] = time.perf_counter() - started
         return window
 
@@ -309,308 +448,201 @@ class Hud:
         self._closed.set()
         self._wake.set()
 
-    def _place(self, webview) -> tuple[int | None, int | None]:
-        """Roughly where hud.position is, in pywebview's logical pixels, for
-        the window to open there. On Windows _fit() then sets the exact
-        place and size: webview.screens reported this 150% screen as scale
-        1.0 in one run and 1.5 in the next (it depends on whether pywebview
-        had made the process DPI-aware yet), and the first put the HUD off
-        the right edge of the screen."""
-        area, scale = _work_area(), _system_scale()
-        if area is not None:
-            left, top, right, bottom = (v / scale for v in area)
-        else:
-            try:
-                screen = webview.screens[0]
-            except Exception:
-                return None, None
-            left, top = screen.x, screen.y
-            right, bottom = screen.x + screen.width, screen.y + screen.height - 48
-        gap = 12
-        x = right - self.width - gap if "right" in self.position else left + gap
-        y = top + gap if "top" in self.position else bottom - HEIGHT - gap
-        return int(x), int(y)
-
+    # ------------------------------------------------------------------
+    # the window's own thread
+    # ------------------------------------------------------------------
     def _loop(self, window) -> None:
         sent_version, sent_state, faded = -1, None, None
+        worked = looked = pushed = 0.0
+        self._layout, hushed = self._desk.layout() if self._desk else None, False
+        sounds: deque = deque()             # (when, how loud), the last CALM_AFTER seconds
         while not self._closed.is_set():
-            listening = sent_state == "listening"
-            self._wake.wait(LISTEN_PUSH if listening else POLL)
+            moving = sent_state == "listening" or (sent_state == "speaking" and self.voice_level is not None)
+            self._wake.wait(WAVE_PUSH if moving else POLL)
             self._wake.clear()
             if self._closed.is_set():
                 break
+            now = time.monotonic()
+            if self.still or hushed:
+                if not hushed:
+                    window.run_js("hud.hush(true)")
+                    hushed = True
+                while self.still and not self._closed.is_set():
+                    self._wake.wait(max(0.0, self._still_until - time.monotonic()))
+                    self._wake.clear()
+                if self._closed.is_set():
+                    break
+                window.run_js("hud.hush(false)")
+                hushed = False
+            while self._orders:
+                what, *how = self._orders.popleft()
+                getattr(self, "_do_" + what)(window, *how)
+                faded = None
+            if self.work is not None and now - worked >= 1:
+                worked = now
+                try:
+                    self._set(work=self.work())
+                except Exception as e:
+                    print(f"  [window] {e}")
+            if self._desk and now - looked >= 0.5:
+                looked = now
+                if (there := self._desk.layout()) != self._layout:
+                    self._layout = there
+                    time.sleep(0.5)         # Windows moves things about for a moment
+                    self._screens_changed(window)
+                    faded = None
+                elif self._full and self.stay and self.wanted == "full" and self._desk.covered(self._handle, self._box):
+                    self.to_card()
             with self._lock:
                 view, version = dict(self._view), self._version
             view["state"] = self._shown(view["state"])
             payload = view if (version != sent_version or view["state"] != sent_state) else None
-            level = self._loudness() if view["state"] == "listening" else None
+            level = self._loudness(view["state"])
+            if level is not None:
+                sounds.append((now, level))
+                while sounds[0][0] < now - CALM_AFTER:
+                    sounds.popleft()
+                heard = [x[1] for x in sounds]
+                calm = now - sounds[0][0] > CALM_AFTER * 0.8 and max(heard) - min(heard) < 0.12
+                if payload is None and calm and now - pushed < CALM_PUSH:
+                    continue
+            else:
+                sounds.clear()
             if payload is None and level is None:
                 continue
-            idle = view["state"] in ("idle", "starting")
-            if idle != faded and self._factory is None:
-                _set_opacity(window, self.idle_opacity if idle else self.opacity)
-                faded = idle
+            faint = view["state"] in ("idle", "starting") and not self._full
+            if self._desk and faint != faded:
+                self._desk.opacity(self._handle, self._share(faint))
+                faded = faint
             started = time.perf_counter()
-            window.run_js("window.hud && hud.update(%s, %s)"
-                          % (json.dumps(payload), json.dumps(level)))
+            window.run_js("window.hud && hud.update(%s, %s)" % (json.dumps(payload), json.dumps(level)))
+            pushed = now
             pushes = self.timing["pushes"]
             pushes.append(time.perf_counter() - started)
             if len(pushes) > 200:
                 del pushes[:100]
             sent_version, sent_state = version, view["state"]
 
+    def _share(self, faint: bool) -> float:
+        return 1 if self._full else self.idle_opacity if faint else self.opacity
 
-# ----------------------------------------------------------------------
-# Keyboard focus. pywebview focuses its browser view when a window is shown,
-# even with focus=False; in push mode the console must keep the keyboard
-# (ENTER talks to JARVIS), so whatever had it before gets it back.
-# ----------------------------------------------------------------------
-# ----------------------------------------------------------------------
-# Place and size, in physical pixels (Windows). pywebview scales the size and
-# position it's given by the window's DPI, then removing the frame keeps only
-# the inside: asked for 460 x 150 at 150%, the HUD came out 445 x 112. So once
-# the page has loaded, the HUD sets its own size and place, and doesn't take
-# the keyboard doing it.
-# ----------------------------------------------------------------------
-def _work_area():
-    """The primary screen's work area (left, top, right, bottom: everything
-    but the taskbar) in this process's pixels, or None off Windows."""
-    if sys.platform != "win32":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
+    @staticmethod
+    def _on(every: list, box):
+        """The screen the middle of `box` is on."""
+        if not every or not box:
+            return None
+        x, y = box[0] + box[2] / 2, box[1] + box[3] / 2
+        return next((s for s in every if s.area[0] <= x < s.area[2] and s.area[1] <= y < s.area[3]), None)
 
-        rect = wintypes.RECT()
-        if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
-            return rect.left, rect.top, rect.right, rect.bottom
-    except Exception:
-        pass
-    return None
+    def _corner(self, every: list) -> tuple:
+        zoom = getattr(self, "_sizes", {}).get("card", 1)
+        return desktop.card_place(every[0], round(self.width * zoom), round(HEIGHT * zoom), self.position)
 
-
-def _system_scale() -> float:
-    try:
-        import ctypes
-
-        return (ctypes.windll.user32.GetDpiForSystem() or 96) / 96
-    except Exception:
-        return 1.0
-
-
-def _hwnd(window) -> int | None:
-    try:
-        return int(window.native.Handle.ToInt64())
-    except Exception:
-        pass
-    try:
-        import ctypes
-
-        return ctypes.windll.user32.FindWindowW(None, getattr(window, "title", "JARVIS HUD")) or None
-    except Exception:
-        return None
-
-
-def _fit(window, width: int, height: int, position: str) -> None:
-    """Exact size (width x height at the window's DPI) and place (a corner of
-    the primary screen's work area, 12 px in), topmost, not activated."""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class MONITORINFO(ctypes.Structure):
-            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
-                        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
-
-        user32 = ctypes.windll.user32
-        hwnd = _hwnd(window)
-        if not hwnd:
+    def _do_shape(self, window, full: bool, screen) -> None:
+        """Open up on `screen` (None: where it is), or back to the card."""
+        started, desk = time.perf_counter(), self._desk
+        if desk is None:
+            self._full = full
             return
-        scale = (user32.GetDpiForWindow(hwnd) or 96) / 96
-        monitor = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)     # the primary screen
-        info = MONITORINFO()
-        info.cbSize = ctypes.sizeof(MONITORINFO)
-        if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        every, self._layout = desk.screens(), desk.layout()
+        now = desk.rect(self._handle)
+        if full:
+            if not self._full:
+                self._card = now            # maybe dragged somewhere
+            here = self._on(every, now) or every[0]
+            screen = screen or here
+            left, top, right, bottom = screen.work
+            box, how = (left, top, right - left, bottom - top), {}
+            if not self._full and here == screen:       # the ring grows out of the card's
+                size = now[3] / screen.scale
+                how["from"] = [(now[0] - left) / screen.scale + size * .55, (now[1] - top) / screen.scale + size / 2, size * .9]
+        else:
+            box = self._card if self._card and self._on(every, self._card) else self._corner(every)
+            screen, how = self._on(every, box) or every[0], {}
+        if self._full == full and tuple(now) == tuple(box):
             return
-        work = info.rcWork
-        w, h, gap = round(width * scale), round(height * scale), round(12 * scale)
-        x = work.right - w - gap if "right" in position else work.left + gap
-        y = work.top + gap if "top" in position else work.bottom - h - gap
-        user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-1), x, y, w, h,
-                            0x0010)         # HWND_TOPMOST, SWP_NOACTIVATE
-        try:                                # Windows 11 rounds the corners itself
-            pref = ctypes.c_int(2)          # DWMWA_WINDOW_CORNER_PREFERENCE: round
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33,
-                                                       ctypes.byref(pref), ctypes.sizeof(pref))
-        except Exception:
+        before, was = desk.foreground(), 1 if self._full else self.opacity
+        for share in (was / 2, 0):          # out of sight while it changes size: no half-drawn frame
+            desk.opacity(self._handle, share)
+            time.sleep(0.015)
+        try:
+            self._full, self._box = full, box
+            desk.activates(self._handle, full)
+            for _ in range(3):              # another screen's scaling may resize it once more
+                desk.place(self._handle, box, not full)
+                if tuple(desk.rect(self._handle)) == tuple(box):
+                    break
+            desk.corners(self._handle, not full)
+            end = time.monotonic() + 1
+            while time.monotonic() < end and abs((window.evaluate_js("innerHeight * devicePixelRatio") or 0) - box[3]) > 3:
+                time.sleep(0.005)
+            self._arrange(window, screen, how)
+            if before != self._handle:
+                desk.give_back_focus(before)
+            time.sleep(0.03)
+        finally:
+            for share in (0.3, 0.65, 1):
+                desk.opacity(self._handle, round(share * (1 if full else self.opacity), 2) if share < 1 or not full else 1)
+                time.sleep(0.016)
+        self.timing["change"].append(time.perf_counter() - started)
+        self._complain(window)
+
+    def _arrange(self, window, screen, how: dict | None = None) -> None:
+        window.run_js("hud.arrange(%s)" % json.dumps({
+            "far": self._full and desktop.far(screen), "zoom": self._sizes.get(self._kind(screen), 1), "hide": self._hide, **(how or {})}))
+
+    def _kind(self, screen) -> str:
+        return f"{screen.name} {screen.area[2] - screen.area[0]}x{screen.area[3] - screen.area[1]}" if self._full else "card"
+
+    def _do_arrange(self, window) -> None:
+        if self._desk:
+            every = self._desk.screens()
+            self._arrange(window, self._on(every, self._box) or every[0])
+
+    def _do_zoom(self, window, steps: int) -> None:
+        if self._desk is None:
+            return
+        every = self._desk.screens()
+        screen = self._on(every, self._box) or every[0]
+        kind = self._kind(screen)
+        most = 1.8 if self._full else 1.4
+        self._sizes[kind] = round(min(most, max(0.7, self._sizes.get(kind, 1) * 1.15 ** steps)), 2)
+        try:
+            self.keep.write_text(json.dumps(self._sizes), encoding="utf-8")
+        except OSError:
             pass
-    except Exception:
-        pass
+        if self._full:
+            self._arrange(window, screen)
+        else:
+            self._card, self._box = None, self._corner(every)
+            self._desk.place(self._handle, self._box, True)
 
+    def _read_sizes(self) -> dict:
+        try:
+            return {str(k): float(v) for k, v in json.loads(self.keep.read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError, AttributeError):
+            return {}
 
-def _set_opacity(window, opacity: float) -> None:
-    """The whole window's opacity (a layered window), 0..1. Called from the
-    HUD's thread; Windows only."""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.windll.user32
-        hwnd = _hwnd(window)
-        if not hwnd:
+    def _screens_changed(self, window) -> None:
+        """A screen plugged in or out, or another resolution: inside a screen
+        that's still there, or back to the card on the first one."""
+        every = self._desk.screens()
+        if not every:
             return
-        style = user32.GetWindowLongW(wintypes.HWND(hwnd), -20)
-        if not style & 0x80000:                         # WS_EX_LAYERED
-            user32.SetWindowLongW(wintypes.HWND(hwnd), -20, style | 0x80000)
-        alpha = max(30, min(255, round(opacity * 255)))
-        user32.SetLayeredWindowAttributes(wintypes.HWND(hwnd), 0, alpha, 0x2)   # LWA_ALPHA
-    except Exception:
-        pass
+        self._card = None
+        if self._full and (screen := self._on(every, self._box)):
+            self._do_shape(window, True, screen)
+        elif self._full:
+            self.wanted = "card"
+            self._do_shape(window, False, None)
+        else:
+            self._box = self._corner(every)
+            self._desk.place(self._handle, self._box, True)
 
-
-def _foreground_window():
-    if sys.platform != "win32":
-        return None
-    try:
-        import ctypes
-
-        return ctypes.windll.user32.GetForegroundWindow()
-    except Exception:
-        return None
-
-
-def _give_back_focus(previous) -> None:
-    if not previous or sys.platform != "win32":
-        return
-    try:
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        if user32.GetForegroundWindow() != previous:
-            user32.SetForegroundWindow(previous)
-    except Exception:
-        pass
-
-
-# ----------------------------------------------------------------------
-# The page. Self-contained (no network), dark, ~460 x 150. hud.update(view,
-# level): view is null when only the waveform moves.
-# ----------------------------------------------------------------------
-PAGE = r"""<!doctype html>
-<html><head><meta charset="utf-8"><title>JARVIS HUD</title><style>
-:root{--c:#3fd6ff;--amber:#ffb347;--lvl:0}
-*{box-sizing:border-box}
-html,body{margin:0;height:100%;background:#06101c;overflow:hidden;
-  font-family:"Segoe UI","Nirmala UI",system-ui,sans-serif;color:#dff6ff;
-  user-select:none;cursor:default}
-.card{position:absolute;inset:0;
-  background:radial-gradient(circle at 60px 50%,#0b2a40 0%,#06101c 60%);
-  box-shadow:inset 0 0 0 1px rgba(63,214,255,.35),inset 0 0 26px rgba(0,140,220,.14);
-  display:flex;align-items:center;gap:14px;padding:0 18px 0 16px}
-.ring{flex:none;width:76px;height:76px;position:relative}
-.layer{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
-.spin,.pulse,.core{will-change:transform}
-.core{position:absolute;left:26px;top:26px;width:24px;height:24px;border-radius:50%;
-  background:#d8fbff;transition:transform .07s linear}
-body.listening .core{transform:scale(calc(1 + var(--lvl) * .55))}
-body.thinking .spin,body.busy .spin{animation:spin 1.3s linear infinite}
-body.speaking .pulse{animation:pulse 1.1s ease-in-out infinite}
-body.idle .ring{filter:saturate(.5)}
-@keyframes spin{to{transform:rotate(360deg)}}
-@keyframes pulse{50%{opacity:.25;transform:scale(1.12)}}
-.main{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
-.top{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:22px}
-.state{font-size:13px;letter-spacing:3px;color:var(--c);text-transform:uppercase;
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.note{letter-spacing:.5px;text-transform:none;color:#9fdcf0}
-.tool{display:none;align-items:center;gap:6px;font-size:12px;color:var(--amber);
-  border:1px solid rgba(255,179,71,.55);border-radius:11px;padding:2px 9px;
-  white-space:nowrap;max-width:200px;overflow:hidden}
-.tool span{overflow:hidden;text-overflow:ellipsis}
-body.busy .tool{display:flex}
-.tool i{flex:none;width:10px;height:10px;border:2px solid var(--amber);
-  border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
-canvas{width:100%;height:20px;display:block}
-.you{font-size:13px;color:#8fb8c8;white-space:nowrap;overflow:hidden;
-  text-overflow:ellipsis;min-height:18px}
-.who{display:none;font-size:10px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;
-  padding:1px 6px;margin-right:6px;border-radius:8px;vertical-align:1px}
-.who.you,.who.guest,.who.unsure{display:inline-block}
-.who.you{color:#04212c;background:#3fd6ff}
-.who.guest{color:#2a1600;background:var(--amber)}
-.who.unsure{color:#cfe6ee;background:#35505c}
-.alert{position:absolute;left:0;right:0;top:0;height:18px;line-height:18px;font-size:11px;
-  font-weight:600;text-align:center;color:#2a1600;background:var(--amber);display:none;
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-body.alerting .alert{display:block}
-body.alerting .main{padding-top:12px}
-.reply{font-size:15px;line-height:1.3;color:#f2fbff;min-height:39px;
-  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-</style></head>
-<body class="starting">
-<div class="card">
-  <div class="alert" id="alert"></div>
-  <div class="ring">
-    <svg class="layer" viewBox="0 0 76 76"><circle cx="38" cy="38" r="35" fill="none"
-       stroke="#0b6fa0" stroke-width="1.5" stroke-dasharray="2 5"/></svg>
-    <svg class="layer spin" viewBox="0 0 76 76"><circle cx="38" cy="38" r="29" fill="none"
-       stroke="#3fd6ff" stroke-width="3" stroke-dasharray="44 12 20 12"/></svg>
-    <svg class="layer pulse" viewBox="0 0 76 76"><circle cx="38" cy="38" r="21" fill="none"
-       stroke="#7fe6ff" stroke-width="2"/></svg>
-    <div class="core"></div>
-  </div>
-  <div class="main">
-    <div class="top">
-      <div class="state"><span id="state">Warming up</span> <span class="note" id="note"></span></div>
-      <div class="tool"><i></i><span id="tool"></span></div>
-    </div>
-    <canvas id="wave" width="640" height="40"></canvas>
-    <div class="you"><span class="who" id="who"></span><span id="you"></span></div>
-    <div class="reply" id="reply"></div>
-  </div>
-</div>
-<script>
-(function(){
-  var LABELS={starting:"Warming up",idle:"Standing by",listening:"Listening",
-              thinking:"Thinking",speaking:"Speaking"};
-  var levels=new Array(64).fill(0), wave=document.getElementById("wave"),
-      g=wave.getContext("2d");
-  function draw(){
-    var w=wave.width,h=wave.height,n=levels.length,bw=w/n;
-    g.clearRect(0,0,w,h); g.fillStyle="#3fd6ff";
-    for(var i=0;i<n;i++){
-      var bh=Math.max(2,levels[i]*h);
-      g.globalAlpha=.3+.7*(i/n);
-      g.fillRect(i*bw+1,(h-bh)/2,bw-2,bh);
-    }
-    g.globalAlpha=1;
-  }
-  function set(id,text){var e=document.getElementById(id);if(e.textContent!==text)e.textContent=text;}
-  window.hud={update:function(v,level){
-    if(v){
-      document.body.className=v.state+(v.tool?" busy":"")+(v.alert?" alerting":"");
-      set("alert",v.alert||"");
-      set("state",LABELS[v.state]||v.state);
-      set("note",v.note?"· "+v.note:"");
-      set("tool",v.tool||"");
-      var who=document.getElementById("who"),mark=v.you?(v.who||""):"";
-      who.className="who "+mark; set("who",{you:"you",guest:"guest",unsure:"?"}[mark]||"");
-      set("you",v.you?(mark?"":"You: ")+v.you:"");
-      set("reply",v.reply||"");
-      if(v.state!=="listening"){levels.fill(0);document.documentElement.style.setProperty("--lvl",0);draw();}
-    }
-    if(level!==null&&level!==undefined){
-      levels.push(level);levels.shift();
-      document.documentElement.style.setProperty("--lvl",level);draw();
-    }
-    return true;
-  }};
-  draw();
-})();
-</script>
-</body></html>
-"""
+    def _complain(self, window) -> None:
+        try:
+            errors = json.loads(window.evaluate_js("JSON.stringify((window.__jv && __jv.errors || []).splice(0))") or "[]")
+        except Exception:
+            return
+        if errors:
+            print(f"  [window] the page reported: {'; '.join(map(str, errors))[:400]}")

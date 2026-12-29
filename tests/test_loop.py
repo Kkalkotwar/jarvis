@@ -1,6 +1,6 @@
 """Exercise the full agentic tool-use loop with a scripted fake model,
 including a multi-hop chain and a confirmation-gated destructive tool."""
-import sys, time, types as pytypes, os
+import sys, threading, time, types as pytypes, os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -601,17 +601,15 @@ print("\n=== 23. a claimed action with no tool call gets one quiet chance to act
 from core.brain import CLAIM_CHECK
 b.reset(); CALLS.clear(); ATTEMPTS.clear()
 SCRIPT[:] = [Stream([text_part("I'm on it, Boss. I'll have that noted.")]),
-             FakeResponse([call_part("remember", {"topic": "claims", "fact": "Claim check fact"})]),
+             Stream([call_part("remember", {"topic": "claims", "fact": "Claim check fact"})]),
              Stream([text_part("Noted, Boss.")])]
 out, pieces = streamed("remember that the claim check works")
 assert mem.recall("Claim check fact"), "the tool never ran"
 assert "Noted, Boss." in "".join(pieces) and len(CALLS) == 3, (pieces, len(CALLS))
-# (the check's call is the non-streamed one: SCRIPT[1] is a plain response,
-# which a streamed call couldn't have consumed)
 print("  PASS  'I'm on it' with no tool call -> one quiet extra call -> the tool runs")
 
 SCRIPT[:] = [Stream([text_part("I've added that to the document earlier, Boss.")]),
-             FakeResponse([text_part("OK")])]
+             Stream([text_part("OK")])]
 CALLS.clear()
 out, pieces = streamed("did you add it?")
 assert out == "I've added that to the document earlier, Boss." and "OK" not in "".join(pieces), (out, pieces)
@@ -636,7 +634,7 @@ page.write_text("<h1>old</h1>", encoding="utf-8")
 SCRIPT[:] = [Stream([call_part("read_file", {"path": str(page)})]),
              Stream([text_part("I have updated the visual display. You can see this new "
                                "interface on your screen now.")]),
-             FakeResponse([call_part("write_file", {"path": str(page), "content": "<h1>new</h1>"})]),
+             Stream([call_part("write_file", {"path": str(page), "content": "<h1>new</h1>"})]),
              Stream([text_part("Updated, Boss.")])]
 CALLS.clear()
 out, pieces = streamed("make the page clearer")
@@ -816,6 +814,28 @@ out, pieces = streamed("hello?")
 assert out == "Main answers." and ATTEMPTS == [main, backup1], (out, ATTEMPTS)
 print("  PASS  a bad request from the hedge doesn't sink the model still answering, "
       "and no more models are asked")
+
+# 29 Dec, live: "I am an engineer." waited 20 s for the turn it had cut in on,
+# whose quiet check was going from one busy model to the next.
+def cut_in_after(wait, *script):
+    b.llm._bench.clear(); ATTEMPTS.clear()
+    SCRIPT[:] = list(script)
+    threading.Timer(wait, b.cancel).start()
+    t = time.perf_counter()
+    out, _ = streamed("did you add it?")
+    return out, time.perf_counter() - t
+b.llm.hedge_after = 0
+silent = Slow(2.0, Stream([text_part("Too late.")]))
+out, took = cut_in_after(0.2, silent)
+assert took < 0.6 and out == "" and "interrupted" in b.messages[-1]["text"], (took, out, b.messages[-1])
+time.sleep(2.0)
+assert silent.closed, "the abandoned answer is still open"
+print(f"  PASS  cutting in while Google says nothing ends the turn at once ({took:.2f} s, not 2)")
+out, took = cut_in_after(0.3, Stream([text_part("I've added that to the document earlier, Boss.")]),
+                         Slow(2.0, Stream([text_part("OK")])))
+assert took < 0.8 and out == "I've added that to the document earlier, Boss.", (took, out)
+assert b.messages[-1]["text"] == out and not is_claim_check(b.messages[-2].get("content")), b.messages[-2:]
+print(f"  PASS  ...and during the quiet check: the answer already heard stays, the check goes ({took:.2f} s)")
 b.llm.hedge_after = hedge_was
 b.llm._bench.clear(); FAIL.clear()
 
@@ -1397,6 +1417,97 @@ print("  PASS  a step asked for in the same breath as the page is caught as well
 
 unstub()
 for _n in globals().get("_added34", []): reg._tools.pop(_n, None)
+
+print("\n=== 36. asked about work under way: the facts, not a guess (29 Dec) ===")
+from skills import claude_code as _cc35
+_real35 = _cc35.running_now
+def user_text35(calls):
+    c = [c for c in calls[0]["contents"] if c.role == "user"][-1]
+    return "".join(p.text or "" for p in c.parts)
+bb = Brain(cfg, reg, mem, confirm_fn=confirm)
+_cc35.running_now = lambda: ["the build 'tea page': running for 4 min 29 s; right now it's changing index.html"]
+_, calls, _ = ask("How much more time will it take?")
+got = user_text35(calls)
+assert "4 min 29 s" in got and "never give a time" in got, got
+_, calls, _ = ask("tell me a joke about cats")
+assert "4 min 29 s" not in user_text35(calls) and "4 min 29 s" not in "".join(
+    p.text or "" for c in calls[0]["contents"] for p in c.parts if getattr(p, "text", None)), "gone the next turn"
+_cc35.running_now = lambda: []
+_, calls, _ = ask("What's the status?")
+assert "background right now" not in user_text35(calls)
+def _boom35(): raise RuntimeError("x")
+_cc35.running_now = _boom35
+out, _, _ = ask("What's the status?")
+assert out == "There you are.", out
+_cc35.running_now = _real35
+print("  PASS  attached when asked about it, one turn only, nothing when nothing runs, and never breaks a turn")
+
+print("\n=== 37. a request as the monitor sees it (Phase 10) ===")
+from core import telemetry as _tm
+def seen37():
+    """The latest request's record, and what happened under it, in order."""
+    _tm.flush()
+    spans = [r for r in _tm.recent() if r["what"] == "span"]
+    root = [s for s in spans if s["kind"] == "request"][-1]
+    return root, [s for s in spans if s["parent"] == root["id"]]
+def line37(kids): return [(s["kind"], s["name"] if s["kind"] == "tool" else "", s["status"]) for s in kids]
+_tm.close(); bb = Brain(cfg, reg, mem, confirm_fn=confirm)
+stub("system_status", "battery 80"); stub("read_file", lambda path: f"text of {path}")
+ask("what's in a.txt", ("read_file", {"path": "a.txt"}))
+root, kids = seen37()
+assert root["status"] == "done" and root["ended"] and root["attributes"]["_said"] == "what's in a.txt", root
+assert line37(kids) == [("model", "", "done"), ("tool", "read_file", "done"), ("model", "", "done")], kids
+assert kids[1]["attributes"]["path"] == "a.txt" and kids[0]["name"] == cfg.models[0], kids
+assert all(k["trace"] == root["id"] and k["ended"] >= k["started"] for k in kids)
+print("  PASS  one request: each model call, with its name, and each tool")
+
+ask("read it, read it", ("read_file", {"path": "a.txt"}), ("read_file", {"path": "a.txt"}))
+_, kids = seen37()
+assert [s for s in line37(kids) if s[0] == "tool"] == [("tool", "read_file", "done"), ("tool", "read_file", "repeated")], kids
+ask("open a missing file", ("read_file", {"wrong": "a.txt"}))
+_, kids = seen37()
+assert ("tool", "read_file", "failed") in line37(kids), kids
+stub("delete_file", "Deleted."); bb = Brain(cfg, reg, mem, confirm_fn=lambda *a: False)
+ask("delete it", ("delete_file", {"path": "a.txt"}))
+root, kids = seen37()
+assert root["status"] == "declined" and kids[-1]["status"] == "declined" and not _ran, (root, kids)
+print("  PASS  a repeat, a failure and a no say so")
+
+bb = Brain(cfg, reg, mem, confirm_fn=confirm)
+SCRIPT[:] = [Stream([text_part("Well, ")], [text_part("it's this.")])]
+bb.think("explain it", on_text=lambda t: bb.cancel())
+root, kids = seen37()
+assert root["status"] == "stopped" and kids[0]["status"] == "stopped", (root, kids)
+SCRIPT[:] = [Stream([text_part("Fine, ")], [text_part("thanks.")])]
+bb.think("explain it once more", on_text=lambda t: None)
+root, kids = seen37()
+assert root["status"] == "done" and 0 <= kids[0]["attributes"]["first"] <= 5 and root["attributes"]["first"] >= 0, (root, kids)
+SCRIPT[:] = []
+_bench37 = dict(bb.llm._bench)
+FAIL.update({m: busy() for m in cfg.models})
+bb.think("and this")
+root, kids = seen37()
+events = [r["text"] for r in _tm.recent() if r["what"] == "event" and r["span"] == kids[0]["id"]]
+assert root["status"] == "failed" and kids[0]["status"] == "failed" and len(events) == len(cfg.models), (root, kids, events)
+FAIL.clear(); bb.llm._bench.clear(); bb.llm._bench.update(_bench37)
+print("  PASS  interrupted, answered, and every model busy, with what each one said")
+
+class _Broken37:
+    def put(self, _r): raise RuntimeError("telemetry is down")
+    def empty(self): return True
+_q37, _tm._queue = _tm._queue, _Broken37()
+out, _, _ = ask("what's in a.txt", ("read_file", {"path": "a.txt"}))
+_tm._queue = _q37
+assert out == "There you are." and [n for n, _k in _ran] == ["read_file"], out
+print("  PASS  telemetry failing never touches a turn")
+
+stub("remember", "Noted.")
+ask("remember my secret", ("remember", {"topic": "health", "fact": "my secret", "name": "x"}))
+_, kids = seen37()
+_tool = [s for s in kids if s["kind"] == "tool"][0]
+assert not set(_tool["attributes"]) & {"topic", "fact", "name"}, _tool
+print("  PASS  private arguments stay out")
+unstub(); _tm.close()
 
 print("\n=== 20. conversation persisted to disk ===")
 print("  turns logged:", len(mem.search_history("", 100)) if False else "ok")

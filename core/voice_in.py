@@ -38,6 +38,7 @@ SAMPLE_RATE = 16000
 BLOCK = 1024  # ~64 ms per block
 # JARVIS's voice keeps sounding (room echo, audio buffers) for a moment after
 # playback ends. Audio from then is never treated as the user speaking.
+HISTORY_SECONDS = 10.0  # audio kept in memory: the name is checked after it's been said
 ECHO_SECONDS = 0.25
 # Listening also takes up to this much audio from just before it started, so
 # a word said a fraction early (with the ENTER press, or the instant JARVIS
@@ -108,6 +109,7 @@ _PREPOSITIONS = {"of", "for", "to", "with", "without", "from", "into", "onto", "
                  "regarding", "if"}
 _QUESTION_WORDS = {"what", "what's", "which", "who", "who's", "whom", "where", "where's",
                    "when", "why", "how", "how's"}
+_OPENING = {"okay", "ok", "so", "and", "hey", "hi", "jarvis", "now", "please", "well", "then"}
 # "so" at the end hangs ("Okay so.") except after these ("I think so.").
 _SO_ENDS = {"think", "hope", "guess", "believe", "suppose", "expect", "say", "said",
             "told", "do", "did", "not", "imagine", "fear", "seems", "so", "why"}
@@ -158,7 +160,8 @@ def sounds_unfinished(text: str) -> bool:
     if end in _ALWAYS_HANGING:
         return True
     if end in _PREPOSITIONS:
-        return words[0] not in _QUESTION_WORDS
+        first = next((w for w in words if w not in _OPENING), "")      # "Jarvis, what's my battery at?"
+        return first not in _QUESTION_WORDS
     if end == "so":
         return len(words) < 2 or words[-2] not in _SO_ENDS
     return False
@@ -354,6 +357,8 @@ class SileroStream:
 
 # A voice this far under the user's (-14 dB) is somebody else, or the room.
 FAINT = 10 ** (-14 / 20)
+NOISY_ROOM = 0.005      # -46 dBFS: this laptop's quiet room is about -53, a voice about -30
+STANDS_OUT = 1.6        # +4 dB over the room: less than that and Whisper hears nothing in it either
 
 
 class Endpointer:
@@ -369,7 +374,11 @@ class Endpointer:
     - The ~0.3 s before the start is kept, so the first syllable isn't lost.
     - It ends after `silence_seconds` without speech (audio time, not wall
       clock), gives up if nobody speaks within `wait_seconds`, and stops
-      at `max_seconds` regardless. The caller may stop it sooner (listen()
+      at `max_seconds` of recording regardless (waiting isn't recording).
+    - `room()`: how loud the room is by itself. Where it's near the user's own
+      loudness (a car, a crowd), only what stands out from it is speech, or a
+      crowd would start a recording and never let it end. A quiet room
+      changes nothing. The caller may stop it sooner (listen()
       does at a pause once the words so far sound finished).
     - `quiet` (seconds since the last speech) and `last_speech` (which block
       that was) let the caller start transcribing at a pause, and tell
@@ -378,7 +387,7 @@ class Endpointer:
     def __init__(self, is_speech, block_seconds: float, silence_seconds: float,
                  wait_seconds: float, max_seconds: float,
                  start_blocks: int = 2, preroll_blocks: int = 5,
-                 start_level: float = 0.5, keep_level: float | None = None):
+                 start_level: float = 0.5, keep_level: float | None = None, room=None):
         self.is_speech = is_speech
         self.block_seconds = block_seconds
         self.silence_seconds = silence_seconds
@@ -402,6 +411,9 @@ class Endpointer:
         self._since_loud = 0.0
         self._loudest = 0.0          # RMS of the user's voice, the median of 3 blocks at its loudest
         self._levels = deque(maxlen=3)
+        self._room_level = room      # callable, or None
+        self.room = 0.0
+        self.length = 0.0            # seconds since speech started
 
     @property
     def quiet(self) -> float:
@@ -423,13 +435,27 @@ class Endpointer:
             self._loudest = max(self._loudest, sorted(self._levels)[1])
         return level >= self._loudest * FAINT
 
+    def _stands_out(self, block: np.ndarray) -> bool:
+        """Louder than the room? Always, in a quiet one."""
+        if self._room_level is None:
+            return True
+        loud = float(np.sqrt(np.mean(np.square(block)))) if len(block) else 0.0
+        if not self.started:
+            self.room = float(self._room_level() or 0.0)
+            return self.room < NOISY_ROOM or loud >= self.room * STANDS_OUT
+        if self.room < NOISY_ROOM or self.room <= self._loudest * FAINT:
+            return True
+        # Nearer the user's voice than the room, in dB: a crowd has its own peaks.
+        return loud >= self.room * (max(self._loudest, self.room) / self.room) ** 0.55
+
     def feed(self, block: np.ndarray) -> bool:
         """Take one block; True means stop recording now."""
         level = self.keep_level if self.started and self.confirmed else self.start_level
         score = float(self.is_speech(block))
-        speech = score >= level
+        speech = score >= level and self._stands_out(block)
         self.best, self.hits = max(self.best, score), self.hits + speech
         self.elapsed += self.block_seconds
+        self.length += self.block_seconds if self.started else 0.0
         if not self.confirmed:
             # primed by an interruption: real speech must follow soon
             self._recent.append(speech)
@@ -463,7 +489,7 @@ class Endpointer:
             # after "Okay, wait." it kept a recording going for 20 s (28 Dec).
             if max(self._quiet, self._since_loud) >= self.silence_seconds:
                 return True
-        return self.elapsed >= self.max_seconds
+        return self.length >= self.max_seconds
 
     def prime(self, audio: np.ndarray, block: int, confirm_seconds: float | None = None) -> None:
         """Start already recording, with `audio` as speech up to its end: an
@@ -480,7 +506,8 @@ class Endpointer:
                 self._is_loud(chunk)
             self.last_speech = self.last_loud = len(self.chunks) - 1
             self._quiet = self._since_loud = 0.0
-            self.elapsed += len(audio) / block * self.block_seconds
+            self.length = len(audio) / block * self.block_seconds
+            self.elapsed += self.length
             if confirm_seconds is not None:
                 self.confirmed = False
                 self._confirm_left = confirm_seconds
@@ -500,7 +527,7 @@ class Mic:
     was lost ("What's your functionality?" reached Whisper as
     "Functionality"). Kept open, listening starts at once and can include
     the moment just before it (PREROLL_SECONDS). The audio only passes
-    through a two-second ring buffer in memory: nothing is stored or sent
+    through a ten-second ring buffer in memory: nothing is stored or sent
     anywhere, and only what's said after ENTER or the wake word is
     transcribed, locally. Windows shows the microphone as in use while voice
     mode runs.
@@ -511,8 +538,9 @@ class Mic:
     def __init__(self, speaker=None, block: int = BLOCK, stream_factory=None):
         self.speaker = speaker
         self.block = block
-        self._history: deque = deque(maxlen=int(2.0 * SAMPLE_RATE / block) + 1)
+        self._history: deque = deque(maxlen=int(HISTORY_SECONDS * SAMPLE_RATE / block) + 1)
         self._readers: list[queue.Queue] = []
+        self._loudness: deque = deque(maxlen=int(30 * SAMPLE_RATE / block))   # of every block but JARVIS's own
         self._lock = threading.Lock()
         self._start_lock = threading.Lock()
         self._stream = None
@@ -539,6 +567,20 @@ class Mic:
                 self._stream.start()
             self.last_block_at = time.perf_counter()   # grace for the first block
 
+    def restart(self) -> None:
+        """Windows' default microphone changed (a headset, core/devices.py):
+        open the new one. Whoever is listening carries on hearing it."""
+        with self._start_lock:
+            self._close_stream()
+            if self._factory is None:
+                import sounddevice as sd
+
+                sd._terminate()             # PortAudio only looks for devices when it starts
+                sd._initialize()
+            with self._lock:
+                self._loudness.clear()      # another microphone, another room noise
+        self.start()
+
     def _callback(self, indata, frames, time_info, status) -> None:
         now = time.perf_counter()
         block = np.array(indata[:, 0] if np.ndim(indata) > 1 else indata,
@@ -549,6 +591,8 @@ class Mic:
         with self._lock:
             self.last_block_at = now
             self._history.append(item)
+            if not item[2]:
+                self._loudness.append(float(np.sqrt(np.mean(np.square(block)))) if block.size else 0.0)
             for q in self._readers:
                 q.put(item)
 
@@ -609,6 +653,14 @@ class Mic:
         audio = np.concatenate(recent)
         return float(np.sqrt(np.mean(audio ** 2)))
 
+    def room(self) -> float:
+        """How loud the room is by itself: the quietest fifth of the last half
+        minute, JARVIS's voice left out. That's the gaps between the user's
+        own words, not the words."""
+        with self._lock:
+            levels = list(self._loudness)
+        return float(np.percentile(levels, 20)) if len(levels) >= 30 else 0.0
+
     def _close_stream(self) -> None:
         stream, self._stream = self._stream, None
         if stream is not None:
@@ -651,11 +703,79 @@ class _Guess:
         return None if self._thread.is_alive() else self._text
 
 
+def left_at(voices):
+    return None if voices is None else voices.left_at
+
+
+class NameGate:
+    """Is this the start of something said to JARVIS? Three looks, cheapest
+    first (29 Dec: the small wake model alone heard a bare "Jarvis" 3 times in
+    10 and took "Hey Travis" for it 4 in 9; Whisper, asked for the name, heard
+    29 of 30 and wasn't fooled once in 27):
+
+    - the small wake model (openWakeWord, ~3% of a core) scores every block;
+    - the voiceprint: talk clearly in someone else's voice isn't checked further,
+      unless the small model half hears "Hey Jarvis";
+    - Whisper writes the first words, and `called` looks for the name.
+
+    After four misses in a row (a television, a meeting) only the owner's voice
+    and what the small model half hears are checked, until the name is said or
+    it's been quiet."""
+
+    theirs = False          # the last one checked was somebody else
+    yours = False           # the owner has just started talking over somebody else
+
+    FIRST_WORDS = 2.2       # seconds of speech, if there's no pause sooner
+    HALF_HEARD, HEARD = 0.06, 0.5
+    TIRED, REST_SECONDS = 4, 60.0
+
+    def __init__(self, called, scores, voice_id):
+        self.called, self.scores, self.voice_id = called, scores, voice_id
+        self.best, self.misses, self.missed_at = 0.0, 0, -1e9
+
+    def begin(self) -> None:
+        self.best = 0.0
+
+    def hear(self, block: np.ndarray) -> None:
+        self.best = max(self.best, self.scores(block))
+
+    def missed(self) -> None:
+        self.misses, self.missed_at = self.misses + 1, time.monotonic()
+
+    def allow(self, audio: np.ndarray) -> bool:
+        if self.best >= self.HEARD:
+            return True
+        if time.monotonic() - self.missed_at > self.REST_SECONDS:
+            self.misses = 0
+        if self.best >= self.HALF_HEARD or self.yours:
+            return True
+        tired = self.misses >= self.TIRED
+        if self.voice_id is not None:
+            try:
+                who = self.voice_id.check(audio).who
+                self.theirs = who == "not_you"
+                return who == "you" or (who != "not_you" and not tired)
+            except Exception:
+                pass                # a doubt is worth a look
+        return not tired
+
+    def accept(self, text: str) -> bool:
+        if self.called(text) is None:
+            self.missed()
+            return False
+        self.misses = 0
+        return True
+
+
 class Ears:
+    on_transcribing, _whispers = None, 0    # for one made without __init__ (tests)
+    _sure: list = []                        # the last transcriptions, and whether Whisper was sure
+    min_confidence = -0.9
+
     def __init__(self, cfg, speaker=None, mic: Mic | None = None):
         self.cfg = cfg
         self.speaker = speaker  # so we can ignore our own voice
-        self.mode = cfg.get("wake_word.mode", "openwakeword")
+        self.mode = cfg.get("wake_word.mode", "name")
         self.keyword = cfg.get("wake_word.keyword", "hey_jarvis")
         self.sensitivity = float(cfg.get("wake_word.sensitivity", 0.6))
         self.silence_seconds = float(cfg.get("voice.silence_seconds", 1.0))
@@ -683,6 +803,9 @@ class Ears:
         # start gives them seconds of lead, the pause covers a long sentence.
         self.on_speech = None
         self.on_pause = None
+        # Called with True when Whisper starts, False when it's done: the
+        # monitor's window holds still meanwhile (skills/monitor.py's quiet).
+        self.on_transcribing = None
         # The last listen(): speech_end (when the last word arrived),
         # heard (when its text was ready), both time.perf_counter(); and
         # whether the speculative guess was used.
@@ -831,6 +954,24 @@ class Ears:
 
         threading.Thread(target=run, daemon=True, name="word-check").start()
 
+    @contextmanager
+    def _transcribing(self):
+        self._whispers += 1
+        self._tell_transcribing(True)
+        try:
+            yield
+        finally:
+            self._whispers -= 1
+            if self._whispers <= 0:     # a word check can overlap a request
+                self._tell_transcribing(False)
+
+    def _tell_transcribing(self, on: bool) -> None:
+        try:
+            if self.on_transcribing is not None:
+                self.on_transcribing(on)
+        except Exception as e:          # never at the cost of the words
+            print(f"[ears] {e}")
+
     def transcribe_word(self, audio: np.ndarray) -> tuple[str, bool]:
         """A word check: (text, sure). No speech filter (Silero drops short
         words), no prompt or vocabulary (with a prompt of stop words, Whisper
@@ -840,16 +981,17 @@ class Ears:
         recording the user's commands scored no-speech 0.14-0.28, average
         log-probability -0.6 to -1.1; noises 0.34-0.56 and -1.15 to -1.6."""
         model = self.load_whisper()
-        segments, _info = model.transcribe(
-            np.asarray(audio, dtype="float32"),
-            language=self.language,
-            beam_size=self.beam_size,
-            temperature=0.0,
-            vad_filter=False,
-            without_timestamps=True,
-            condition_on_previous_text=False,
-        )
-        segments = list(segments)
+        with self._transcribing():
+            segments, _info = model.transcribe(
+                np.asarray(audio, dtype="float32"),
+                language=self.language,
+                beam_size=self.beam_size,
+                temperature=0.0,
+                vad_filter=False,
+                without_timestamps=True,
+                condition_on_previous_text=False,
+            )
+            segments = list(segments)
         text = collapse_repeats(" ".join(s.text.strip() for s in segments).strip())
         sure = bool(segments) and all(s.no_speech_prob <= 0.45 and s.avg_logprob >= -1.2
                                       for s in segments)
@@ -936,43 +1078,120 @@ class Ears:
     # Wake word
     # ------------------------------------------------------------------
     def wait_for_wake(self) -> bool:
-        """Block until the wake word is heard. Returns False on Ctrl-C."""
-        if self.mode == "push":
-            try:
-                input("\n  [press ENTER to talk to Jarvis, Ctrl-C to quit] ")
-                return True
-            except (EOFError, KeyboardInterrupt):
-                return False
-
-        if self.mode == "always":
+        """Push mode: block until ENTER. False on Ctrl-C."""
+        if self.mode != "push":
             return True
-
-        model = self._load_wake_model()
-        self.mic.start()
-        chunk = 1280  # openWakeWord: 16kHz mono int16, 80ms chunks
-        pending = np.zeros(0, dtype=np.int16)
         try:
-            with self.mic.listening() as blocks:
-                while True:
-                    try:
-                        _at, block, echo = blocks.get(timeout=0.5)
-                    except queue.Empty:
-                        continue
-                    if echo:      # don't wake on our own voice from the speakers
-                        pending = pending[:0]
-                        continue
-                    pcm = (np.clip(block, -1.0, 1.0) * 32767).astype(np.int16)
-                    pending = np.concatenate([pending, pcm])
-                    while len(pending) >= chunk:
-                        piece, pending = pending[:chunk], pending[chunk:]
-                        scores = model.predict(piece)
-                        if max(scores.values(), default=0.0) >= self.sensitivity:
-                            reset = getattr(model, "reset", None)
-                            if callable(reset):
-                                reset()       # or the same score wakes it again
-                            return True
-        except KeyboardInterrupt:
+            input("\n  [press ENTER to talk to Jarvis, Ctrl-C to quit] ")
+            return True
+        except (EOFError, KeyboardInterrupt):
             return False
+
+    def called(self, text: str) -> str | None:
+        """What was said to JARVIS after its name; None if it wasn't called."""
+        from core.attention import called
+        return called(text, self.cfg.assistant_name, self.spellings)
+
+    def _from_name(self, text: str, gate, voices) -> str:
+        """`text` from the name on, if somebody else's last words came before it:
+        only when their voice and the owner's are both in the recording, or the
+        small model clearly heard "Hey Jarvis"."""
+        from core.attention import called_inside
+        if self.called(text) is None and (gate.best >= gate.HEARD or (voices is not None and voices.mixed)):
+            return called_inside(text, self.cfg.assistant_name, self.spellings) or text
+        return text
+
+    spellings: set = set()          # how Whisper writes the name when this user says it
+
+    def wake_scores(self, block: np.ndarray) -> float:
+        """The small wake model's score for "Hey Jarvis" so far (0 without it)."""
+        if self._oww_failed:
+            return 0.0
+        try:
+            model = self._load_wake_model()
+            pcm = (np.clip(np.ravel(block), -1.0, 1.0) * 32767).astype(np.int16)
+            self._oww_pending = np.concatenate([self._oww_pending, pcm])
+            best = 0.0
+            while len(self._oww_pending) >= 1280:       # 80 ms at a time
+                piece, self._oww_pending = self._oww_pending[:1280], self._oww_pending[1280:]
+                best = max(best, max(model.predict(piece).values(), default=0.0))
+            return float(best)
+        except Exception as e:
+            print(f"[ears] the small wake model isn't available ({e}); the name still works.")
+            self._oww_failed = True
+            return 0.0
+
+    _oww_failed, _oww_pending = False, np.zeros(0, dtype=np.int16)
+    _gate = None
+
+    def wait_for_name(self, give_up=None) -> str | None:
+        """Standing by: wait until JARVIS is called. Returns what was said after
+        the name in the same breath ('' for the name alone, or when `give_up()`
+        says so: a key, something to announce); None on Ctrl-C.
+
+        Nothing leaves this computer, and what wasn't for JARVIS isn't kept."""
+        if self.mode == "push":
+            return "" if self.wait_for_wake() else None
+        if self.mode == "always":
+            return ""
+        if self._gate is None:
+            self._gate = NameGate(self.called, lambda block: self.wake_scores(block), None)
+        self._gate.voice_id = self.voice_id
+        try:
+            since = None
+            while not self._closing.is_set():
+                text = self.listen(wait=600, give_up=give_up, gate=self._gate, since=since)
+                since = None
+                if text is None:
+                    since = self._let_them_finish(give_up)
+                    if since is False:
+                        return ""
+                elif text:
+                    return self.called(text) or ""
+                elif self.last_timing.get("gave_up"):
+                    return ""
+            return None
+        except KeyboardInterrupt:
+            return None
+
+    def _let_them_finish(self, give_up=None, pause: float = 0.4, longest: float = 30.0):
+        """What's being said isn't for JARVIS: wait for a pause in it, so it's
+        checked once, not all the way through. If the small model hears "Hey
+        Jarvis" in the middle, or the owner starts talking over them (their
+        voiceprint, on the last second: 0.4 to 0.8 then, under 0.3 before, 29
+        Dec), returns when to listen from; False when `give_up()` said so,
+        else None."""
+        voice = self.voice_id.follower() if hasattr(self.voice_id, "follower") else None
+        last, since_look, others = np.zeros(0, np.float32), 0.0, self._gate.theirs
+        self._gate.yours = self._gate.theirs = False
+        test, (_start, keep) = self.speech_test(), self.speech_levels()
+        room, quiet, gone = self.mic.room(), 0.0, 0.0
+        with self.mic.listening() as blocks:
+            while quiet < pause and gone < longest and not self._closing.is_set():
+                if give_up is not None and give_up():
+                    return False
+                try:
+                    at, block, echo = blocks.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                gone += self.mic.block / SAMPLE_RATE
+                loud = float(np.sqrt(np.mean(np.square(block))))
+                talking = (not echo and float(test(block)) >= keep
+                           and (room < NOISY_ROOM or loud >= room * STANDS_OUT))
+                quiet = 0.0 if talking else quiet + self.mic.block / SAMPLE_RATE
+                if not echo and self.wake_scores(block) >= NameGate.HEARD:
+                    return at - 1.6         # "Hey Jarvis" takes about a second
+                if voice is not None and not echo:
+                    last = np.concatenate([last, np.ravel(block)])[-SAMPLE_RATE:]
+                    since_look += self.mic.block / SAMPLE_RATE
+                    if talking and since_look >= 0.3 and len(last) == SAMPLE_RATE:
+                        since_look, score = 0.0, voice.score(last)
+                        if score is not None and score < 0.3:
+                            others = True
+                        elif score is not None and score >= voice.accept and others:
+                            self._gate.yours = True
+                            return at - 1.3
+        return None
 
     # ------------------------------------------------------------------
     # Recording + transcription
@@ -988,31 +1207,50 @@ class Ears:
         word errors from 14% down to small's 9%. No timestamps: not needed,
         and fewer tokens to decode."""
         model = self.load_whisper()
-        segments, _info = model.transcribe(
-            audio,
-            language=self.language,
-            beam_size=self.beam_size,
-            vad_filter=True,
-            without_timestamps=True,
-            # Once. By default unclear speech is decoded up to five more times
-            # at random temperatures: 2.5 s for 0.8, and the same words (28 Dec).
-            temperature=0.0,
-            condition_on_previous_text=False,
-            initial_prompt=self.hint or None,
-            hotwords=self.hotwords or None,
-        )
+        with self._transcribing():
+            segments, _info = model.transcribe(
+                audio,
+                language=self.language,
+                beam_size=self.beam_size,
+                vad_filter=True,
+                without_timestamps=True,
+                # Once. By default unclear speech is decoded up to five more times
+                # at random temperatures: 2.5 s for 0.8, and the same words (28 Dec).
+                temperature=0.0,
+                condition_on_previous_text=False,
+                initial_prompt=self.hint or None,
+                hotwords=self.hotwords or None,
+            )
+            segments = list(segments)
         text = collapse_repeats(" ".join(s.text.strip() for s in segments).strip())
+        if segments:
+            self._note_sure(text, float(np.mean([s.avg_logprob for s in segments])))
         if echoes_prompt(text, f"{self.hotwords}. {self.hint}"):
             return ""
         return text
 
+    def _note_sure(self, text: str, logprob: float) -> None:
+        """Whisper's confidence in a transcription. On noisy test speech (29 Dec)
+        nearly everything under -0.9 was words nobody had said (a car or a crowd
+        as loud as the speaker), and most above -0.88 was right."""
+        self._sure = ([*self._sure, (text, logprob >= self.min_confidence)])[-6:]
+
+    def _was_sure(self, text: str) -> bool:
+        return next((sure for t, sure in reversed(self._sure) if t == text), True)
+
     def listen(self, lead_in: np.ndarray | None = None, since: float | None = None,
-               give_up=None) -> str:
+               give_up=None, wait: float | None = None, gate: "NameGate | None" = None) -> str | None:
         """Record one utterance and return the text ('' if nothing was said).
 
         `give_up()`, checked while nobody has started talking, ends listening
         at once with '' (a yes/no question: the echo guard's word check
-        caught a short "Yes." that Silero never called speech).
+        caught a short "Yes." that Silero never called speech), or because
+        JARVIS has something to say (last_timing["gave_up"]).
+
+        `wait`: how long nobody may speak (default voice.wait_for_speech_seconds;
+        an open conversation waits minutes). With `gate`, only a request that
+        starts with the name is recorded: its first words are checked as soon as
+        there are some, and None comes back when they weren't for JARVIS.
 
         With `lead_in` (the user cut in: EchoGuard.capture()'s audio from
         just before they started) the recording is already under way: it
@@ -1047,8 +1285,9 @@ class Ears:
         cut_in = lead_in is not None and len(lead_in) > 0
         limit = min(self.max_cut_in, self.max_listen) if cut_in else self.max_listen
         ep = Endpointer(test, self.mic.block / SAMPLE_RATE, patient,
-                        self.wait_for_speech, limit,
-                        start_level=start_level, keep_level=keep_level)
+                        self.wait_for_speech if wait is None else wait, limit,
+                        start_level=start_level, keep_level=keep_level,
+                        room=getattr(self.mic, "room", None))
         guess: _Guess | None = None
         speech_end = None
         stop_words = None  # "Okay, wait.", heard before a faint voice that went on
@@ -1058,12 +1297,22 @@ class Ears:
             speech_end = time.perf_counter()
             self._notify(self.on_speech)
         # Wall-clock backstop in case the device stops delivering audio.
-        deadline = time.perf_counter() + limit + 3
-        source = self.mic.listening(since=since) if cut_in else self.mic.listening(PREROLL_SECONDS)
+        patience = self.wait_for_speech if wait is None else wait
+        deadline = time.perf_counter() + patience + limit + 3
+        gave_up, passed, called = False, gate is None, None
+        # Somebody else in the room: whose voice this is, checked as it goes on.
+        # Not after a cut-in: JARVIS's own voice may be in the first of it.
+        voices = (getattr(self.voice_id, "follower", lambda: None)()
+                  if not cut_in and self.cfg.get("speaker.only_owner", True) else None)
+        look, theirs, left = None, None, None
+        if gate is not None:
+            gate.begin()
+        source = self.mic.listening(PREROLL_SECONDS) if since is None else self.mic.listening(since=since)
         echo_blocks = 0
         with source as blocks:
             while time.perf_counter() < deadline:
                 if give_up is not None and not ep.started and give_up():
+                    gave_up = True
                     break
                 try:
                     at, block, echo = blocks.get(timeout=0.5)
@@ -1076,10 +1325,46 @@ class Ears:
                 stop = ep.feed(block)
                 if ep.last_speech != before:
                     speech_end, held = at, False      # you went on: a new pause to judge
-                if ep.started and not was_started:
+                if gate is not None and not passed:
+                    gate.hear(block)
+                if ep.started and not was_started and passed:
                     self._notify(self.on_speech)
+                if voices is not None and ep.started:
+                    look = self._follow(voices, look, ep)
+                if ep.started and not passed:
+                    # The first words: at the first pause, or after a while.
+                    # Yours only, when you started over somebody else.
+                    began, gone = voices.mine() if voices is not None else (0.0, None)
+                    if guess is None and (ep.quiet >= self.speculate_after or left_at(voices) is not None
+                                          or (len(ep.chunks) * ep.block_seconds - began >= 1.6 if began
+                                              else ep.length >= gate.FIRST_WORDS)):
+                        first = ep.audio()[int(max(0.0, began - 0.1) * SAMPLE_RATE):
+                                           None if gone is None else int((gone + 0.1) * SAMPLE_RATE)]
+                        if not gate.allow(first):
+                            return None
+                        guess = _Guess(ep.last_speech, self.transcribe, first)
+                    if guess is not None and (not guess.running or stop):
+                        first_words = self._from_name(guess.result() or "", gate, voices)
+                        if not gate.accept(first_words):
+                            return None
+                        passed, called = True, first_words
+                        if left_at(voices) is not None:
+                            left, theirs = left_at(voices), guess      # that was all of it
+                        self._notify(self.on_speech)
+                    elif not stop:
+                        continue
+                if voices is not None and ep.started:
+                    if voices.left_at != left:              # you've stopped, and they go on; or you're back
+                        left, theirs = voices.left_at, None
+                    if left is not None and theirs is None:
+                        theirs = _Guess(-1, self.transcribe, self._yours(ep.audio(), voices))
+                    if theirs is not None and not theirs.running:
+                        words = theirs.result(0) or ""
+                        if (len(ep.chunks) * ep.block_seconds - left >= self.unfinished_silence
+                                or not sounds_unfinished(words)):
+                            break
                 if stop:
-                    if ep.started and max(ep.quiet, ep.since_loud) < ep.silence_seconds:
+                    if ep.length >= limit and max(ep.quiet, ep.since_loud) < ep.silence_seconds:
                         print(f"[ears] stopped at the {limit:.0f}-second limit for one request "
                               f"(voice.max_{'cut_in' if cut_in else 'listen'}_seconds)")
                     break
@@ -1112,25 +1397,53 @@ class Ears:
 
         ended = time.perf_counter()
         audio = ep.audio()
+        if voices is not None and audio is not None and (voices.began_at or left is not None):
+            audio = self._yours(audio, voices)
+            if left is None:
+                guess = None                    # it was made with their words in it
         if audio is not None and len(audio) >= SAMPLE_RATE * 0.3:
             self.last_audio, self.last_cut_in = audio, cut_in     # for take_voice()
         if audio is None or len(audio) < SAMPLE_RATE * 0.3:
             # What it did hear, for data/confirmations.log when an answer is lost.
             self.last_timing = {"confirmed": ep.confirmed, "best": round(ep.best, 2),
                                 "speech_blocks": ep.hits, "echo_blocks": echo_blocks,
-                                "started": ep.started}
+                                "started": ep.started, "gave_up": gave_up}
             return ""
-        text = stop_words
+        text = stop_words if theirs is None else theirs.result()
         if text is None and guess is not None and guess.key == ep.last_speech:
             text = guess.result()
         guessed = text is not None
         if text is None:
             text = self.transcribe(audio)
+        text = text or called or ""     # the name was heard: that much is certain
+        if gate is not None:
+            text = self._from_name(text, gate, voices)
         self.last_timing = {"speech_end": speech_end, "heard": time.perf_counter(),
                             "guessed": guessed, "held": held,
                             "transcribing": time.perf_counter() - ended,
-                            "seconds": len(audio) / SAMPLE_RATE, "confirmed": ep.confirmed}
+                            "seconds": len(audio) / SAMPLE_RATE, "confirmed": ep.confirmed,
+                            "sure": self._was_sure(text), "gave_up": False}
         return text
+
+    def _follow(self, voices, look, ep):
+        """The latest piece of the recording to `voices`, one at a time, on a
+        thread: a check takes ~25 ms and the loop never waits for it."""
+        if look is not None and look.is_alive():
+            return look
+        have, block = len(ep.chunks) * ep.block_seconds, ep.block_seconds
+        if have < voices.WINDOW + 0.2 or have - voices.WINDOW < voices.looked + voices.STEP - 0.01:
+            return look
+        n = int(round(voices.WINDOW / block))
+        piece = np.concatenate(ep.chunks[-n:]).ravel()
+        look = threading.Thread(target=voices.look, args=(piece, have - voices.WINDOW), daemon=True, name="whose-voice")
+        look.start()
+        return look
+
+    @staticmethod
+    def _yours(audio: np.ndarray, voices) -> np.ndarray:
+        """The recording without what somebody else said before and after you."""
+        end = None if voices.left_at is None else int((voices.left_at + 0.1) * SAMPLE_RATE)
+        return audio[int(voices.began_at * SAMPLE_RATE):end]
 
     def take_voice(self, judge: bool = True) -> dict | None:
         """Who said what the last listen() heard: {"verdict": a Future of

@@ -274,6 +274,11 @@ class Memory:
         )
         self.conn.commit()
 
+    def unlog(self, since: float) -> None:
+        """Take back what was logged from `since` on: it wasn't said to JARVIS."""
+        self.conn.execute("DELETE FROM conversations WHERE ts >= ?", (since,))
+        self.conn.commit()
+
     def last_user_turn(self) -> float | None:
         """When the user last said something (epoch seconds), or None."""
         row = self.conn.execute(

@@ -20,7 +20,7 @@ from google.genai import types
 from core import gemini, greeting, language
 from core import openai_chat
 from core.router import SIMPLE_TOOLS, is_simple, limited_tools
-from core import outside
+from core import outside, telemetry
 from core.toolbox import GROUPS, READ_ONLY_TOOLS, Toolbox
 from core.cache import INVALIDATES, age_words, args_key, looks_failed
 from core.config import known_folders
@@ -33,6 +33,12 @@ from skills.registry import SpokenAnswer
 DECLINED = ("NOT DONE: the user declined, so this did not run and nothing it "
             "would have made exists.")
 SKIPPED = "NOT RUN: skipped, because the user declined another step of this request."
+
+
+# Asked about work under way? Loose: it's only looked at while something runs.
+_ABOUT_WORK = re.compile(r"\b(?:status|progress|happening|doing|build\w*|built|finish\w*|done|ready|complet\w*|"
+                         r"how (?:much|long|far|soon|is|are)|more time|still|monitor|stream\w*|iterat\w*|"
+                         r"chang\w*|working|update\w*|going|yet|left)\b", re.I)
 
 
 def _ignore(_text: str) -> None:
@@ -250,6 +256,8 @@ class Brain:
         # land between a function call and its response, which Gemini rejects.
         self._notes: list[str] = []
         self._notes_lock = threading.Lock()
+        self._span = None                  # this request on the monitor (core/telemetry.py)
+        self._outcome = "done"
         self._cancel = threading.Event()   # set by cancel() when the user cuts in
         self._emit = _ignore               # the current turn's on_text, if any
         self.timing: dict = {}
@@ -420,16 +428,21 @@ class Brain:
             start = later[0]
         if not self.second.ready(model, tokens=size, keep=keep):
             return None
+        span, status = telemetry.start(model, "model", parent=self._span), "failed"
         try:
             answer = self.second.generate(
                 model, system, messages, tools,
                 timeout=float(cfg.get(f"assistant.second.{mode}_timeout_seconds",
                                       4 if mode == "simple" else 15)),
                 options=cfg.get("assistant.second.options") or {})
+            status = "done"
         except openai_chat.Busy as e:
+            span.event(str(e)[:120], level="warn")
             if self.verbose:
                 print(f"   [model] {model}: {e}")
             return None
+        finally:
+            span.end(status)
         names = [n for n, _a in answer.calls]
         if "ask_google" in names:
             return None
@@ -644,7 +657,17 @@ class Brain:
 
     def _run_tool(self, name: str, args: dict) -> str:
         """Run one step; text from outside JARVIS comes back marked."""
-        out = self._run_unmarked(name, args)
+        span, status = telemetry.start(name, "tool", parent=self._span,
+                                       about=telemetry.arguments(name, args)), "failed"
+        try:
+            with telemetry.within(span):
+                out = self._run_unmarked(name, args)
+            if out == DECLINED:
+                status = "declined"
+            elif isinstance(out, SpokenAnswer) or not (out.startswith("ERROR") or looks_failed(out)):
+                status = "done"
+        finally:
+            span.end(status)
         return out if isinstance(out, SpokenAnswer) else outside.label(name, out)
 
     def _run_unmarked(self, name: str, args: dict) -> str:
@@ -748,6 +771,8 @@ class Brain:
         t0 = time.perf_counter()
         self.timing = {"first_text": None, "total": None, "tools": [], "cached_tokens": None}
         self._cancel.clear()
+        self._outcome = "failed"            # until it gets to its end
+        self._span = telemetry.start("request", "request", _said=user_text[:300])
         if self.cache is not None:
             self.cache.start_turn()
         self.set_language_from(user_text)
@@ -763,6 +788,10 @@ class Brain:
             return reply
         finally:
             self.timing["total"] = time.perf_counter() - t0
+            first = self.timing["first_text"]
+            self._span.end("stopped" if self._cancel.is_set() else self._outcome,
+                           **({} if first is None else {"first": round(first, 3)}))
+            self._span = None
             if self.cache is not None:
                 self.timing["cache"] = self.cache.turn
             self._emit = _ignore
@@ -841,7 +870,8 @@ class Brain:
             own.add("briefing")
         recent = [m["groups"] for m in self.messages if "groups" in m][-2:]
         self._groups = own.union(*recent)
-        mode = "simple" if self._wants_simple(user_text, notes) else "google"
+        under_way = self._under_way(user_text)      # the second service can't have it
+        mode = "simple" if not under_way and self._wants_simple(user_text, notes) else "google"
         self.messages.append({"role": "user", "content": content, "groups": sorted(own),
                               "mode": mode,
                               "said": user_text, "notes": list(notes)})
@@ -853,12 +883,13 @@ class Brain:
         if looked_up in outside.SOURCES and outside.orders_in(extras[0]):
             self.messages[-1]["orders"] = looked_up
         # Kept out of the content, like memories: never for the second service.
-        memories = briefing + self._memories_for(user_text)
+        memories = briefing + under_way + self._memories_for(user_text)
         if briefing and outside.orders_in(briefing):
             self.messages[-1]["orders"] = "morning_briefing"
         if memories:
             self.messages[-1]["memories"] = memories
         shorten_old_results(self.messages)
+        self._turn_began = time.time()
         self.memory.log_turn("user", user_text)
         self._trim()
 
@@ -881,8 +912,9 @@ class Brain:
                 if got is None:
                     mode = "google"
                     try:
-                        # The check's reply isn't streamed: "OK" must never be spoken.
-                        got = self._call_model(config, streaming and not quiet, emit)
+                        # Nothing of the check's reply is said as it comes: "OK" must never
+                        # be spoken. Streamed all the same, so cutting in ends it at once.
+                        got = self._call_model(config, streaming, (lambda _text: None) if quiet else emit)
                         self._google_answered()
                     except gemini.AllModelsBusy as e:
                         got = self._ask_second("limited", user_text) if self._limited_ok() else None
@@ -906,6 +938,9 @@ class Brain:
                     f"My connection to the model failed: {gemini.short_error(e)}")
             if _hop == 0:
                 self.timing["cached_tokens"] = getattr(self, "_cached_tokens", None)
+            if cut and quiet:           # the answer was already heard: only the check goes
+                self.messages.pop()
+                break
             if cut:
                 return self._interrupted(text, used)
             if _hop == 0:
@@ -950,7 +985,7 @@ class Brain:
 
             if not call_parts:
                 used_tools = list(dict.fromkeys(n for n, _s in self.timing["tools"]))
-                if (not checked and final_text
+                if (not checked and final_text and not self._cancel.is_set()
                         and all(n in READ_ONLY_TOOLS for n in used_tools)
                         and _CLAIMS.search(final_text.replace("’", "'"))):
                     checked = quiet = True
@@ -968,6 +1003,8 @@ class Brain:
                 name, args = p.function_call.name, p.function_call.args or {}
                 already = None if declined else self._already(name, args)
                 if already:
+                    telemetry.start(name, "tool", parent=self._span,
+                                    about=telemetry.arguments(name, args)).end("repeated")
                     out = already
                 elif declined:
                     # Every call still needs a response, or the next
@@ -1007,10 +1044,12 @@ class Brain:
                 # A "no" ends the request, and JARVIS says what didn't happen
                 # itself. Left to the model, a declined delete was announced
                 # as "deleted as you requested" and the file was still there.
+                self._outcome = "declined"
                 return self._end_turn(getattr(self, "_declined_words", None) or
                                       f"Understood, {self.cfg.address()}. I won't "
                                       f"{describe_action(*declined)}.")
             if len(call_parts) == 1 and isinstance(out, SpokenAnswer):
+                self._outcome = "done"
                 return self._spoken_answer(out, emit)
         else:
             # Twelve hops and the model still wanted tools. Close the turn
@@ -1040,7 +1079,27 @@ class Brain:
                 except Exception:
                     pass
         self.memory.log_turn("assistant", final_text)
+        self._outcome = "done"
         return final_text
+
+    def _under_way(self, user_text: str) -> str:
+        """What runs in the background, from its own records, when the request
+        asks about it. Without it the model made the answer up ("compiling",
+        "queued", "five minutes or so": 29 Dec)."""
+        if not _ABOUT_WORK.search(user_text):
+            return ""
+        try:
+            from core import background
+            from skills import claude_code
+            work = claude_code.running_now() + background.running_now()
+        except Exception as e:                  # never at the cost of a turn
+            print(f"   [builds] {e}")
+            return ""
+        if not work:
+            return ""
+        return ("[Running in the background right now, from its own records: " + " ".join(work) +
+                " If they ask how it's going, say only what this says. How long is left isn't known: "
+                "never give a time or a share of the work as if it were.]\n\n")
 
     def _memories_for(self, user_text: str) -> str:
         """The memories this request is about, for Google's copy of the
@@ -1104,6 +1163,21 @@ class Brain:
                 f"search again if it doesn't.]")
 
     def _call_model(self, config, streaming: bool, emit):
+        """_ask_model, as one step on the monitor: which model, how long to its
+        first words, how much it read."""
+        span, status, more = telemetry.start(self.cfg.models[0], "model", parent=self._span), "failed", {}
+        began, self._usage, self._first = time.time(), {}, None
+        try:
+            with telemetry.within(span):
+                got = self._ask_model(config, streaming, emit)
+            status, more = "stopped" if got[4] else "done", {"model": got[3]} if got[3] else {}
+            return got
+        finally:
+            if self._first is not None:
+                more["first"] = round(self._first - began, 3)
+            span.end(status, **self._usage, **more)
+
+    def _ask_model(self, config, streaming: bool, emit):
         """One model call. Returns (call_parts, text, candidate, model, cut);
         cut is True when the user interrupted mid-stream.
 
@@ -1123,9 +1197,10 @@ class Brain:
                     "".join(p.text for p in parts if p.text), cand, used, False)
 
         calls, texts, cand, used = [], [], None, None
-        chunks = self.llm.stream(contents=contents, config=config)
+        chunks = self.llm.stream(contents=contents, config=config, stopped=self._cancel.is_set)
         try:
             for chunk, used in chunks:
+                self._first = self._first or time.time()
                 self._note_usage(chunk)
                 c = chunk.candidates[0] if chunk.candidates else None
                 cand = c if c is not None else cand
@@ -1149,6 +1224,8 @@ class Brain:
             raise
         finally:
             chunks.close()
+        if self._cancel.is_set():       # cut in before a word came, or on the last one
+            return calls, "".join(texts), cand, used, True
         if texts:
             emit("\n")      # this hop's text is complete: speak its last sentence now
         return calls, "".join(texts), cand, used, False
@@ -1238,6 +1315,9 @@ class Brain:
         whichever response or chunk carries the usage."""
         usage = getattr(response, "usage_metadata", None)
         cached = getattr(usage, "cached_content_token_count", None) if usage else None
+        read = getattr(usage, "prompt_token_count", None) if usage else None
+        if read is not None:
+            self._usage = {"tokens": read, "cached": cached or 0}
         if cached is not None:
             self._cached_tokens = cached
 
@@ -1291,6 +1371,25 @@ class Brain:
                                                     "last spoke: "))
                 return content
         return None
+
+    _turn_began = 0.0
+
+    def forget_last_turn(self) -> None:
+        """The last request was said to somebody else (jarvis.py's ASIDE): leave
+        no trace of it, in the history or the log. Updates that rode along with
+        it go with the next request instead."""
+        for i in range(len(self.messages) - 1, -1, -1):
+            m = self.messages[i]
+            if m["role"] == "user" and not is_claim_check(m.get("content")):
+                if any(t.get("function_calls") for t in self.messages[i + 1:]):
+                    return                      # something was done: that stays known
+                del self.messages[i:]
+                for note in m.get("notes") or []:
+                    if "(quiet)" not in note:
+                        self.add_note(note)
+                break
+        if self._turn_began:
+            self.memory.unlog(self._turn_began)
 
     def _end_turn(self, reply: str, heard: str = "") -> str:
         """Finish a turn the model couldn't complete, with `reply` stored as

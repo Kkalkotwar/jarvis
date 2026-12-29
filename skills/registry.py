@@ -23,6 +23,7 @@ SKILL_MODULES = {
     "google_links": "skills.google_links",
     "imagery": "skills.imagery",
     "claude_code": "skills.claude_code",
+    "monitor": "skills.monitor",
     "smart_home": "skills.smart_home",
     "google": "skills.google_services",
     "briefing": "skills.briefing",

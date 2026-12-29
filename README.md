@@ -10,8 +10,8 @@ Say **"Jarvis"**, then talk. That's the whole interface.
 
 ## What it can already do
 
-**Hears and speaks, without the wait.** Always-on "Jarvis" wake word,
-speech-to-text running locally on your machine, and a neural voice that
+**Hears and speaks, without the wait.** Say "Jarvis" and talk: no key to
+press, and the conversation stays open while you use it. Speech-to-text runs locally on your machine, and a neural voice
 replies out loud. It starts talking as soon as its first sentence is
 written, and you can cut it off mid-reply.
 
@@ -80,7 +80,16 @@ Claude session, so it edits the existing build rather than starting over.
 Builds live in `~/JarvisWorkspace`. A build still running when you close
 JARVIS carries on, and JARVIS picks it up the next time it starts. "How much
 Claude have I used today?" totals what its jobs, and every Claude Code
-session on this laptop, used today.
+session on this laptop, used today, and how much of your plan's limit is left.
+
+**Lets you watch, and step in.** "Show me the build" opens its window up to
+the whole screen with the build as it happens: the code as it's typed, every step, and what it's
+working out in between. "Use a dark theme instead" changes its course halfway;
+"stop the build" stops it (the window has a box and a button for both). "Show
+me what you're doing" shows JARVIS's own requests, its background work and
+where the time went. Nothing being built? `python jarvis.py --monitor-demo`
+replays one of your past builds. It opens only when you ask
+(`monitor:` in `config.yaml`).
 
 **Draws you things.** Image generation for concept art, textures and
 reference images (needs billing enabled on your Gemini API project — the
@@ -173,11 +182,13 @@ Google account, and click **Get API key**. Free tier, no card needed —
 takes about two minutes. Also handles "what's on my screen" natively, no
 separate vision model to download.
 
-**The wake word — free, nothing to set up.** JARVIS listens for "hey
-Jarvis" using openWakeWord, which ships a pretrained model for that exact
-phrase and runs entirely on your machine. The first time you run it, it
-auto-downloads that model (a few MB) from GitHub — needs internet once,
-then it's fully offline.
+**The wake word — free, nothing to set up.** It's just "Jarvis". When
+someone speaks, your machine writes down the first two seconds and looks for
+the name at the start, in many spellings, so your accent is fine. A small
+extra model (openWakeWord, a few MB, downloaded once) helps it notice "Hey
+Jarvis" in noise. Nothing is sent anywhere until you've said the name. If it
+still doesn't know how you say it: `python jarvis.py --teach-name`, half a
+minute, once.
 
 *Want to skip voice entirely for now?* Open `config.yaml` and set
 `wake_word: mode: push` — then you press ENTER to talk instead.
@@ -251,8 +262,10 @@ Then go live:
 python jarvis.py
 ```
 
-Wait for **"Systems online"**, then say **"hey Jarvis"**, pause half a beat,
-and talk. To stop, say *"goodbye Jarvis"* or press Ctrl-C.
+Wait for **"Systems online"**, then say **"Jarvis, what's my battery at?"**
+in one breath, or "Jarvis" and then talk. After that just carry on: the
+conversation stays open until it's been quiet for five minutes, or you say
+"bye" or "hold on". To turn it off, say *"goodbye Jarvis"* or press Ctrl-C.
 
 You can talk over it. Start speaking while JARVIS is replying and its voice
 drops at once, then it stops and listens: say *"stop"* to just stop it, or
@@ -267,9 +280,13 @@ taskbar, and shows what JARVIS is doing. While it waits for you it's faded
 and still. While you talk a waveform moves and your words appear under
 "You:". While it works out an answer the ring spins, and an amber label
 says what it's doing ("Searching the web"). While it speaks, the sentence
-it's saying shows as a subtitle. Drag it anywhere. It never takes your
+it's saying shows as a subtitle. Say "full screen" and the same window
+opens up over the whole screen, with what it's doing and any build; "back to
+the corner" makes it the card again. It fits itself to the screen it's on:
+"put it on the TV" (or the projector), "make it bigger", "smaller", "hide my
+words" when others can see it. Drag it anywhere. It never takes your
 keyboard, so ENTER still goes to the console. Change it, or turn it off,
-under `hud:` in `config.yaml`. It only appears in voice mode.
+under `hud:` in `config.yaml`. The card only appears in voice mode.
 
 On Windows you can just double-click `start_jarvis.bat`. On Mac/Linux,
 `chmod +x start_jarvis.sh` once, then run `./start_jarvis.sh`.
@@ -352,21 +369,22 @@ Hindi.
 a web search), JARVIS says something short that fits ("Let me look.", "Right, on it.") straight away instead of going
 quiet for a few seconds. `voice: acknowledge_tools: false` turns that off.
 
-**Wake word sensitivity.** If it triggers on random speech, lower
-`wake_word: sensitivity:` toward 0.4. If it ignores you, raise it toward 0.8.
-openWakeWord's pretrained catalog is smaller than Porcupine's — `alexa`,
-`hey_jarvis`, `hey_mycroft`, `hey_google`, `timer` — and switching `keyword:`
-to one of those switches which phrase it listens for, not a free-form word.
-
-**Staying in conversation.** By default (`wake_word: follow_up: true`) you
-only need to say "hey Jarvis" to start talking — after it replies, keep
-going and it keeps listening, no wake word needed, until you actually go
-quiet. Set `follow_up: false` if you'd rather it require "hey Jarvis"
-before every single turn. Say "bye" or "that's all" to end the
-conversation (it goes back to waiting for "hey Jarvis" or ENTER), or
+**Staying in conversation.** You say the name once; then the conversation
+stays open for `voice: conversation_minutes:` (5) of quiet. With your voice
+taught to it (`--enrol-voice`), it answers you and lets other people in the
+room go, unless they say "Jarvis" (`speaker: only_owner:`). When it can't
+make you out over the noise it asks again instead of guessing. Set
+`wake_word: follow_up: false` if you'd rather say the name every time. Say
+"bye" or "that's all" to end the conversation, "hold on" to pause it, or
 "goodbye Jarvis" / "shut down" to turn it off. "Okay, bye Jarvis" works
 too, and a goodbye at the end of something longer ("Just having my dinner.
 So bye.") gets its answer first, then ends the conversation.
+
+**Noisy places.** Music, a car, traffic, wind or a crowd are fine while your
+voice is clearly louder. When the noise is as loud as you are at the laptop,
+no setting helps; a headset does, because its microphone is at your mouth.
+Plug one in at any time and JARVIS moves over to it by itself
+(`voice: follow_headset:`).
 
 **Which folders it can touch.** `safety: allowed_paths:` — it can only read
 and write inside these. Add folders as you need them. `forbidden_paths` wins
@@ -480,9 +498,11 @@ time; the new voiceprint replaces the old one.
 
 ## When something misbehaves
 
-**It doesn't hear the wake word.** Raise `sensitivity` to 0.8. Check the right
-microphone is your system default. Try `mode: push` to confirm everything else
-works.
+**It doesn't hear its name.** Run `python jarvis.py --teach-name` and say
+"Jarvis" the way you always do. Check the right microphone is your system
+default. Someone talking beside you is the hardest case: say it again, or
+"Hey Jarvis". ENTER in its window always works too. Try
+`mode: push` to confirm everything else works.
 
 **It cuts you off mid-sentence.** It shouldn't any more after a sentence
 that sounds unfinished ("Can you do one thing?", "...add it to the...",
@@ -512,6 +532,10 @@ so it stops about a second later; "Jarvis, stop" stops it at once.
 Lower `voice: barge_in_margin_db:` to 9 to make it easier, though it may then
 stop itself now and then. With headphones it can't hear itself, so it works
 every time. `--setup` should say "interrupt by voice: on".
+
+**The monitor is heavy on the laptop.** Set `monitor: effects: light`. It also
+drops to the light look by itself when it can't keep up, draws nothing while
+nothing happens, and holds still while JARVIS works out what you said.
 
 **The card in the corner doesn't appear** (and it printed "[hud] couldn't
 open the HUD"). `--setup` should say "HUD on" with a WebView2 version.
@@ -588,7 +612,9 @@ until you restart it. It always asks before deleting anything.
 own converter, found automatically where Office is installed. `--setup`
 says whether it found it.
 
-**It keeps waking on background noise.** Lower `sensitivity` to 0.4.
+**It answers talk that wasn't for it.** Teach it your voice
+(`--enrol-voice`): then only you, or someone who says "Jarvis", gets an
+answer. In a meeting, say "hold on", or set `wake_word: mode: push`.
 
 **Transcription is poor.** Add the names and terms it mishears to
 `voice: vocabulary:` (keep the list short), and make sure
@@ -620,8 +646,8 @@ and try again.
 **The microphone shows as in use.** In voice mode the microphone stays open
 the whole time, so your first word is never cut off while it opens. The
 sound only passes through a two-second buffer in memory: nothing is
-recorded or sent anywhere, and only what you say after ENTER or the wake
-word is transcribed, on your machine.
+kept or sent anywhere. The first words after a silence are written down on
+your machine to look for the name, and thrown away if it isn't there.
 
 **"Gemini servers are swamped" / `503 UNAVAILABLE`.** That's Google turning
 a model away under load. It's not your setup and not your key. JARVIS
@@ -648,10 +674,13 @@ config.yaml            personality, voice, safety rules
 core/
   brain.py             Gemini + the agentic tool-calling loop
   gemini.py            busy-model failover, timeouts, model bench
-  voice_in.py          wake word (openWakeWord) + speech-to-text
+  voice_in.py          the microphone, the name, speech-to-text
+  attention.py         is it being spoken to? answer, ignore or ask again
+  devices.py           moves to a headset when you plug one in
   voice_out.py         text-to-speech
   echo.py              tells your voice from JARVIS's own (talking over it)
-  hud.py               the card in the corner showing what JARVIS is doing
+  hud.py               JARVIS's window: the card in the corner, or full screen
+  window.py            where it goes and how big, on any screen
   memory.py            SQLite: facts, transcript, reminders, "always yes / no"
   outside.py           marks text from outside, spots orders hidden in it
   learn.py             picks up lasting facts about you after a conversation
@@ -673,10 +702,13 @@ skills/                  <- everything JARVIS can DO
                        Docs, Sheets, Slides, "my day"
   imagery.py           image generation
   claude_code.py       hands big builds to Claude Code (your Pro plan)
+  build_reader.py      a build's live output, step by step
+  monitor.py           shows it in JARVIS's window, with its own work
   smart_home.py        Home Assistant
 
 ui/
   kit/                 JARVIS's UI kit: the look and the jv-* components
+  jarvis/              the page of JARVIS's window
   vendor/              three.js, Leaflet, Chart.js, stored here (offline)
 ```
 
@@ -708,8 +740,8 @@ reads the description and decides.
 ## A word on privacy and safety
 
 Your microphone audio is transcribed **on your own machine** — Whisper runs
-locally, nothing is uploaded to transcribe it. The wake word engine also
-runs locally and only listens for one phrase, "hey Jarvis." In voice mode
+locally, nothing is uploaded to transcribe it. Listening for the name
+"Jarvis" happens there too, and what's said without it is dropped. In voice mode
 the microphone stays open (so no first word is lost), but the sound only
 passes through a two-second buffer in memory; nothing is kept.
 
@@ -739,6 +771,10 @@ Claude Code, under your Claude account. Those jobs can only read and write
 files inside their own folder in `~/JarvisWorkspace`, and they can't run
 commands unless you set `claude_code.allow_shell: true`. Letting Claude work
 on one of your own project folders always asks for your yes first.
+
+What JARVIS did is logged for two weeks in `data/telemetry/` on this laptop:
+which steps ran, how long they took and whether they failed, never your words,
+emails or documents.
 
 Your memory database is a plain file at `data/jarvis.db`. It never leaves your
 machine as a file; the facts about you, and any memory a request is about, go
@@ -770,7 +806,7 @@ not casually.
 Done so far: streaming replies (it starts talking as soon as its first
 sentence is written), the work tools (documents, hard problems, data
 science, research and search), talking over it (it stops and listens, the
-way the real one does), the HUD (the card in the corner), its voice and
+way the real one does), its window (a card, or the whole screen), its voice and
 character, screens, maps and your Google apps, and knowing your voice
 (only you approve the risky steps). Next, in this order:
 
@@ -778,7 +814,6 @@ character, screens, maps and your Google apps, and knowing your voice
   as a guest.
 - **Proactive JARVIS** — a background loop that speaks up unprompted: battery
   low, a meeting in ten minutes, it's 2am and you're still working.
-- **A sci-fi HUD** — the card in the corner grows into a full interface.
 - **Phone access** — expose it over your local network so you can talk to the
   same assistant, with the same memory, from anywhere in the house.
 

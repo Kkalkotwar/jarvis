@@ -24,6 +24,8 @@ import time
 from google import genai
 from google.genai import types
 
+from core import telemetry
+
 # Codes that mean "this model can't serve you right now" rather than "your
 # request is wrong", so a different model is worth trying:
 #   404 retired, or not offered to this key     408 / 504 deadline
@@ -238,6 +240,7 @@ class Gemini:
                     raise
                 wait = self._bench_model(model, e)
                 failures.append((model, e))
+                telemetry.note(f"{model}: {error_label(e)}, trying the next model", level="warn")
                 if self.verbose:
                     print(f"   [model] {model}: {error_label(e)}"
                           f" - benched {wait / 60:.0f} min, trying the next model")
@@ -248,7 +251,7 @@ class Gemini:
         raise AllModelsBusy(failures)
 
     def stream(self, contents, config, models: list[str] | None = None,
-               hedge: float | None = None, first_within: float = 0.0):
+               hedge: float | None = None, first_within: float = 0.0, stopped=None):
         """Like generate(), but yields (chunk, model) as the reply arrives.
 
         Failover happens only BEFORE the first chunk: a busy model fails
@@ -269,7 +272,10 @@ class Gemini:
 
         For another chain, `hedge` is that wait (none by default), and with
         `first_within` it raises AllModelsBusy when nobody has said anything
-        by then (seconds; 29 Dec: a silent model cost its whole 90)."""
+        by then (seconds; 29 Dec: a silent model cost its whole 90).
+
+        `stopped()`: the user cut in. Nobody waits any longer then: it ends
+        with nothing, and late answers are closed."""
         give_up = float(self.cfg.get("assistant.give_up_after_seconds", 40))
         if hedge is None:
             hedge = self.hedge_after if models is None else 0.0
@@ -314,8 +320,20 @@ class Gemini:
             left = start + first_within - time.monotonic() if first_within > 0 else None
             if left is not None:
                 timeout = max(0.0, left if timeout is None else min(timeout, left))
+            until = None if timeout is None else time.monotonic() + timeout
             try:
-                attempt, chunks, first, err = results.get(timeout=timeout)
+                while True:
+                    if stopped is not None and stopped():
+                        self._settle_losers(results, running)
+                        return
+                    rest = None if until is None else max(0.0, until - time.monotonic())
+                    try:
+                        attempt, chunks, first, err = results.get(
+                            timeout=rest if stopped is None else 0.05 if rest is None else min(rest, 0.05))
+                        break
+                    except queue.Empty:
+                        if until is not None and time.monotonic() >= until:
+                            raise
             except queue.Empty:
                 if left is not None and time.monotonic() - start >= first_within:
                     self._settle_losers(results, running)
@@ -323,6 +341,7 @@ class Gemini:
                               for a in attempts if not a.get("done")]
                     raise AllModelsBusy(failures + waited)
                 model = queued.pop(0)
+                telemetry.note(f"{newest['model']}: silent, asking {model} too", level="warn")
                 if self.verbose:
                     print(f"   [model] {newest['model']}: nothing after "
                           f"{time.monotonic() - newest['started']:.0f} s, asking {model} too")
@@ -338,6 +357,7 @@ class Gemini:
                 else:
                     wait = self._bench_model(attempt["model"], err)
                     failures.append((attempt["model"], err))
+                    telemetry.note(f"{attempt['model']}: {error_label(err)}", level="warn")
                     if self.verbose:
                         waiting = [a["model"] for a in attempts if not a.get("done")]
                         still = (f"still waiting for {waiting[0]}" if waiting

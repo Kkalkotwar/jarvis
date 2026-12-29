@@ -42,7 +42,7 @@ SOURCES = {
 # that isn't in READ_ONLY_TOOLS is asked about, a new one too.
 _HARMLESS = frozenset({"set_volume", "media_control", "solve_carefully", "set_reply_language",
                        "drop_checked_answer", "lock_screen", "quick_model",
-                       "standing_answers"})
+                       "standing_answers", "show_monitor"})
 # Reading a page opens an address, and an address can carry something out
 # ("open http://.../?note=<what you know>").
 _OPENS = frozenset({"read_webpage"})

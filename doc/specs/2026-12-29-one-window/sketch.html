@@ -1,0 +1,77 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>JARVIS, one window (sketch)</title>
+<style>
+:root{--cy:#2fd4ff;--line:rgba(110,214,255,.42);--hair:rgba(110,214,255,.16);--ink:#dcf4ff;--quiet:#86aebf;--amber:#ffb020;--red:#ff4d63;
+--sans:"Bahnschrift","Segoe UI",sans-serif;--mono:"Cascadia Mono",Consolas,monospace;--safe:1.4rem}
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:#010508;color:var(--ink)}
+body{font:400 1rem/1.4 var(--sans);font-stretch:90%}
+#bg{position:fixed;inset:0;width:100%;height:100%}
+#app{position:absolute;inset:var(--safe) max(var(--safe),calc((100vw - 205vh)/2));display:grid;gap:1.1rem;grid-template:"top top top" auto "left mid right" minmax(0,1fr) "foot foot foot" auto/minmax(0,19rem) minmax(0,1fr) minmax(0,25rem)}
+.tile{position:relative;min-width:0;min-height:0}
+.panel{--c:1.1rem;padding:.95rem 1.1rem;background:linear-gradient(150deg,rgba(26,92,120,.30),rgba(3,15,23,.72) 45%);clip-path:polygon(var(--c) 0,100% 0,100% calc(100% - var(--c)),calc(100% - var(--c)) 100%,0 100%,0 var(--c));display:flex;flex-direction:column;overflow:hidden}
+.panel>svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+h2{margin:0 0 .7rem;font-size:1.05rem;font-weight:400;color:#a9e4f8}
+#top{grid-area:top;display:flex;align-items:flex-start;gap:1rem}#top b{font-weight:300;font-size:1.9rem;line-height:1.1;font-stretch:80%;text-shadow:0 0 1.2rem rgba(47,212,255,.5)}
+#top small{display:block;font-size:.95rem;color:var(--quiet)}#top .r{margin-left:auto;text-align:right}
+#left{grid-area:left}#right{grid-area:right}#left,#right{align-self:start;max-height:100%}#foot{grid-area:foot;display:flex;flex-direction:row;align-items:center;gap:1.6rem;--c:.8rem;padding:.65rem 1.2rem}
+#mid{grid-area:mid;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;text-align:center;gap:.35rem}
+#orb{position:absolute;pointer-events:none}
+#you{font-size:1.05rem;color:var(--quiet);max-width:34rem}#say{font-size:1.45rem;line-height:1.3;max-width:32rem;text-wrap:balance;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.who{color:#01121a;background:var(--cy);padding:0 .4em;margin-right:.5em;font-size:.85em}
+[hidden]{display:none!important}ol{list-style:none;margin:0 0 0 -.9rem;padding:0 0 0 .9rem;flex:1;min-height:0;overflow:hidden}
+li{display:flex;gap:.7rem;padding:.42rem 0;border-top:1px solid var(--hair)}li:first-child{border:0}li i{flex:none;width:.55rem;height:.55rem;margin-top:.42rem;border:1.5px solid var(--cy);transform:rotate(45deg)}
+li.done i{background:var(--cy)}li.now{color:#fff}li.now i{background:#fff;border-color:#fff;box-shadow:0 0 .8rem .15rem #fff}li.wait{color:var(--quiet)}li span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}li em{font:400 .86rem/1.6 var(--mono);color:var(--quiet)}
+pre{margin:0;flex:1;min-height:0;overflow:hidden;font:400 .86rem/1.62 var(--mono);color:#9fcfe0}pre u{text-decoration:none;color:#3f6d80;margin-right:1em}pre b{font-weight:400;color:#fff;background:rgba(47,212,255,.16);display:block}
+.g{display:flex;align-items:baseline;gap:.5rem;white-space:nowrap;color:var(--quiet)}.g b{font:400 1.05rem var(--mono);color:var(--ink)}.bar{width:4.5rem;height:3px;background:var(--hair);align-self:center}.bar s{display:block;height:100%;background:var(--cy)}
+#ask{flex:1;min-width:0;border-bottom:1px solid var(--line);padding:.3rem 0;color:var(--quiet);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* tall: phone-shaped or a turned screen */
+.tall #app{grid-template:"top" auto "mid" minmax(0,1.25fr) "left" minmax(0,.62fr) "right" minmax(0,.62fr) "foot" auto/minmax(0,1fr)}
+/* small: one side panel only */
+.small #app{grid-template:"top top" auto "mid left" minmax(0,1fr) "foot foot" auto/minmax(0,1fr) minmax(0,17rem)}.small #right,.small .opt{display:none}
+.small.tall #foot .g:nth-child(2){display:none}.small.tall #app{grid-template:"top" auto "mid" minmax(0,1.5fr) "left" minmax(0,.7fr) "foot" auto/minmax(0,1fr)}
+/* far: a TV or projector, read from across the room */
+.far #app{grid-template:"top top" auto "mid left" minmax(0,1fr)/minmax(0,1fr) minmax(0,19rem)}.far{--safe:5vmin}.far #right,.far #foot{display:none}.far #say{font-size:1.6rem}.far li{padding:.5rem 0}
+/* card: the small tile in the corner */
+.card{--safe:0px}.card #app{inset:0;grid-template:"mid" 1fr/1fr}.card #top,.card #left,.card #right,.card #foot{display:none}
+.card #mid{align-items:flex-start;text-align:left;justify-content:center;padding:0 1.2rem 0 11.4rem;gap:.2rem}.card #say{font-size:1.08rem;-webkit-line-clamp:2}.card #you{font-size:.93rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.card .st{display:block;font-size:.93rem;color:var(--cy)}.st{display:none}
+</style>
+<body><canvas id="bg"></canvas><div id="app">
+<div class="tile" id="top"><div><b>JARVIS</b><small>Speaking. One build running.</small></div><div class="r"><b>16:42</b><small>Tuesday 29 December</small></div></div>
+<section class="tile panel" id="left"><h2>Building “Solar tracker page”</h2><ol>
+<li class="done"><i></i><span>Read the brief</span><em>4 s</em></li><li class="done"><i></i><span>Planned the page</span><em>38 s</em></li><li class="done"><i></i><span>Wrote styles.css</span><em>21 s</em></li><li class="now"><i></i><span>Writing index.html</span><em>line 84</em></li><li class="wait"><i></i><span>Check it in a browser</span><em></em></li><li class="wait"><i></i><span>Show it to you</span><em></em></li></ol></section>
+<section class="tile" id="mid"><canvas id="orb"></canvas><span class="st">Speaking</span><div id="you"><span class="who">you</span>How is the build going?</div><div id="say">It’s writing the main page now, Sir. Builds this size have taken about three minutes.</div></section>
+<section class="tile panel" id="right"><h2>index.html</h2><pre id="code"></pre></section>
+<footer class="tile panel" id="foot"><div class="g">CPU<div class="bar"><s style="width:23%"></s></div><b>23%</b></div><div class="g">Memory<div class="bar"><s style="width:61%"></s></div><b>61%</b></div><div id="ask">Type a change for this build, or just say it</div><div class="g opt">Plan used<b>13%</b></div></footer>
+</div><script>
+const q=new URLSearchParams(location.search),B=document.body;
+function fit(){const w=innerWidth,h=innerHeight,m=Math.min(w,h),far=q.has("far");
+ const card=h<220,tall=!card&&w/h<.95,small=!card&&!far&&(w<900||h<560);
+ B.className=[card&&"card",tall&&"tall",small&&"small",far&&!card&&"far"].filter(Boolean).join(" ");
+ document.documentElement.style.fontSize=(card?14:far?Math.max(17,m*.029):Math.min(30,Math.max(13,14.5*Math.sqrt(Math.min(w/1280,h/800)*(tall?1.6:1)))))+"px";rows();draw()}
+function rows(){const L=document.querySelector('ol'),l=[...L.children];l.forEach(e=>e.hidden=false);const over=()=>L.scrollHeight>L.clientHeight+1;for(const e of [...l.filter(e=>e.matches('.wait')).reverse(),...l.filter(e=>e.matches('.done'))]){if(!over())break;e.hidden=true}}
+code.innerHTML=["<section id=\"sky\">","  <h1>Where is the sun?</h1>","  <canvas id=\"arc\"></canvas>","  <p id=\"tilt\">Tilt 34°</p>","</section>","","<script type=\"module\">","  import { sun } from './sun.js';","  const arc = document","    .querySelector('#arc');","  const now = new Date();","  draw(arc, sun(now));"].map((t,i)=>{const s="<u>"+(73+i)+"</u>"+t.replace(/</g,"&lt;");return i==11?"<b>"+s+"</b>":s+"\n"}).join("");
+document.querySelectorAll(".panel").forEach(p=>{p.insertAdjacentHTML("beforeend",'<svg><polygon fill="none" stroke="rgba(110,214,255,.5)" stroke-width="2"/><path fill="none" stroke="#7fe6ff" stroke-width="3"/></svg>')});
+function draw(){const rem=parseFloat(getComputedStyle(document.documentElement).fontSize),d=devicePixelRatio;
+ document.querySelectorAll(".panel").forEach(p=>{const W=p.clientWidth,H=p.clientHeight,c=parseFloat(getComputedStyle(p).getPropertyValue("--c"))*rem;if(!W)return;
+  p.querySelector("polygon").setAttribute("points",`${c},0 ${W},0 ${W},${H-c} ${W-c},${H} 0,${H} 0,${c}`);p.querySelector("path").setAttribute("d",`M0 ${c+rem} V${c} L${c} 0 H${c+rem*2.2}`)});
+ const b=bg,x=b.getContext("2d");b.width=innerWidth*d;b.height=innerHeight*d;x.scale(d,d);const M=mid.getBoundingClientRect();
+ const card=B.classList.contains("card"),text=card?0:[you,say].reduce((a,e)=>a+e.offsetHeight,0)+rem*1.4;
+ const S=card?innerHeight*.9:Math.min(M.width,M.height-text),cx=card?innerHeight*.52+rem*.4:M.left+M.width/2,cy=card?innerHeight/2:M.top+(M.height-text)/2;
+ let g=x.createRadialGradient(cx,cy,0,cx,cy,Math.max(S*1.3,innerWidth*.5));g.addColorStop(0,"#07304a");g.addColorStop(.35,"#04161f");g.addColorStop(1,"#010508");x.fillStyle=g;x.fillRect(0,0,innerWidth,innerHeight);
+ x.strokeStyle="rgba(110,214,255,.045)";x.lineWidth=1;for(let i=0;!card&&i<innerWidth;i+=rem*3){x.beginPath();x.moveTo(i,0);x.lineTo(i,innerHeight);x.stroke()}for(let i=0;!card&&i<innerHeight;i+=rem*3){x.beginPath();x.moveTo(0,i);x.lineTo(innerWidth,i);x.stroke()}
+ const o=orb,R=S/2*.96;o.width=o.height=S*d;o.style.width=o.style.height=S+"px";o.style.left=cx-S/2-M.left+"px";o.style.top=cy-S/2-M.top+"px";const c=o.getContext("2d");c.scale(d,d);c.translate(S/2,S/2);c.globalCompositeOperation="lighter";
+ const T=Math.PI*2,arc=(r,a,z,w,col,gl=0)=>{c.beginPath();c.arc(0,0,R*r,a*T-T/4,z*T-T/4);c.lineWidth=Math.max(.8,R*w);c.strokeStyle=col;c.shadowColor="#2fd4ff";c.shadowBlur=gl*R;c.stroke();c.shadowBlur=0};
+ for(let i=0;i<180;i++){const a=i/180*T,l=i%15==0?.055:i%5==0?.032:.016;c.beginPath();c.moveTo(Math.cos(a)*R*.99,Math.sin(a)*R*.99);c.lineTo(Math.cos(a)*R*(.99-l),Math.sin(a)*R*(.99-l));c.lineWidth=Math.max(.6,R*.004);c.strokeStyle=i%5?"rgba(110,214,255,.35)":"rgba(190,240,255,.8)";c.stroke()}
+ arc(.915,.02,.30,.006,"rgba(110,214,255,.7)");arc(.915,.36,.61,.006,"rgba(110,214,255,.35)");arc(.915,.7,.97,.006,"rgba(110,214,255,.55)");
+ [[.0,.03],[.035,.19],[.195,.28],[.285,.44]].forEach(([a,z],i)=>arc(.855,a,z-.004,.035,i==3?"#fff":"rgba(47,212,255,.75)",i==3?.12:.03));arc(.855,.445,1,.035,"rgba(110,214,255,.10)");
+ for(let i=0;i<128;i++){const a=i/128*T,s=i/128*T,v=Math.pow(Math.abs(Math.sin(s*3)*.6+Math.sin(s*7+1)*.3+Math.sin(s*13+2)*.25),1.4),r0=.60,r1=r0+.02+v*.17;c.beginPath();c.moveTo(Math.cos(a)*R*r0,Math.sin(a)*R*r0);c.lineTo(Math.cos(a)*R*r1,Math.sin(a)*R*r1);c.lineWidth=R*.013;c.strokeStyle="rgba(140,232,255,.85)";c.stroke()}
+ arc(.575,0,1,.005,"rgba(110,214,255,.5)");for(let i=0;i<10;i++)arc(.47,i/10+.012,(i+1)/10-.012,.10,"rgba(47,150,200,.32)");for(let i=0;i<10;i++)arc(.40,i/10+.02,(i+1)/10-.02,.012,"rgba(160,236,255,.9)",.05);
+ arc(.31,.08,.42,.02,"rgba(110,214,255,.8)",.04);arc(.31,.55,.93,.02,"rgba(110,214,255,.5)");
+ let k=c.createRadialGradient(0,0,0,0,0,R*.30);k.addColorStop(0,"#fff");k.addColorStop(.25,"rgba(190,244,255,.95)");k.addColorStop(.55,"rgba(47,180,230,.4)");k.addColorStop(1,"rgba(47,212,255,0)");c.fillStyle=k;c.beginPath();c.arc(0,0,R*.30,0,T);c.fill()}
+fit();addEventListener("resize",fit);
+// every tile inside the screen, none over another, no line of text cut in half
+window.check=()=>{const bad=[],t=[...document.querySelectorAll(".tile")].filter(e=>e.offsetWidth),r=t.map(e=>e.getBoundingClientRect());
+ t.forEach((e,i)=>{if(r[i].left<-.5||r[i].top<-.5||r[i].right>innerWidth+.5||r[i].bottom>innerHeight+.5)bad.push(e.id+" off screen");if(!e.matches("#mid,#right")&&(e.scrollWidth>e.clientWidth+1||e.scrollHeight>e.clientHeight+1))bad.push(e.id+" overflows "+[e.scrollWidth,e.clientWidth,e.scrollHeight,e.clientHeight]);for(let j=0;j<i;j++)if(r[i].left<r[j].right-.5&&r[j].left<r[i].right-.5&&r[i].top<r[j].bottom-.5&&r[j].top<r[i].bottom-.5)bad.push(e.id+" over "+t[j].id)});
+ const o=orb.getBoundingClientRect(),y=you.getBoundingClientRect();if(B.classList.contains("card")?o.right>y.left:o.bottom>y.top+1)bad.push("ring over the words");const L=document.querySelector("ol"),lb=L.getBoundingClientRect();if(L.offsetWidth)[...L.children].forEach(e=>{const b=e.getBoundingClientRect();if(b.height&&b.bottom>lb.bottom+1)bad.push("step cut: "+e.textContent)});if(o.width<90)bad.push("ring tiny "+o.width);if(say.scrollHeight>say.clientHeight+1)bad.push("speech cut");
+ return JSON.stringify({cls:B.className,rem:parseFloat(getComputedStyle(document.documentElement).fontSize).toFixed(1),ring:Math.round(o.width),bad})};
+</script></body></html>

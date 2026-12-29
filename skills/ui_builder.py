@@ -199,6 +199,7 @@ def _detailed(handle: str, title: str, request: str, previous: str | None,
     prompt = (request if not previous else
               f"The page as it is now:\n{previous}\n\nChange it: {request}\n\n"
               f"Keep everything else as it is. Return the whole updated page.")
+    background.step("designing it" if not previous else "redesigning it")
     try:
         try:
             resp, model = llm.generate(contents=[prompt], config=config, models=_chain())
@@ -208,12 +209,14 @@ def _detailed(handle: str, title: str, request: str, previous: str | None,
         src = visuals.strip_fences(getattr(resp, "text", "") or "")
         if not _looks_like_page(src):
             raise RuntimeError("the designer sent back no page")
+        background.step("checking it, out of sight")
         path = visuals.save_page(handle, src, title)
         window = visuals.open_hidden(handle, path, title)
         errors = visuals.page_errors(window, visuals._page_id(path), settle=1.5)
         first_errors = list(errors)
         if errors:
             print(f"   [ui] '{handle}' reported {len(errors)} error(s); asking for a fix")
+            background.step(f"fixing {len(errors)} fault{'s' if len(errors) != 1 else ''} it found")
             convo = [types.Content(role="user", parts=[types.Part(text=prompt)]),
                      types.Content(role="model", parts=[types.Part(text=src)]),
                      types.Content(role="user", parts=[types.Part(
@@ -228,6 +231,7 @@ def _detailed(handle: str, title: str, request: str, previous: str | None,
                     errors = visuals.page_errors(window, visuals._page_id(path), settle=1.5)
             except Exception as e:
                 print(f"   [ui] fixing '{handle}' failed: {str(e)[:120]}")
+        background.step("putting it on screen")
         visuals.reveal(handle, window, path)
     finally:
         with _lock:

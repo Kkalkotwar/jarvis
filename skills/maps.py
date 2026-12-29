@@ -697,16 +697,20 @@ def _enrich(key: str, name: str, plan: dict, title: str, path: Path) -> tuple[st
     started = time.monotonic()
     try:
         names = []
+        if len(plan["days"]) > 1:
+            background.step("naming the overnight stops")
         for d in plan["days"][:-1]:
             names.append(_town_near(d["lat"], d["lon"]))
             time.sleep(1.0)                       # Nominatim: one request a second
         plan["days"] = _days(line, plan["hours"], plan["day_km"], names + [plan["dest"]])
         _push(name, f"jvRoute.setDays({json.dumps(plan['days'])})")
+        background.step("measuring the climbs")
         try:
             plan["elevation"] = _elevation(line)
             _push(name, f"jvRoute.setElevation({json.dumps(plan['elevation'])})")
         except Exception as e:
             print(f"   [maps] elevation: {e}")
+        background.step("checking the weather on the way")
         try:
             spots = ([{"name": plan["origin"], "lat": line.coords[0][0], "lon": line.coords[0][1]}]
                      + [{"name": d["end"], "lat": d["lat"], "lon": d["lon"]} for d in plan["days"]])
@@ -716,6 +720,7 @@ def _enrich(key: str, name: str, plan: dict, title: str, path: Path) -> tuple[st
             print(f"   [maps] weather: {e}")
 
         seen, failed = set(), 0
+        background.step("finding places to stop")
         if plan["provider"] == "Google":
             try:
                 found = _google_places(line)
@@ -732,7 +737,10 @@ def _enrich(key: str, name: str, plan: dict, title: str, path: Path) -> tuple[st
                 jobs = {pool.submit(places_in_piece, line, lo, hi, n % 2): n
                         for n, (lo, hi) in enumerate(pieces)}
                 done = 0
-                for job in as_completed(jobs):
+                background.step(f"finding places to stop: stretch 1 of {len(pieces)}")
+                for n, job in enumerate(as_completed(jobs), 1):
+                    if n < len(pieces):
+                        background.step(f"finding places to stop: stretch {n + 1} of {len(pieces)}")
                     try:
                         found = [p for p in job.result() if p["id"] not in seen]
                     except Exception as e:

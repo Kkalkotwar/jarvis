@@ -1,6 +1,9 @@
 # Phase 10: the Live Development Monitor — design
 
-17 December 2026. Status: for the user's approval. Nothing is built yet.
+17 December 2026. Status: built 29 December 2026.
+Checked again on 29 December: the plan (`doc/plans/2026-12-29-live-monitor-plan.md`,
+"Changes to the spec") overrides this where they differ, above all: code as it's
+typed is the core, not an option.
 Source: the user's `doc/Development_Telemetry_Architecture.docx` (16 Dec),
 with the changes they agreed to on 17 Dec.
 

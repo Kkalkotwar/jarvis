@@ -61,6 +61,9 @@ _LIBS = (
      ["vendor/leaflet.css"], ["vendor/leaflet.js"]),
     ("three", re.compile(r"\bjv-scene\b|\bTHREE\.|\bJV\.scene\("), [],
      ["vendor/three.min.js", "vendor/OrbitControls.js"]),
+    ("bloom", re.compile(r"\bTHREE\.EffectComposer\b|\bT\.EffectComposer\b"), [],     # after three
+     [f"vendor/postprocessing/{n}.js" for n in ("CopyShader", "LuminosityHighPassShader", "EffectComposer",
+                                                "RenderPass", "ShaderPass", "UnrealBloomPass")]),
     ("chart", re.compile(r"\bjv-chart\b|\bnew Chart\("), [], ["vendor/chart.umd.js"]),
 )
 _CDN_TAGS = {
@@ -108,7 +111,8 @@ def strip_fences(html: str) -> str:
 
 
 def libraries_used(html: str) -> list[str]:
-    return [name for name, rx, _css, _js in _LIBS if rx.search(html) or _CDN_TAGS[name].search(html)]
+    return [name for name, rx, _css, _js in _LIBS
+            if rx.search(html) or (name in _CDN_TAGS and _CDN_TAGS[name].search(html))]
 
 
 def assemble(html: str, title: str = "JARVIS", kit: bool = True) -> str:
@@ -120,6 +124,8 @@ def assemble(html: str, title: str = "JARVIS", kit: bool = True) -> str:
         return html
     used = libraries_used(html)
     for name in used:
+        if name not in _CDN_TAGS:
+            continue
         html = _CDN_TAGS[name].sub("", html)
     css = [_asset(c) for name, _rx, cs, _js in _LIBS if name in used for c in cs]
     css.append(_asset("kit/jarvis-kit.css"))
@@ -157,6 +163,7 @@ def save_page(name: str, html: str, title: str, kit: bool = True,
 _windows: dict[str, object] = {}       # name -> the window showing it
 _wlock = threading.Lock()
 _spare: list = []                      # a warmed hidden window, used next
+_last: list = ["", 0.0]                # the page put on screen last, and when
 
 PROBE_JS = ("JSON.stringify({id: window.__jv ? __jv.id : null, ready: document.readyState, "
             "errors: (window.__jv ? __jv.errors : ['the page never started']).slice(0, 8), "
@@ -168,9 +175,9 @@ def _size() -> tuple[int, int]:
     return (int(_cfg.get("ui.window_width", 1100)), int(_cfg.get("ui.window_height", 720)))
 
 
-def _new_window(title: str, url: str, hidden: bool):
+def _new_window(title: str, url: str, hidden: bool, size: tuple[int, int] | None = None):
     import webview
-    w, h = _size()
+    w, h = size or _size()
     return webview.create_window(title, url=url, width=w, height=h, hidden=hidden,
                                  background_color="#02070d",
                                  maximized=bool(_cfg.get("ui.maximized", False)) and not hidden)
@@ -213,7 +220,13 @@ def page_errors(window, page_id: str | None, settle: float = 1.0) -> list[str]:
     return errors
 
 
-def _take_window(title: str, url: str, hidden: bool):
+def window_of(name: str):
+    """The window showing `name`, or None."""
+    with _wlock:
+        return _windows.get(name)
+
+
+def _take_window(title: str, url: str, hidden: bool, size: tuple[int, int] | None = None):
     """The warmed spare if there is one (loaded with this page), else a new
     window. The first WebView2 window in a process took 6.6 s to load, the
     next 0.74 s (10 Dec)."""
@@ -223,12 +236,27 @@ def _take_window(title: str, url: str, hidden: bool):
         try:
             spare.set_title(title)
             spare.load_url(url)
+            if size:
+                spare.resize(*size)
             if not hidden:
                 spare.show()
             return spare
         except Exception:
             pass
-    return _new_window(title, url, hidden)
+    return _new_window(title, url, hidden, size)
+
+
+def enlarge_latest(within: float = 120.0) -> bool:
+    """"Make it bigger", just after a page came up: that page fills the
+    screen. False: none came up lately, or it's been closed."""
+    window = window_of(_last[0]) if time.monotonic() - _last[1] <= within else None
+    if window is None:
+        return False
+    try:
+        window.maximize()
+        return True
+    except Exception:
+        return False
 
 
 def _track(name: str, window) -> None:
@@ -253,6 +281,7 @@ def open_hidden(name: str, path: Path, title: str):
 def reveal(name: str, window, path: Path) -> None:
     """Show a checked page: in the window already showing `name` (reloaded),
     else in the checking window itself."""
+    _last[:] = name, time.monotonic()
     with _wlock:
         current = _windows.get(name)
     if current is not None and current is not window:
@@ -271,10 +300,12 @@ def reveal(name: str, window, path: Path) -> None:
     _track(name, window)
 
 
-def present(name: str, path: Path, title: str, wait_errors: bool = True) -> list[str]:
+def present(name: str, path: Path, title: str, wait_errors: bool = True,
+            size: tuple[int, int] | None = None) -> list[str]:
     """Put a saved page on screen as the window for `name` and return the
     errors it reported (when wait_errors)."""
     url = path.resolve().as_uri()
+    _last[:] = name, time.monotonic()
     with _wlock:
         current = _windows.get(name)
     window = None
@@ -287,7 +318,7 @@ def present(name: str, path: Path, title: str, wait_errors: bool = True) -> list
         except Exception:
             window = None
     if window is None:
-        window = _take_window(title, url, hidden=False)
+        window = _take_window(title, url, hidden=False, size=size)
         _track(name, window)
     return page_errors(window, _page_id(path), settle=0.6) if wait_errors else []
 

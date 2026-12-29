@@ -11,6 +11,8 @@ laptop; only the voiceprint (data/voiceprint.npz, a few vectors) is kept.
 """
 from __future__ import annotations
 
+import json
+
 from core.speaker import NOT_YOU, UNSURE, YOU, VoiceID, download_model, speech_only
 
 NEAR = [
@@ -27,6 +29,53 @@ FAR = [
     "Yes, go ahead and run the script.",
 ]
 SHORT = ["Yes.", "No.", "Stop.", "Yes, go ahead."]
+
+
+def learn_name(listen, name: str, path, tell=print, times: int = 8) -> dict:
+    """Say the name `times` times: what Whisper writes for it in this voice.
+    A spelling JARVIS didn't take for its name, written twice or more, is kept
+    in `path`. `listen()` returns the words heard."""
+    from collections import Counter
+
+    from core.attention import called, load_spellings, new_spelling
+
+    known, said, understood, new = load_spellings(path), 0, 0, Counter()
+    for i in range(times):
+        tell(f"{i + 1} of {times}: say \"{name}\"" + (" from further away" if i >= times - 3 else ""))
+        text = listen() or ""
+        if not text:
+            tell("(nothing heard)")
+            continue
+        said += 1
+        if called(text, name, known) is not None:
+            understood += 1
+            tell(f"heard {text!r}: yes")
+        else:
+            word = new_spelling(text, name, known)
+            new.update([word] if word else [])
+            tell(f"heard {text!r}: not taken for my name yet")
+    learned = sorted(w for w, n in new.items() if n >= 2)
+    if learned:
+        path.write_text(json.dumps(sorted(known | set(learned))), encoding="utf-8")
+    return {"said": said, "understood": understood, "learned": learned}
+
+
+def teach_name(cfg) -> None:
+    """python jarvis.py --teach-name: about half a minute."""
+    ears = _ears(cfg)
+    name = cfg.assistant_name.capitalize()
+    print(f"\n  I'll listen for my name the way you say it. Say \"{name}\" each time I ask.")
+    try:
+        r = learn_name(ears.listen, name, cfg.data_dir / "name_spellings.json",
+                       tell=lambda t: print(f"      {t}"))
+    except KeyboardInterrupt:
+        return
+    finally:
+        ears.close()
+    print(f"\n  I knew my name {r['understood']} times out of {r['said']}."
+          + (f" I've also learned that you may sound like: {', '.join(r['learned'])}." if r["learned"] else "")
+          + ("\n  Run this again somewhere quieter if that's low."
+             if r["said"] and r["understood"] + 2 * len(r["learned"]) < r["said"] * 0.7 else "") + "\n")
 
 
 def _speaker(cfg):

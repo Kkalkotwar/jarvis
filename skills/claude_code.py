@@ -31,6 +31,12 @@ Code's own session file (~/.claude/projects/<folder>/<id>.jsonl: the
 brief, the final summary, the usage), and adopts workspace folders that
 have no record at all.
 
+Each job writes its live output (every step, and code as it's typed) to
+data/builds/<id>.jsonl, a file rather than a pipe to JARVIS: with a pipe, a
+build that's still writing could break when JARVIS closes. The last line is
+its result; recover() uses it too. skills/build_reader.py turns the lines
+into steps, for check_claude_jobs and the monitor (skills/monitor.py).
+
 Jobs started as JARVIS's "advanced" UI build (skills/ui_builder.py) carry
 advanced=True: the user asked never to hear those called Claude."""
 
@@ -47,7 +53,9 @@ import time
 import uuid
 from pathlib import Path
 
+from core import telemetry
 from core.config import Config, path_is_allowed
+from skills.build_reader import BuildReader, read_session, took
 from skills.registry import obj, s
 
 _cfg = Config()
@@ -55,6 +63,7 @@ _cfg = Config()
 _lock = threading.Lock()
 _jobs: dict[int, dict] = {}       # id -> job record (plus live "proc")
 _finished: list[int] = []         # finished, not yet announced
+_readers: dict[int, BuildReader] = {}   # id -> its steps (this session's builds)
 _state = {"next_id": 1}
 _STATE_FILE = _cfg.data_dir / "claude_jobs.json"
 _KEEP_JOBS = 50
@@ -122,7 +131,7 @@ def build_command(exe: str, task: str, resume: str | None = None,
     # The prompt goes straight after -p: --tools / --allowedTools are
     # variadic and would swallow a positional argument placed after them.
     cmd = [exe, "-p", task,
-           "--output-format", "json",
+           "--output-format", "stream-json", "--include-partial-messages", "--verbose",
            "--append-system-prompt", JOB_BRIEF,
            "--permission-mode", "acceptEdits",
            "--permission-prompts", "none"]
@@ -160,21 +169,23 @@ def _kill(proc) -> None:
 
 
 def _parse_output(out: str) -> dict | None:
-    out = (out or "").strip()
-    if not out:
-        return None
-    try:
-        return json.loads(out)
-    except ValueError:
-        pass
-    for line in reversed(out.splitlines()):   # tolerate stray lines before it
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                return json.loads(line)
-            except ValueError:
-                continue
+    """The build's result: the last line of type "result" in its output."""
+    for line in reversed((out or "").splitlines()):
+        if '"result"' not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("type") == "result":
+            return rec
     return None
+
+
+def _plain(out: str) -> str:
+    """What the CLI said in words, without the lines meant for programs."""
+    return "\n".join(line for line in (out or "").splitlines()
+                     if not line.lstrip().startswith("{")).strip()
 
 
 def classify_failure(text: str) -> str:
@@ -212,8 +223,44 @@ def _workspace_root() -> Path:
     return Path(_cfg.get("claude_code.workspace", "~/JarvisWorkspace")).expanduser()
 
 
+def _builds_dir() -> Path:
+    return _STATE_FILE.parent / "builds"
+
+
+def _stream_of(job: dict) -> Path:
+    """Where a job's live output goes (what it says on stderr: .err beside it)."""
+    return Path(job.get("stream") or _builds_dir() / f"{job['id']}.jsonl")
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _forget_streams(older_than: float = 86400.0) -> None:
+    """Remove the live output of builds that finished over a day ago (a few MB
+    each); Claude Code's own session file still has every step."""
+    with _lock:
+        known = {_stream_of(j).stem for j in _jobs.values()}
+        keep = {_stream_of(j).stem for j in _jobs.values()
+                if j["status"] == "running" or (j.get("finished") or 0) > time.time() - older_than}
+    try:
+        files = list(_builds_dir().iterdir())
+    except OSError:
+        return
+    for f in files:
+        try:
+            if f.stem not in keep and (f.stem in known
+                                       or f.stat().st_mtime < time.time() - older_than):
+                f.unlink()
+        except OSError:
+            pass
+
+
 def _public(job: dict) -> dict:
-    return {k: v for k, v in job.items() if k != "proc"}
+    return {k: v for k, v in job.items() if k not in ("proc", "follower")}
 
 
 def _save_state() -> None:
@@ -354,9 +401,24 @@ def _written_since(workdir: Path, since: float, cap: int = 3000) -> list[Path]:
     return out
 
 
+def _take_result(job: dict, data: dict | None, said: str = "") -> None:
+    """Finish a job from its result line (`said`: anything else it printed)."""
+    data = data or {}
+    if data.get("session_id"):
+        job["session_id"] = data["session_id"]
+    if data and not data.get("is_error") and data.get("subtype") == "success":
+        job["status"] = "done"
+        job["result"] = spoken(data.get("result", "")) or "Done."
+    else:
+        job["status"] = "failed"
+        job["result"] = classify_failure(data.get("result") or said)
+
+
 def _settle(job: dict) -> None:
-    """A job whose process is gone with nobody reading its output: judge it
-    by what it wrote and what its session file says."""
+    """A job whose process is gone with nobody reading its output: its live
+    output has the result; without one, judge it by what it wrote and what its
+    session file says."""
+    data = _parse_output(_read_text(_stream_of(job)))
     workdir = Path(job["workdir"])
     started = float(job.get("started") or 0)
     files = _written_since(workdir, started)
@@ -366,7 +428,9 @@ def _settle(job: dict) -> None:
     index = workdir / "index.html"
     if index.is_file() and index.stat().st_mtime >= started:
         job["visual"] = str(index)
-    if files:
+    if data:
+        _take_result(job, data)
+    elif files:
         job["status"] = "done"
         job["result"] = (spoken(info["result"]) if info and info["result"] else
                          "It finished while I was switched off.")
@@ -380,12 +444,210 @@ def _settle(job: dict) -> None:
     job.pop("proc", None)
 
 
+# ----------------------------------------------------------------------
+# following a build as it runs
+# ----------------------------------------------------------------------
+class _Follower:
+    """Reads a build's live output as it grows, into its BuildReader and
+    telemetry (one span for the build, one for each step)."""
+
+    def __init__(self, job: dict, catch_up: bool = False):
+        self.job, self.catch_up = job, catch_up
+        self.reader = _readers[job["id"]] = BuildReader(bool(job.get("advanced")))
+        self.root = telemetry.start(job["name"], "job", at=job["started"], job=job["id"],
+                                    advanced=bool(job.get("advanced")))
+        self._spans: dict[str, telemetry.Span] = {}
+        self._ended: set[str] = set()
+        self._said = ""
+        self._allowance = None
+        self._over = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True,
+                                        name=f"claude-follow-{job['id']}")
+        self._thread.start()
+
+    def finish(self) -> None:
+        """The build's process has ended: read what's left, then stop."""
+        self._over.set()
+        self._thread.join(10)
+
+    def _loop(self) -> None:
+        half, at, path = b"", 0, _stream_of(self.job)
+        while True:
+            over = self._over.is_set()
+            try:
+                with open(path, "rb") as f:
+                    f.seek(at)
+                    data = f.read()
+            except OSError:
+                data = b""
+            at += len(data)
+            *lines, half = (half + data).split(b"\n")
+            if over and half:
+                lines, half = lines + [half], b""
+            # Catching up after a restart, the lines' own times are the right ones.
+            now = None if self.catch_up else time.time()
+            if data:
+                self.catch_up = False
+            if any([self.reader.feed(line.decode("utf-8", "replace"), now) for line in lines]):
+                self._tell()
+            if over:
+                self.reader.close()
+                self._tell()
+                return
+            self._over.wait(0.1)
+
+    def _tell(self) -> None:
+        r = self.reader
+        if r.allowance and r.allowance is not self._allowance:
+            self._allowance = r.allowance
+            _keep_allowance(r.allowance)
+        for step in r.steps:
+            if step.id in self._ended:
+                continue
+            span = self._spans.get(step.id)
+            if span is None:
+                span = self._spans[step.id] = telemetry.start(
+                    step.tool, "step", parent=self.root, at=step.started or None, step=step.id)
+            if step.status != "running":
+                self._ended.add(step.id)
+                span.end(step.status, at=step.ended, path=step.path, added=step.added,
+                         removed=step.removed, _note=step.note, **({"error": step.error} if step.error else {}))
+        if r.message != self._said:
+            self._said = r.message
+            self.root.event(r.message, private=True)
+
+    def close(self) -> None:
+        """After the job's status is settled."""
+        self.root.end({"cancelled": "stopped", "interrupted": "stopped"}.get(
+            self.job["status"], self.job["status"]), tokens=self.reader.tokens)
+
+
+# ----------------------------------------------------------------------
+# how much of the user's Claude plan is used
+# ----------------------------------------------------------------------
+# Claude Code's live output carries it (rate_limit_event): the share used of
+# the five-hour and weekly windows, and when each starts again. So it's known
+# as of the last build, and the user's own Claude use since isn't in it.
+on_start = None                     # skills/monitor.py: a build has started (its id)
+on_allowance = None                 # jarvis.py: show a warning on the card
+WARN_AT = (0.90, 0.80)
+_WINDOWS = {"five_hour": "this five-hour window", "week": "the week"}
+
+
+def _allowance_file() -> Path:
+    return _STATE_FILE.parent / "claude_allowance.json"
+
+
+def _kept_allowance() -> dict:
+    try:
+        kept = json.loads(_allowance_file().read_text(encoding="utf-8"))
+        return kept if isinstance(kept, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _keep_allowance(fresh: dict) -> None:
+    try:
+        kept = {**_kept_allowance(), **fresh, "read": time.time()}
+        warned = kept.setdefault("warned", {})
+        texts = []
+        for name in _WINDOWS:
+            window = kept.get(name)
+            if not window:
+                continue
+            level = next((w for w in WARN_AT if window["used"] >= w), 0)
+            before = warned.get(name) or {}
+            same = abs(before.get("resets", 0) - window["resets"]) < 600
+            if level > (before.get("level", 0) if same else 0):
+                texts.append(_warning(name, window))
+            if level or not same:
+                warned[name] = {"resets": window["resets"],
+                                "level": max(level, before.get("level", 0) if same else 0)}
+        _allowance_file().write_text(json.dumps(kept, indent=1), encoding="utf-8")
+        for text in texts:
+            print(f"  [claude] {text}")
+            if on_allowance:
+                on_allowance(text)
+    except Exception as e:                  # never at a build's cost
+        print(f"  [claude] couldn't keep the plan's usage: {e}")
+
+
+def _resets(at: float, now: float) -> str:
+    then = dt.datetime.fromtimestamp(at)
+    clock = then.strftime("%I:%M %p").lstrip("0").replace("AM", "a.m.").replace("PM", "p.m.")
+    days = (then.date() - dt.datetime.fromtimestamp(now).date()).days
+    return f"at {clock}" if days <= 0 else f"tomorrow at {clock}" if days == 1 else then.strftime("on %A")
+
+
+def _warning(name: str, window: dict) -> str:
+    what = "5-hour limit" if name == "five_hour" else "weekly limit"
+    return f"Claude: {window['used']:.0%} of the {what} used, resets {_resets(window['resets'], time.time())}"
+
+
+def allowance() -> dict | None:
+    """The plan's windows as last read: {"five_hour": {used, resets}, "week":
+    ..., "read"}; None if no build has reported them yet."""
+    kept = _kept_allowance()
+    return kept if any(name in kept for name in _WINDOWS) else None
+
+
+def check_allowance_at_start() -> None:
+    """A window over 80% that hasn't started again yet is shown once more."""
+    for name in _WINDOWS:
+        window = (allowance() or {}).get(name)
+        if window and window["used"] >= WARN_AT[-1] and window["resets"] > time.time() and on_allowance:
+            on_allowance(_warning(name, window))
+
+
+def allowance_words(now: float | None = None) -> str:
+    """What's used of the user's Claude plan, to say; "" if never read."""
+    kept, now = allowance(), now or time.time()
+    if not kept:
+        return ""
+    live, over = [], []
+    for name, words in _WINDOWS.items():
+        window = kept.get(name)
+        if window and window["resets"] > now:
+            live.append(f"{window['used']:.0%} of {words}, which resets {_resets(window['resets'], now)}")
+        elif window:
+            over.append(words.replace("this ", "the "))
+    minutes = (now - kept["read"]) / 60
+    ago = ("just now" if minutes < 2 else f"{minutes:.0f} minutes ago" if minutes < 90 else
+           f"{minutes / 60:.0f} hours ago" if minutes < 36 * 60 else f"{minutes / 1440:.0f} days ago")
+    out = (f"Of the Claude plan, the user has used {', and '.join(live)}. " if live else "")
+    if over:
+        out += (f"{' and '.join(over).capitalize()} {'have' if len(over) > 1 else 'has'} started again since, "
+                f"so there's no reading for {'them' if len(over) > 1 else 'it'} yet. ")
+    return out + f"That's as of the last build, {ago}; Claude used elsewhere since then isn't counted."
+
+
+def reader_of(job_id: int) -> BuildReader | None:
+    """Every step of a build: live, or from Claude Code's session file."""
+    job = _jobs.get(job_id)
+    if job is None:
+        return None
+    if job_id not in _readers and job["status"] != "running":
+        _readers[job_id] = read_session(
+            _session_dir(job["workdir"]) / f"{job.get('session_id')}.jsonl", bool(job.get("advanced")),
+            since=(job.get("started") or 0) - 2, until=(job.get("finished") or time.time()) + 5)
+    return _readers.get(job_id)
+
+
 def _watch_orphan(job_id: int) -> None:
     """A build that outlived the JARVIS that started it: wait for its
     process to end, then settle and announce it like any other job."""
     job = _jobs[job_id]
+    follower = _Follower(job, catch_up=True)
     while _alive(job) and job["status"] == "running":
-        time.sleep(3)
+        time.sleep(1)
+    follower.finish()
+    try:
+        _announce_orphan(job_id, job)
+    finally:
+        follower.close()
+
+
+def _announce_orphan(job_id: int, job: dict) -> None:
     if job["status"] != "running":        # cancelled meanwhile
         return
     _settle(job)
@@ -456,6 +718,7 @@ def recover(announce_within_hours: float = 24.0) -> None:
         _adopt_folders(announce_after)
     except Exception as e:
         print(f"  [claude] couldn't check earlier jobs: {e}")
+    _forget_streams()
     _save_state()
 
 
@@ -496,28 +759,49 @@ _SESSION_GONE = "No conversation found with session ID"
 
 def _exec(job: dict, exe: str, workdir: Path, timeout: float,
           task: str, resume: str | None) -> tuple[str, str]:
-    proc = subprocess.Popen(
-        build_command(exe, task, resume, session_id=job.get("session_id")),
-        cwd=workdir, env=clean_env(),
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, encoding="utf-8",
-        errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    """Run Claude on a job, its output in the job's file; (output, errors)."""
+    stream = _stream_of(job)
+    stream.parent.mkdir(parents=True, exist_ok=True)
+    job["stream"] = str(stream)
+    errors = stream.with_suffix(".err")
+    with open(stream, "wb") as out, open(errors, "wb") as err:   # the build keeps its own handles
+        proc = subprocess.Popen(
+            build_command(exe, task, resume, session_id=job.get("session_id")),
+            cwd=workdir, env=clean_env(),
+            stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     job["proc"] = proc
     job["pid"] = proc.pid
+    old = job.pop("follower", None)     # the expired session's, when starting fresh
+    if old is not None:
+        old.close()
+    job["follower"] = _Follower(job)
     _save_state()                 # so a restart can find this process again
     try:
-        return proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill(proc)
-        out, err = proc.communicate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
         job["status"] = "failed"
         job["result"] = (f"Claude's job ran past the "
                          f"{int(timeout // 60)} minute limit, so I stopped it.")
-        return out, err
+    job["follower"].finish()
+    return _read_text(stream), _read_text(errors)
 
 
 def _run(job_id: int) -> None:
+    try:
+        _run_job(job_id)
+    finally:
+        follower = _jobs[job_id].pop("follower", None)
+        if follower is not None:
+            follower.close()
+
+
+def _run_job(job_id: int) -> None:
     job = _jobs[job_id]
     workdir = Path(job["workdir"])
     index = workdir / "index.html"
@@ -530,7 +814,7 @@ def _run(job_id: int) -> None:
         exe = find_claude()
         if not exe:
             raise FileNotFoundError("Claude Code isn't installed on this machine.")
-        out, err = _exec(job, exe, workdir, timeout, job["task"], job.get("resume"))
+        out, err = _exec(job, exe, workdir, timeout, job.get("prompt") or job["task"], job.get("resume"))
         if (job.get("resume") and job["status"] == "running"
                 and _SESSION_GONE in (err or "")):
             # The old session has been pruned, but the files are all still
@@ -540,24 +824,18 @@ def _run(job_id: int) -> None:
             job["resume"] = None
             job["session_id"] = str(uuid.uuid4())
             out, err = _exec(job, exe, workdir, timeout,
-                             f"This folder already holds an earlier build of "
-                             f"'{job['name']}'. Look at the existing files "
-                             f"first, then: {job['task']}", None)
+                             f"This folder may already hold an earlier build of "
+                             f"'{job['name']}'. Look at any existing files first. "
+                             + (f"The brief was: {job['brief']}\n\nNow the user wants "
+                                f"this change to it: {job['task']}" if job.get("brief")
+                                else f"Then: {job['task']}"), None)
         data = _parse_output(out)
     except Exception as e:
         job["status"] = "failed"
         job["result"] = f"Couldn't start Claude: {e}"
 
     if job["status"] == "running":          # not cancelled / timed out / crashed
-        if data and data.get("session_id"):
-            job["session_id"] = data["session_id"]
-        if data and not data.get("is_error") and data.get("subtype") == "success":
-            job["status"] = "done"
-            job["result"] = spoken(data.get("result", "")) or "Done."
-        else:
-            job["status"] = "failed"
-            job["result"] = classify_failure(
-                (data or {}).get("result") or err or out)
+        _take_result(job, data, err or _plain(out))
     elif data and data.get("session_id"):
         job["session_id"] = data["session_id"]
 
@@ -574,7 +852,10 @@ def _run(job_id: int) -> None:
 
 
 def _start(task: str, name: str, workdir: Path, kind: str,
-           resume: str | None = None, advanced: bool = False) -> str:
+           resume: str | None = None, advanced: bool = False,
+           prompt: str = "", brief: str = "") -> str:
+    """`prompt`: what Claude is told, when that's more than the task; `brief`:
+    the build's original task, for when its session turns out to be gone."""
     limit = int(_cfg.get("claude_code.max_parallel_jobs", 1))
     busy = running_jobs()
     if len(busy) >= limit:
@@ -594,11 +875,14 @@ def _start(task: str, name: str, workdir: Path, kind: str,
             "session_id": resume or str(uuid.uuid4()),
             "status": "running", "result": "", "visual": None,
             "started": time.time(), "finished": None, "advanced": advanced,
+            **({"prompt": prompt} if prompt else {}), **({"brief": brief} if brief else {}),
         }
     _save_state()       # now, not on finish: JARVIS may be closed before then
     threading.Thread(target=_run, args=(job_id,), daemon=True,
                      name=f"claude-job-{job_id}").start()
     print(f"  [claude] job #{job_id} '{name}' started in {workdir}")
+    if on_start:
+        on_start(job_id)
     if advanced:
         return (f"Started the advanced build #{job_id} '{name}'. It runs in the "
                 f"background, usually a few minutes, and the user is told "
@@ -654,9 +938,45 @@ def refine_claude_job(job: str, instruction: str) -> str:
         if not workdir.is_dir():
             return f"Job '{rec['name']}''s folder no longer exists."
         return _start(instruction, rec["name"], workdir, kind=rec.get("kind", "workspace"),
-                      resume=rec["session_id"])
+                      resume=rec["session_id"], advanced=bool(rec.get("advanced")))
     except Exception as e:
         return f"Couldn't send that to Claude: {e}"
+
+
+def redirect(rec: dict, instruction: str) -> str:
+    """Stop a running build and carry on in the same session with a change.
+    Checked 29 Dec: it follows, but a file it was halfway through isn't saved."""
+    with _lock:
+        rec["status"], rec["result"] = "cancelled", f"Stopped to change it: {instruction[:200]}"
+    _stop(rec)
+    end = time.time() + 15          # its process and its follower, before the next one starts
+    while time.time() < end and (_alive(rec) or (rec.get("proc") is not None and not rec.get("finished"))):
+        time.sleep(0.05)
+    prompt = (f"The user stopped you to change direction: {instruction}\n\nOtherwise carry on with "
+              f"the original task. A file you were in the middle of writing wasn't saved, so check "
+              f"which files exist first.")
+    return _start(instruction, rec["name"], Path(rec["workdir"]), kind=rec.get("kind", "workspace"),
+                  resume=rec.get("session_id"), advanced=bool(rec.get("advanced")), prompt=prompt,
+                  brief=rec.get("brief") or rec["task"])
+
+
+def redirect_claude_job(job: str = "", instruction: str = "") -> str:
+    try:
+        running = running_jobs()
+        rec = _find(job) if str(job or "").strip() else (_jobs[running[0]["id"]] if running else _latest(None))
+        if rec is None:
+            return "No build is running, and none is called that. check_claude_jobs lists them."
+        if not str(instruction or "").strip():
+            return "What should change? Ask the user, then call this again with it."
+        if rec["status"] != "running":
+            return refine_claude_job(str(rec["id"]), instruction)
+        if rec.get("kind") == "project":
+            return (f"'{rec['name']}' is working in the user's own folder, so a change needs their yes: "
+                    f"call cancel_claude_job, then claude_edit_project with the whole new task, which asks them.")
+        started = redirect(rec, instruction)
+        return started.replace("Started", "Redirected: stopped it and started", 1)
+    except Exception as e:
+        return f"Couldn't redirect that build: {e}"
 
 
 def claude_edit_project(folder: str, task: str) -> str:
@@ -673,8 +993,12 @@ def claude_edit_project(folder: str, task: str) -> str:
 
 
 def _progress(job: dict) -> str:
-    """What a running job has written so far: the only live signal there
-    is, since claude -p reports nothing until it finishes."""
+    """What a running job is doing now, from its live output; before its
+    first line, what it has written."""
+    reader = _readers.get(job["id"])
+    if reader and (reader.steps or reader.message):
+        done = sum(x.status == "done" for x in reader.steps)
+        return (f"Right now it's {reader.now(time.time())}; {done} step{'s' if done != 1 else ''} done.")
     try:
         started = job["started"]
         files = [p for p in Path(job["workdir"]).rglob("*")
@@ -688,6 +1012,32 @@ def _progress(job: dict) -> str:
     kb = sum(p.stat().st_size for p in files) // 1024
     return (f"{len(files)} file(s) written so far, {kb} KB in total; latest "
             f"is {newest.name}, changed {ago} s ago.")
+
+
+def usual_time(advanced: bool) -> str:
+    """How long builds like it have taken: all that can be known beforehand."""
+    with _lock:
+        minutes = sorted((j["finished"] - j["started"]) / 60 for j in _jobs.values()
+                      if j["status"] == "done" and j.get("finished") and not j.get("while_off")
+                      and bool(j.get("advanced")) == advanced)
+    minutes = [m for m in minutes if m >= 0.2]
+    if len(minutes) < 2:
+        return ""
+    low, high = max(1, round(minutes[0])), max(1, round(minutes[-1]))
+    return "earlier ones took " + (f"{low} to {high} minutes" if high > low else f"about {low} minutes"
+                                   if low > 1 else "about a minute")
+
+
+def running_now() -> list[str]:
+    """What each running build is doing, in words for the model."""
+    out, now = [], time.time()
+    for j in sorted(running_jobs(), key=lambda j: j["id"]):
+        advanced, usual = bool(j.get("advanced")), usual_time(bool(j.get("advanced")))
+        out.append(f"{'the advanced build' if advanced else 'the build'} '{j['name'].replace('-', ' ')}'"
+                   + (" (never call it Claude)" if advanced else "")
+                   + f": running for {took(now - j['started'])}. {_progress(j)}"
+                   + (f" {usual[0].upper()}{usual[1:]}." if usual else ""))
+    return out
 
 
 def page_of(job: dict) -> Path | None:
@@ -715,7 +1065,6 @@ def check_claude_jobs() -> str:
     if not recent:
         return "No Claude jobs yet."
     now = time.time()
-    limit = float(_cfg.get("claude_code.timeout_minutes", 20)) * 60
     lines = []
     for j in recent:
         if j.get("advanced"):
@@ -724,11 +1073,10 @@ def check_claude_jobs() -> str:
         if j.get("while_off"):
             lines.append(f"(#{j['id']} finished while JARVIS was switched off.)")
         if j["status"] == "running":
-            secs = int(now - j["started"])
-            left = max(0, int(limit - secs))
+            secs, usual = int(now - j["started"]), usual_time(bool(j.get("advanced")))
             lines.append(f"#{j['id']} '{j['name']}': STILL RUNNING, not finished yet "
-                         f"({secs // 60} min {secs % 60} s so far; it may take up to "
-                         f"{left // 60} more min). {_progress(j)} The user is told "
+                         f"({secs // 60} min {secs % 60} s so far; how long is left isn't known"
+                         f"{'; ' + usual if usual else ''}). {_progress(j)} The user is told "
                          f"automatically when it's done.")
         elif j["status"] == "done":
             page = page_of(j)
@@ -789,8 +1137,8 @@ def _thousands(n: int) -> str:
 def claude_usage() -> str:
     """Today's Claude Code work on this laptop, from Claude Code's own
     session records: JARVIS's jobs, and every session (the user's own
-    included, since they draw on the same Pro plan). The plan's remaining
-    allowance isn't readable from outside Claude Code."""
+    included, since they draw on the same Pro plan), and how much of the
+    plan's windows was used as of the last build."""
     start = dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     with _lock:
         jobs = [dict(j) for j in _jobs.values() if (j.get("started") or 0) >= start]
@@ -824,9 +1172,18 @@ def claude_usage() -> str:
                 + (f", {_thousands(mine)} of them for JARVIS's jobs." if mine else "."))
     else:
         body = " No Claude Code session on this laptop has written anything today."
-    return (head + body + " How much of the Pro plan's allowance that leaves isn't readable "
-            "from outside Claude Code: its /usage screen, or the usage page in claude.ai's "
-            "settings, shows it.")
+    plan = allowance_words()
+    return head + body + " " + (plan or (
+        "How much of the Pro plan's allowance that leaves is known after the next build; until "
+        "then Claude Code's /usage screen, or the usage page in claude.ai's settings, shows it."))
+
+
+def _stop(rec: dict) -> None:
+    proc = rec.get("proc")
+    if proc is not None:
+        _kill(proc)
+    elif _alive(rec):                # left running by an earlier session
+        _kill_pid(rec["pid"])
 
 
 def cancel_claude_job(job: str) -> str:
@@ -835,11 +1192,7 @@ def cancel_claude_job(job: str) -> str:
         return f"No running Claude job matching '{job}'."
     rec["status"] = "cancelled"
     rec["result"] = "Cancelled at the user's request."
-    proc = rec.get("proc")
-    if proc is not None:
-        _kill(proc)
-    elif _alive(rec):                # left running by an earlier session
-        _kill_pid(rec["pid"])
+    _stop(rec)
     _save_state()
     return f"Cancelled job #{rec['id']} '{rec['name']}'."
 
@@ -878,6 +1231,16 @@ def register(reg) -> None:
                 ["job", "instruction"]),
             refine_claude_job)
 
+    reg.add("redirect_claude_job",
+            "Change what a build does WHILE it's running: 'use a dark theme instead', "
+            "'tell the build to skip the login page', 'actually, make it 3D'. It stops the "
+            "build and carries on from there with the change. For a finished build use "
+            "refine_claude_job (or build_ui for a UI).",
+            obj({"job": s("The build's name or number. Blank for the running one."),
+                 "instruction": s("The change, as a clear instruction, in full.")},
+                ["instruction"]),
+            redirect_claude_job)
+
     reg.add("claude_edit_project",
             "Have Claude work directly inside one of the user's own existing "
             "folders — a code project to fix, refactor or extend. The user is "
@@ -913,9 +1276,9 @@ def register(reg) -> None:
             cancel_claude_job)
 
     reg.add("claude_usage",
-            "How much Claude has been used today on this laptop: JARVIS's Claude "
-            "jobs (how many, how long) and the tokens every Claude Code session "
-            "wrote today. Use for 'how much Claude have I used today', 'check "
-            "today's Claude usage'. The Pro plan's remaining allowance itself "
-            "can't be read from here: say where the user can see it.",
+            "How much of Claude is used: the share of the plan's five-hour and "
+            "weekly limits as of the last build and when they reset, JARVIS's "
+            "Claude jobs today, and the tokens every Claude Code session wrote "
+            "today. Use for 'how much Claude have I used', 'how much of my "
+            "Claude limit is left', 'when does it reset'.",
             obj({}), claude_usage)

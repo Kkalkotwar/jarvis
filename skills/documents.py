@@ -1089,6 +1089,7 @@ def _draft_and_build(title, brief, target, toc, open_when_done, llm):
         http_options=gemini.long_request(240),      # long writing, not stuck
     )
     started = time.monotonic()
+    background.step("writing it")
     try:
         resp, model = llm.generate(contents=[f"Title: {title}\n\nBrief:\n{brief}"],
                                    config=config, models=chain)
@@ -1099,6 +1100,7 @@ def _draft_and_build(title, brief, target, toc, open_when_done, llm):
     text = _strip_wrapper(getattr(resp, "text", "") or "")
     if not text:
         raise RuntimeError("the writer sent back nothing")
+    background.step("making its figures and equations")
     text, invented = _keep_charts_with_data(text, brief)
     text, converted, removed = _slots_to_figures(text, f"{title}\n{brief}")
     # A model wrote every value in it (material data, targets); in a test it
@@ -1110,6 +1112,8 @@ def _draft_and_build(title, brief, target, toc, open_when_done, llm):
         queued = _pending.pop(_key(target), [])
         _saved_as[_key(target)] = str(saved)
     _remember(saved, title, replaces=target)
+    if queued:
+        background.step("adding what you asked for since")
     results = [_append(saved, content, section, open_when_done=False, at_end_if_no_section=True)
                for content, section in queued]
     opened = open_when_done and open_file(saved)
@@ -1515,6 +1519,7 @@ def _fill_slots(p: Path, llm=None) -> tuple[str, str]:
     slots = [m.group(1) for m in re.finditer(r"\[empty figure slot: (.*?)\]", text)]
     if not slots:
         return f"{p.name} has no empty figure slots.", f"{p.name} had no empty figure slots."
+    background.step(f"planning {len(slots)} figure{'s' if len(slots) != 1 else ''}")
     specs = _plan_slots(text, slots, llm)
     known = _numbers_in(text)
     for i, spec in enumerate(specs):            # a planned chart: the document's numbers only
@@ -1525,7 +1530,11 @@ def _fill_slots(p: Path, llm=None) -> tuple[str, str]:
                 values = []
             if not values or not all(v in known for v in values):
                 specs[i] = _chart_from_tables(text, slots[i]) or {"kind": "remove"}
-    plans = [_render_spec(spec) for spec in specs]
+    plans = []
+    for i, spec in enumerate(specs):
+        background.step(f"computing figure {i + 1} of {len(specs)}")
+        plans.append(_render_spec(spec))
+    background.step("putting them in the document")
     was_open, problem = _release_from_word(p)
     if problem:
         raise RuntimeError(problem)

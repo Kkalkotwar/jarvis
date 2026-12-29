@@ -1103,6 +1103,9 @@ from core.voice_in import sounds_unfinished
 # Whisper's own output (base + speech hint) on finished and cut-off speech,
 # measured on this laptop, plus requests from the voice logs.
 for said, want in (("Open Crow.", False), ("What's my battery at?", False),
+                   # 29 Dec, live: 2.9 s, because it didn't open with the question word
+                   ("Jarvis, what's my battery at?", False), ("Okay Jarvis, what is this for?", False),
+                   ("Hey Jarvis, can you add some figures for?", True), ("Okay, so what is it made of?", False),
                    ("Write a detailed implementation document on generative design "
                     "of a lightweight brake caliper.", False),
                    ("Okay, add a section on manufacturing cost to the document.", False),
@@ -1671,6 +1674,7 @@ class _TalkyBrain:
     @property
     def cancelled(self): return self._cancel.is_set()
     def cancel(self): self._cancel.set()
+    def forget_last_turn(self): self.forgot = True
     def think(self, text, on_text=None, on_tool=None, on_tool_done=None):
         self._cancel.clear()
         end = time.perf_counter() + self.think_delay          # the model's first words
@@ -1693,7 +1697,7 @@ class _TalkyBrain:
 def _voice_turn(user_at=None, heard="Include the load cases.", force_barge_at=None,
                 think_delay=0.0, word_heard=None, tool=None, hud=None,
                 slow=0, acks=None, says=None, request="Explain the brake caliper.",
-                still=None, kinds=None, reacted=False):
+                still=None, kinds=None, reacted=False, during=None):
     """A real turn loop (Jarvis._think_and_speak) with the real EchoGuard and
     SpeechQueue; fake speaker, mic (room noise plus the user from user_at),
     model and Whisper. Runs in real time, a few seconds."""
@@ -1751,6 +1755,8 @@ def _voice_turn(user_at=None, heard="Include the load cases.", force_barge_at=No
                 j.guard.heard = word_heard
             j.guard._barge()
         _th.Timer(force_barge_at, barge).start()
+    if during is not None:
+        _th.Timer(during[0], during[1], args=(j,)).start()
     try:
         j._think_and_speak(request)
     finally:
@@ -1793,6 +1799,24 @@ def _turn_word_check_stop():
     assert j._interruption == "Stop." and j.brain.cancelled and not calls, (j._interruption, calls)
     return "the word check heard 'Stop.': the reply stops at once, no second transcription"
 check("voice turn: a stop word from the word check stops the reply", _turn_word_check_stop)
+
+def _turn_not_the_owner():
+    from core.attention import Attention
+    def verdict(request):               # the voice is judged while the model thinks
+        def judged(j):
+            j.attention = Attention(cfg, voiceprint=True)
+            j._not_the_owner(request)
+        return judged
+    said = "Did you see the match?"
+    j, spk, plays, _c = _voice_turn(request=said, think_delay=1.0, during=(0.4, verdict(said)))
+    assert j._dropped and j.brain.cancelled and j.brain.forgot and not plays, (j._dropped, plays)
+    named = "Jarvis, did you see the match?"
+    j, spk, plays, _c = _voice_turn(request=named, think_delay=1.0, during=(0.4, verdict(named)))
+    assert not j._dropped and len(plays) == 5, ("called by name", plays)
+    j, spk, plays, _c = _voice_turn(request=said, think_delay=0.0, during=(1.2, verdict(said)))
+    assert not j._dropped and len(plays) == 5, ("the answer had begun", plays)
+    return "someone else's words: not a sound; with the name, or once the answer has begun, it carries on"
+check("voice turn: an answer begun for somebody else's voice is dropped unsaid", _turn_not_the_owner)
 
 def _turn_slow_reply():
     acks = {"english": [("One moment, Sir.", None)]}
@@ -2172,7 +2196,7 @@ check("cmd: prompt follows -p", lambda: _assert(cmd[1:3] == ["-p", "build a cube
 check("cmd: restricted, file tools only", lambda: _assert(
     "--restricted" in cmd and cmd[cmd.index("--tools") + 1] == "Read,Write,Edit,Glob,Grep", cmd))
 check("cmd: json output, no prompts", lambda: _assert(
-    "json" in cmd and "none" in cmd and "--resume" not in cmd, cmd))
+    "stream-json" in cmd and "none" in cmd and "--resume" not in cmd, cmd))
 check("cmd: resume adds session", lambda: _assert(
     cc.build_command("claude", "x", resume="abc")[-2:] == ["--resume", "abc"], "no resume"))
 
@@ -4125,7 +4149,7 @@ def _learning_wired():
     conversation's end starts it; "forget this conversation" clears it."""
     calls = []
     j = jv.Jarvis.__new__(jv.Jarvis)
-    j.cfg = _types.SimpleNamespace(assistant_name="Jarvis", address=lambda: "Sir", get=cfg.get)
+    j.cfg = _types.SimpleNamespace(assistant_name="Jarvis", address=lambda: "Sir", get=cfg.get, skill_enabled=lambda _n: False)
     j.learner = _types.SimpleNamespace(heard=lambda t, v=None: calls.append((t, v)),
                                        forget=lambda: calls.append("forget"),
                                        conversation_over=lambda: calls.append("over"))
@@ -4135,10 +4159,10 @@ def _learning_wired():
     j._follow_voice = lambda text: None
     j._voice_in_use, j._turn_lock = _th.Event(), _th.Lock()
     j.brain = _types.SimpleNamespace(think=lambda t: "Right.", reset=lambda: None)
-    wakes, words = [True, True, False], ["I love rain.", "", "Forget this conversation.", "Bye."]
+    wakes, words = ["", None], ["I love rain.", "Bye.", "Forget this conversation.", "Bye."]
     j.ears = _types.SimpleNamespace(prepare=lambda: None, last_timing={},
-                                    wait_for_wake=lambda: wakes.pop(0))
-    def listen():
+                                    wait_for_name=lambda give_up=None: wakes.pop(0))
+    def listen(wait=None):
         text = words.pop(0)
         j._pending_voice = {"verdict": "the owner's"} if text else None
         return text
@@ -4225,7 +4249,7 @@ def _corrected():
     out2, _s, j2, _t = _confirm(_tone(_OWNER_HZ, 2.0), [("No.", _tone(_OWNER_HZ, 0.5))])
     assert out2 is False and j2._correction is None, (out2, j2._correction)
     asked = []
-    j.cfg = _types.SimpleNamespace(assistant_name="Jarvis", address=lambda: "Sir", get=cfg.get)
+    j.cfg = _types.SimpleNamespace(assistant_name="Jarvis", address=lambda: "Sir", get=cfg.get, skill_enabled=lambda _n: False)
     j.learner, j._print_timing, j._pending_voice, j.speech = None, (lambda: None), None, None
     j._follow_voice = lambda text: asked.append((text, (j._turn_voice or {}).get("verdict")))
     j.brain = _types.SimpleNamespace(think=lambda t: "Right.")

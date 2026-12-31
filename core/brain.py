@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from google.genai import types
 
 from core import gemini, greeting, language
-from core import openai_chat
+from core import openai_chat, openrouter
 from core.router import SIMPLE_TOOLS, is_simple, limited_tools
 from core import guests, outside, panels, telemetry
 from core.toolbox import GROUPS, READ_ONLY_TOOLS, Toolbox
@@ -43,6 +43,40 @@ SKIPPED = "NOT RUN: skipped, because the user declined another step of this requ
 _ABOUT_WORK = re.compile(r"\b(?:status|progress|happening|doing|build\w*|built|finish\w*|done|ready|complet\w*|"
                          r"how (?:much|long|far|soon|is|are)|more time|still|monitor|stream\w*|iterat\w*|"
                          r"chang\w*|working|update\w*|going|yet|left)\b", re.I)
+
+
+_ABOUT_ITSELF = re.compile(
+    r"\bopen ?router\b|\b(?:which|what|whose) (?:ai |language )?models?\b(?=[^.?!]*\b(?:you|jarvis|using|running|read|used|we)\b)(?![^.?!]*\bshould i\b)|"
+    r"\b(?:how (?:much|many)|what)\b[^.?!]*\bcredits?\b(?! cards?)[^.?!]*\b(?:left|used?|using|spent|remain\w*|have|will)\b|"
+    r"\bare you (?:using|running on|powered by)\b|\byour (?:model|credits?)\b", re.I)
+
+
+def asks_about_itself(text: str) -> bool:
+    return bool(_ABOUT_ITSELF.search(text or ""))
+
+
+def model_words(model: str) -> str:
+    """"google/gemma-4-31b-it@modelrun/fp4" -> "Gemma 4 31B": fit to be said."""
+    names = {"gpt": "GPT", "oss": "OSS", "deepseek": "DeepSeek", "glm": "GLM", "minimax": "MiniMax"}
+    parts = [p for p in model.split("@")[0].split("/")[-1].split("-") if p != "it" and not re.fullmatch(r"\d{4}", p)]
+    words = [names.get(p) or (p.upper() if re.fullmatch(r"[kvmr]?\d[\d.]*b?", p) else p[:1].upper() + p[1:]) for p in parts]
+    return " ".join(words).replace("GPT OSS", "GPT-OSS")
+
+
+def about_itself(cfg, credit: tuple, spent: float) -> str:
+    """What JARVIS runs on and what credit is left, from its settings. Without
+    it the model named Kimi as what read the screen, and read out raw model
+    names (31 Dec)."""
+    first = lambda chain: model_words(chain[0]) if chain else "none"
+    left, which = credit
+    money = ("How much credit is left isn't known right now." if left is None else
+             f"Left: about {left:.2f} dollars ({'of the monthly limit' if which == 'limit' else 'of the credit'}).")
+    return ("[About yourself, from your own settings and OpenRouter's figures. "
+            f"Talking and doing things: {first(cfg.models)}. Short simple questions: {first(cfg.get('assistant.openrouter.quick') or [])}. "
+            f"Documents and pages: {first(cfg.writing_models)}. Hard problems: {first(cfg.strong_models)}. "
+            f"Reading the screen: {first(cfg.screen_models)}. All through OpenRouter. Hearing the user runs on this laptop and is free; "
+            f"your voice is Microsoft's and free. {money} Used since you started today: about {spent:.2f} dollars. "
+            "Answer from this only, in a sentence or two; what isn't here, say you don't know.]\n\n")
 
 
 def _ignore(_text: str) -> None:
@@ -334,12 +368,10 @@ class Brain:
                 obj({"groups": array("The group names you need.")}, ["groups"]),
                 self._more_tools)
 
-        key = cfg.secret("GEMINI_API_KEY")
-        if not key:
+        if not cfg.secret(cfg.model_key):
             raise RuntimeError(
-                "No GEMINI_API_KEY found. Copy .env.example to .env and "
-                "paste your key from https://aistudio.google.com"
-            )
+                f"No {cfg.model_key} found. Copy .env.example to .env and paste your key from "
+                + ("https://openrouter.ai/keys" if cfg.service == "openrouter" else "https://aistudio.google.com"))
         # Shared with look_at_screen, and fails over to assistant.fallback_models
         # whenever Google says the main model is busy. See core/gemini.py.
         self.llm = gemini.shared(cfg)
@@ -482,13 +514,16 @@ class Brain:
                     and is_simple(user_text, after_simple=last == "simple"))
 
     def _limited_ok(self) -> bool:
-        return self.second is not None and bool(self.cfg.get("assistant.limited_mode", True))
+        # OpenRouter: only its strict hosts, so with none of them free it says so.
+        return (self.second is not None and self.cfg.service != "openrouter"
+                and bool(self.cfg.get("assistant.limited_mode", True)))
 
     def _ask_second(self, mode: str, user_text: str):
         """One call to the second service, in _call_model's shape; None hands
         the turn to Google (simple) or gives up (limited). It never gets the
         remembered facts, and only the tools core/router.py names."""
         cfg = self.cfg
+        options = cfg.get("assistant.second.options") or {}
         every = self._shown(self.registry.schemas())
         turns = [i for i, m in enumerate(self.messages) if m["role"] == "user" and "said" in m]
         start = turns[-1]
@@ -496,7 +531,9 @@ class Brain:
             tools = [t for t in every if t["name"] in SIMPLE_TOOLS]
             tools.append(_ASK_GOOGLE)
             model, keep = cfg.get("assistant.second.simple_model"), 0
-            if model == cfg.get("assistant.second.backup_model"):
+            if cfg.service == "openrouter":
+                model, options = openrouter.quick(cfg)
+            elif model == cfg.get("assistant.second.backup_model"):
                 keep = int(cfg.get("assistant.second.keep_for_outages", 30))
         else:
             tools = limited_tools(every, cfg.get("safety.confirm_before", []) or [])
@@ -536,7 +573,7 @@ class Brain:
                 model, system, messages, tools,
                 timeout=float(cfg.get(f"assistant.second.{mode}_timeout_seconds",
                                       4 if mode == "simple" else 15)),
-                options=cfg.get("assistant.second.options") or {})
+                options=options)
             status = "done"
         except openai_chat.Busy as e:
             span.event(str(e)[:120], level="warn")
@@ -1017,6 +1054,12 @@ class Brain:
         recent = [m["groups"] for m in self.messages if "groups" in m][-2:]
         self._groups = own.union(*recent)
         under_way = "" if guest else self._under_way(user_text)      # the second service can't have it
+        if not guest and self.cfg.service == "openrouter" and asks_about_itself(user_text):
+            try:
+                client = self.llm.client
+                under_way += about_itself(self.cfg, client.left(), client.spent)
+            except Exception as e:              # never at the cost of a turn
+                print(f"   [model] {e}")
         mode = "simple" if not under_way and self._wants_simple(user_text, notes) else "google"
         self.messages.append({"role": "user", "content": content, "groups": sorted(own),
                               "mode": mode,
@@ -1660,7 +1703,8 @@ class Brain:
     def _all_busy(self, e) -> str:
         """Every model busy: which ones and for how long is said in English only."""
         addr = self.cfg.address()
-        return e.spoken(addr) if self.language == "english" else (
+        no_credit = any(gemini.status_of(x) == gemini.NO_CREDIT for _m, x in e.failures)     # core/lines.py has it
+        return e.spoken(addr) if self.language == "english" or no_credit else (
             f"I couldn't reach my model just now, {addr}. Ask me again in a moment.")
 
     @staticmethod
@@ -1685,7 +1729,8 @@ class Brain:
                     f"out garbled. Ask me again.")
         if cand is None or any(k in why for k in ("SAFETY", "PROHIBITED", "BLOCKLIST",
                                                   "SPII", "RECITATION")):
-            return f"Google's filters blocked that reply, {addr}."
+            whose = "The model's" if self.cfg.service == "openrouter" else "Google's"
+            return f"{whose} filters blocked that reply, {addr}."
         return f"I didn't get an answer back that time, {addr}. Ask me again."
 
     def reset(self) -> None:

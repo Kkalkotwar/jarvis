@@ -35,6 +35,12 @@ LINES: dict[str, dict[str, str]] = {
         _H: "ज़रूर। जब ज़रूरत हो, {name} बोलिएगा।", _M: "नक्की. गरज लागली की {name} म्हणा."},
     "Standing by, {addr}.": {_H: "मैं यहीं हूँ, {addr}।", _M: "मी इथेच आहे, {addr}."},
     "Yes, {addr}?": {_H: "जी, {addr}?", _M: "हो, {addr}?"},
+    "My {service} credit has run out, {addr}. Top it up and I'm back.": {
+        _H: "{addr}, मेरा {service} का क्रेडिट ख़त्म हो गया है। उसे भर दीजिए, मैं वापस आ जाऊँगा।",
+        _M: "{addr}, माझं {service} चं क्रेडिट संपलं आहे. ते भरा, म्हणजे मी परत येतो."},
+    "I've reached the spending limit on my OpenRouter key, {addr}. Raise it there and I'm back.": {
+        _H: "{addr}, मेरी ओपन राउटर की खर्च की सीमा पूरी हो गई है। उसे बढ़ा दीजिए, मैं वापस आ जाऊँगा।",
+        _M: "{addr}, माझी ओपन राउटरची खर्चाची मर्यादा संपली आहे. ती वाढवा, म्हणजे मी परत येतो."},
     "Context cleared.": {_H: "पिछली बातचीत भुला दी।", _M: "मागचं बोलणं विसरलो."},
     # -- meeting somebody (Jarvis._learn_voice) --
     "{name}, I'd keep a few numbers that describe your voice, only on this laptop, so I can know you by it. "

@@ -21,6 +21,7 @@ edge-tts's ordinary one-connection-per-sentence path for that sentence.
 from __future__ import annotations
 
 import asyncio
+import queue
 import threading
 import time
 from xml.sax.saxutils import escape
@@ -49,6 +50,66 @@ def split_message(kind: str, data) -> tuple[dict, bytes]:
         raw, payload = data[2:2 + size], data[2 + size:]
     headers = dict(line.split(b":", 1) for line in raw.split(b"\r\n") if b":" in line)
     return headers, payload
+
+
+class TwoLines:
+    """Two connections to the voice service, used like one. A new sentence
+    sometimes waits 1 to 2 s for its first sound, at random (31 Dec: "making the
+    voice" was over a second in 36 of 58 answers). Not here within `after`
+    seconds: the other line is asked too, and the first to have it wins. On 12
+    sentences the slowest quarter went from over 2.2 s to over 1.1 s."""
+
+    def __init__(self, first, second, after: float = 0.6):
+        self.lines, self.after = [first, second], after
+        self._busy = {id(first): 0, id(second): 0}
+        self._guard = threading.Lock()
+
+    @property
+    def is_open(self) -> bool:
+        return any(line.is_open for line in self.lines)
+
+    @property
+    def connects(self) -> int:
+        return sum(line.connects for line in self.lines)
+
+    def open(self) -> None:
+        for line in self.lines:
+            line.open()
+
+    def close(self) -> None:
+        for line in self.lines:
+            line.close()
+
+    def _ask(self, line, args, out: queue.Queue) -> None:
+        with self._guard:
+            self._busy[id(line)] += 1
+
+        def run() -> None:
+            try:
+                answer = line.synthesize(*args)
+            except BaseException as e:
+                answer = e
+            with self._guard:
+                self._busy[id(line)] -= 1
+            out.put(answer)
+        threading.Thread(target=run, daemon=True, name="voice-line").start()
+
+    def synthesize(self, text: str, voice: str, rate: str = "+0%", pitch: str = "+0Hz") -> bytes:
+        with self._guard:               # one still busy with a lost sentence comes second
+            order = sorted(self.lines, key=lambda line: self._busy[id(line)])
+        args, out = (text, voice, rate, pitch), queue.Queue()
+        self._ask(order[0], args, out)
+        asked = 1
+        try:
+            answer = out.get(timeout=self.after)
+        except queue.Empty:
+            self._ask(order[1], args, out)
+            asked, answer = 2, out.get()
+        if isinstance(answer, BaseException) and asked == 2:
+            answer = out.get()
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
 
 class LiveVoice:

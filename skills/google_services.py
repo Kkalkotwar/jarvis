@@ -29,6 +29,8 @@ import threading
 import time
 import webbrowser
 from email.mime.text import MIMEText
+from http.client import HTTPException
+from ssl import SSLError
 from pathlib import Path
 
 from core.config import Config, path_is_allowed
@@ -199,23 +201,45 @@ class _Connections:
     """Open connections to Google, each used by one request at a time
     (httplib2 isn't thread-safe) and then kept for the next, whichever thread
     it's on. One per thread, as before, was a new connection every turn: each
-    turn has a thread of its own."""
+    turn has a thread of its own.
 
-    def __init__(self, creds):
+    Something on this laptop cuts a connection that has been quiet for two to
+    three minutes (measured 31 Dec), and the request that finds out fails in
+    0.003 s: "couldn't read your calendar", twice "couldn't read your email".
+    So one that failed is thrown away, a reading request is asked again on a new
+    one, and what changes or sends something never starts on an old one (nor is
+    it ever repeated: it may have arrived)."""
+
+    OLD = 45.0                              # seconds unused
+
+    def __init__(self, creds, new=None, clock=time.monotonic):
         self.credentials = creds
-        self._free: list = []               # append and pop are atomic
+        self._new, self._clock = new or self._open_one, clock
+        self._free: list = []               # (connection, last used); append and pop are atomic
 
-    def request(self, *args, **kwargs):
+    def _open_one(self):
+        import google_auth_httplib2
+        from googleapiclient.http import build_http
+        return google_auth_httplib2.AuthorizedHttp(self.credentials, http=build_http())
+
+    def request(self, uri, method="GET", *args, **kwargs):
+        reading = str(method).upper() == "GET"
         try:
-            http = self._free.pop()         # the last one used: the likeliest still open
+            http, used = self._free.pop()   # the last one used: the likeliest still open
+            kept = reading or self._clock() - used <= self.OLD
         except IndexError:
-            import google_auth_httplib2
-            from googleapiclient.http import build_http
-            http = google_auth_httplib2.AuthorizedHttp(self.credentials, http=build_http())
+            kept = False
+        if not kept:
+            http = self._new()
         try:
-            return http.request(*args, **kwargs)
-        finally:
-            self._free.append(http)
+            answer = http.request(uri, method, *args, **kwargs)
+        except (ConnectionError, SSLError, HTTPException):      # not a timeout: that one was waited for
+            if not (kept and reading):
+                raise
+            http = self._new()
+            answer = http.request(uri, method, *args, **kwargs)
+        self._free.append((http, self._clock()))
+        return answer
 
 
 def _pooled_request(creds):
@@ -231,6 +255,9 @@ def _pooled_request(creds):
 def _fail(what: str, e: Exception) -> str:
     if isinstance(e, NotSignedIn):
         return str(e)
+    if isinstance(e, (OSError, HTTPException)) and not getattr(e, "resp", None):
+        return (f"Couldn't {what}: the connection to Google dropped. Why isn't known, so don't guess; "
+                "the sign-in is fine and trying again usually works.")
     text = str(e)
     m = re.search(r'"message":\s*"([^"]+)"', text) or re.search(r"returned \"([^\"]+)\"", text)
     return f"Couldn't {what}: {m.group(1) if m else text[:200]}"

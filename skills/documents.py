@@ -30,6 +30,7 @@ from core.config import Config, known_folders, path_is_allowed
 from skills.registry import boolean, integer, obj, s
 
 _cfg = Config()
+_reg = None                             # the registry, for the user's words this turn
 
 FORMAT = """\
 # Section, ## Subsection, ### Sub-subsection (the title is added for you)
@@ -216,6 +217,18 @@ def chart_png(spec: dict, out_dir: Path | None = None) -> Path:
 
 
 # ---------------------------------------------------------------------------
+def _usual_maths(text: str) -> str:
+    """Some models write maths as \\( x \\) and \\[ x \\] whatever they're told
+    (31 Dec: raw LaTeX all over a draft). Code is left alone."""
+    out = []
+    for i, piece in enumerate(re.split(r"(^```.*?^```)", text, flags=re.S | re.M)):
+        if i % 2 == 0:
+            piece = re.sub(r"\\\[(.+?)\\\]", lambda m: f"$$ {' '.join(m[1].split())} $$", piece, flags=re.S)
+            piece = re.sub(r"\\\((.+?)\\\)", lambda m: f"${m[1].strip()}$", piece)
+        out.append(piece)
+    return "".join(out)
+
+
 class _Builder:
     """Turns the dialect into Word content, appended to `doc`."""
 
@@ -242,7 +255,7 @@ class _Builder:
 
     # ---- the parser ----------------------------------------------------
     def render(self, text: str) -> None:
-        lines = text.replace("\r\n", "\n").split("\n")
+        lines = _usual_maths(text.replace("\r\n", "\n")).split("\n")
         para: list[str] = []
         caption = None
         i = 0
@@ -1075,7 +1088,7 @@ def _draft_and_build(title, brief, target, toc, open_when_done, llm):
     from core import gemini
 
     llm = llm or gemini.shared(_cfg)
-    chain = list(_cfg.get("assistant.reasoning_models") or []) or _cfg.models
+    chain = _cfg.writing_models
     level = str(_cfg.get("assistant.reasoning_thinking", "low")).upper()
     config = types.GenerateContentConfig(
         system_instruction=DRAFTER.format(
@@ -1095,8 +1108,7 @@ def _draft_and_build(title, brief, target, toc, open_when_done, llm):
                                    config=config, models=chain)
     except gemini.AllModelsBusy as e:
         # Spoken when it's announced: one plain sentence, not the model list.
-        raise RuntimeError("Google's stronger models were all busy. Ask me again in a "
-                           f"few minutes. ({e})") from None
+        raise RuntimeError(f"{e.spoken(_cfg.address())} ({e})") from None
     text = _strip_wrapper(getattr(resp, "text", "") or "")
     if not text:
         raise RuntimeError("the writer sent back nothing")
@@ -1132,6 +1144,36 @@ def _draft_and_build(title, brief, target, toc, open_when_done, llm):
 
 
 # ---------------------------------------------------------------------------
+_COUNT = {w: i for i, w in enumerate("one two three four five six seven eight nine ten".split(), 1)}
+_N = r"(\d{1,2}|" + "|".join(_COUNT) + r")"
+_PAGES = re.compile(rf"\b(?:{_N}\s*(?:to|or|-|–)\s*)?{_N}[\s-]+(?:full\s+)?pages?\b", re.I)
+_WRITE_ON = re.compile(r"\b(?:write|create|make|prepare|draft|generate|build)\b[^.?!]*\b(?:document|report|paper|essay|article|"
+                       r"write-?up)\b[^.?!]*\b(?:on|about|explaining|describing|regarding|covering|for)\b", re.I)
+_AS_IT_IS = re.compile(r"\b(?:save|put|paste|copy|turn|convert)\b|\b(?:this|that|these|it|above)\b|"
+                       r"\b(?:short|brief|quick|small|simple|tiny|note|one[- ]line\w*|summary|letter|list)\b", re.I)
+WORDS_A_PAGE = 450
+
+
+def pages_asked(words: str) -> int:
+    """How many pages the user asked for ("a two page document"), 0 if they didn't say."""
+    m = _PAGES.search(words or "")
+    n = m.group(2).lower() if m else ""
+    return _COUNT.get(n) or (int(n) if n.isdigit() else 0)
+
+
+def too_short(content: str, asked: str) -> bool:
+    """The everyday model wrote it itself, and far shorter than what was asked
+    for: a job for the writing models. On 31 Dec two pages came out as one."""
+    pages, words = pages_asked(asked), len((content or "").split())
+    if pages:
+        return words < 0.7 * pages * WORDS_A_PAGE
+    return words < 400 and bool(_WRITE_ON.search(asked or "")) and not _AS_IT_IS.search(asked or "")
+
+
+def length_line(pages: int) -> str:
+    return f"Length: {pages} page{'s' if pages != 1 else ''}, so about {pages * WORDS_A_PAGE} words, no less."
+
+
 def create_document(title: str, content: str = "", brief: str = "", file_name: str = "",
                     folder: str = "", table_of_contents: bool = False,
                     open_when_done: bool = True) -> str:
@@ -1139,6 +1181,13 @@ def create_document(title: str, content: str = "", brief: str = "", file_name: s
     target, why = _target(title, file_name, folder)
     if target is None:
         return why
+    asked = str(getattr(_reg, "user_text", "") or "")
+    if content.strip() and too_short(content, asked):
+        brief = f"{brief}\n\nA first sketch, to be written out in full:\n{content}".strip()
+        content = ""
+    if brief.strip():
+        brief = "\n\n".join(p for p in (f"What the user asked for, in their words: {asked}" if asked else "", brief.strip(),
+                                        length_line(pages_asked(asked)) if pages_asked(asked) else "") if p)
     if content.strip():
         try:
             saved, summary = _build(title, content, target, table_of_contents)
@@ -1384,7 +1433,7 @@ def _plan_slots(text: str, slots: list[str], llm=None) -> list[dict]:
         from core import gemini
 
         llm = llm or gemini.shared(_cfg)
-        chain = list(_cfg.get("assistant.reasoning_models") or []) or _cfg.models
+        chain = _cfg.writing_models
         config = types.GenerateContentConfig(
             system_instruction=PLANNER.format(kinds=_figure_kinds_help()),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
@@ -1661,8 +1710,8 @@ def _warm_up() -> None:
 
 
 def register(reg) -> None:
-    global _memory
-    _memory = reg.memory
+    global _memory, _reg
+    _memory, _reg = reg.memory, reg
     reg.add("create_document",
             "Make a NEW Word document (.docx), save it and open it. Only when the user "
             "asks for a new document: to add to, update or extend one that exists "

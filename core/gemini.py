@@ -13,6 +13,9 @@ directly. Everything goes through Gemini.generate(), which:
 
 One instance per process (shared()), so a model the brain found busy is
 skipped by look_at_screen too.
+
+Since 31 Dec 2026 the models may be OpenRouter's instead (assistant.service):
+core/openrouter.py answers in Google's shapes, and everything here is the same.
 """
 
 from __future__ import annotations
@@ -31,7 +34,9 @@ from core import telemetry
 #   404 retired, or not offered to this key     408 / 504 deadline
 #   429 quota (counted per model on the free tier)
 #   500 / 502 / 503 server trouble ("high demand")
-TRANSIENT_CODES = {404, 408, 429, 500, 502, 503, 504}
+#   402 the prepaid credit is used up
+TRANSIENT_CODES = {402, 404, 408, 429, 500, 502, 503, 504}
+NO_CREDIT = 402             # the whole account: no use asking its other models
 
 # Google's documented placeholder for replaying a function call that a
 # *different* model produced (after a mid-conversation failover). Gemini 3
@@ -96,6 +101,11 @@ def error_label(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def _benched(seconds: float) -> str:
+    return (f"benched {seconds / 60:.0f} min, " if seconds >= 60 else
+            f"resting {seconds:.0f} s, " if seconds > 0 else "")
+
+
 class AllModelsBusy(RuntimeError):
     """Every model in the chain was busy, out of quota or timed out."""
 
@@ -110,6 +120,16 @@ class AllModelsBusy(RuntimeError):
         count = _NUMBERS[n] if n < len(_NUMBERS) else str(n)
         models = "model" if n == 1 else "models"
         codes = {status_of(e) for _, e in self.failures}
+        ours = any(getattr(e, "service", "") == "openrouter" for _, e in self.failures)
+        if NO_CREDIT in codes:
+            if any(getattr(e, "why", "") == "limit" for _, e in self.failures):
+                return (f"I've reached the spending limit on my OpenRouter key, {address}. "
+                        "Raise it there and I'm back.")
+            return (f"My {'OpenRouter' if ours else 'Google'} credit has run out, {address}. "
+                    "Top it up and I'm back.")
+        if ours or any("@" in m for m, _e in self.failures):
+            return (f"None of the hosts I'm allowed to use is answering right now, {address}. "
+                    "I haven't sent it anywhere else. Give it a minute and ask again.")
         if codes == {429}:
             return (f"I've hit Gemini's free-tier rate limit, {address}, on all "
                     f"{count} {models} I'm set up with. It usually resets within "
@@ -129,9 +149,13 @@ class Gemini:
         timeout = float(cfg.get("assistant.request_timeout_seconds", 20))
         # The SDK also sends this deadline to the server, which then answers
         # 504 at the deadline instead of leaving the request hanging.
-        self.client = genai.Client(
-            api_key=cfg.secret("GEMINI_API_KEY"),
-            http_options=types.HttpOptions(timeout=int(timeout * 1000)))
+        if cfg.service == "openrouter":
+            from core import openrouter
+            self.client = openrouter.Client(cfg.secret(cfg.model_key), timeout)
+        else:
+            self.client = genai.Client(
+                api_key=cfg.secret(cfg.model_key),
+                http_options=types.HttpOptions(timeout=int(timeout * 1000)))
         self._lock = threading.Lock()
         # Ask the next model too when a streamed reply has sent nothing for
         # this long (stream(); 0 turns it off).
@@ -139,6 +163,9 @@ class Gemini:
         # A model that has just lost to the next one is likely slow again: for a
         # few minutes that one is asked sooner (30 Dec: 6 s of silence, ten times).
         self.hedge_slow = float(cfg.get("assistant.hedge_when_slow_seconds", 2.5))
+        if cfg.service == "openrouter":         # its everyday model starts within a second (31 Dec)
+            self.hedge_after = float(cfg.get("assistant.openrouter.hedge_after_seconds", 2.0))
+            self.hedge_slow = min(self.hedge_slow, 1.2)
         self._slow: dict[str, float] = {}       # model -> until when (monotonic)
         # model -> (monotonic time it's allowed first again, strikes in a row)
         self._bench: dict[str, tuple[float, int]] = {}
@@ -204,6 +231,14 @@ class Gemini:
             return all(self._bench.get(m, (0.0, 0))[0] > now for m in self.cfg.models)
 
     def _bench_model(self, model: str, exc: BaseException) -> float:
+        if status_of(exc) == NO_CREDIT:         # not this model's doing
+            return 0.0
+        rest = getattr(exc, "rest", None)       # it knows itself how long
+        if rest is not None:
+            if rest > 0:
+                with self._lock:
+                    self._bench[model] = (time.monotonic() + rest, self._bench.get(model, (0.0, 0))[1])
+            return rest
         base = float(self.cfg.get("assistant.model_cooldown_seconds", 300))
         with self._lock:
             strikes = self._bench.get(model, (0.0, 0))[1] + 1
@@ -252,7 +287,9 @@ class Gemini:
                 telemetry.note(f"{model}: {error_label(e)}, trying the next model", level="warn")
                 if self.verbose:
                     print(f"   [model] {model}: {error_label(e)}"
-                          f" - benched {wait / 60:.0f} min, trying the next model")
+                          f" - {_benched(wait)}trying the next model")
+                if status_of(e) == NO_CREDIT:
+                    break
                 continue
             self._used()
             self._clear(model)
@@ -374,7 +411,9 @@ class Gemini:
                         still = (f"still waiting for {waiting[0]}" if waiting
                                  else "trying the next model")
                         print(f"   [model] {attempt['model']}: {error_label(err)}"
-                              f" - benched {wait / 60:.0f} min, {still}")
+                              f" - {_benched(wait)}{still}")
+                    if status_of(err) == NO_CREDIT:
+                        queued.clear()
                 if (running == 0 and fatal is None and queued
                         and time.monotonic() - start <= give_up):
                     launch(queued.pop(0))

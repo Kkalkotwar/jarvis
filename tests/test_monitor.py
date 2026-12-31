@@ -14,6 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 for _key in ("GROQ_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"):
     os.environ[_key] = ""
+os.environ["OPENROUTER_API_KEY"] = ""
+os.environ["JARVIS_SERVICE"] = "google"    # written for Gemini's chain; OpenRouter has its own
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 try:

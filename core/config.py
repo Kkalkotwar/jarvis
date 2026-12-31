@@ -94,10 +94,44 @@ class Config:
         return self.get("assistant.model", "gemini-3.1-flash-lite")
 
     @property
+    def service(self) -> str:
+        """Who runs the models: "openrouter" or "google" (assistant.service).
+        JARVIS_SERVICE in the environment wins: the tests use it."""
+        name = os.getenv("JARVIS_SERVICE") or self.get("assistant.service") or "google"
+        return str(name).strip().lower()
+
+    @property
+    def model_key(self) -> str:
+        """The name of the key that service needs in .env."""
+        return "OPENROUTER_API_KEY" if self.service == "openrouter" else "GEMINI_API_KEY"
+
+    def _chain(self, job: str) -> list[str]:
+        return list(self.get(f"assistant.openrouter.{job}") or []) if self.service == "openrouter" else []
+
+    @property
     def models(self) -> list[str]:
-        """The main model, then its stand-ins for when Google turns it away."""
+        """The main model, then its stand-ins for when it's turned away."""
+        if self.service == "openrouter":
+            return self._chain("everyday")
         chain = [self.model, *(self.get("assistant.fallback_models", []) or [])]
         return list(dict.fromkeys(m for m in chain if m))
+
+    @property
+    def strong_models(self) -> list[str]:
+        """For hard problems."""
+        if self.service == "openrouter":
+            return self._chain("strong") or self.models
+        return list(self.get("assistant.reasoning_models") or []) or self.models
+
+    @property
+    def writing_models(self) -> list[str]:
+        """For documents and pages: long work in the background."""
+        return self._chain("writing") or self.strong_models
+
+    @property
+    def screen_models(self) -> list[str]:
+        """The ones that can see (look_at_screen)."""
+        return self._chain("screen") or self.models
 
     @property
     def data_dir(self) -> Path:

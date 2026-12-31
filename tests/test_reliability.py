@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # replace a variable that is already set, so an empty one keeps them out.
 for _key in ("GROQ_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"):
     os.environ[_key] = ""
+os.environ["OPENROUTER_API_KEY"] = ""
+os.environ["JARVIS_SERVICE"] = "google"    # written for Gemini's chain; OpenRouter has its own
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 try:
@@ -108,6 +110,12 @@ size = lambda schemas: sum(len(t["description"]) + len(str(t["parameters"])) for
 check("the always-sent tools are under a quarter of the whole",
       size(box.schemas(set())) < size(reg.schemas()) / 4,
       f"{size(box.schemas(set()))} of {size(reg.schemas())}")
+
+for said, group in (("कोई नया ईमेल आया है क्या?", "mail"), ("कल मेरी कौन सी मीटिंग है?", "calendar"), ("आज की ख़बरें सुनाओ", "web"),
+                    ("मेरे रिमाइंडर बताओ", "reminders"), ("डेस्कटॉप पर कौन सी फ़ाइलें हैं?", "files"), ("ये दस्तावेज़ पढ़ो", "documents"),
+                    ("मेरे लिए एक डैशबोर्ड बनाओ", "screens"), ("पुणे से नासिक का रास्ता दिखाओ", "maps"), ("मेल वाचून दाखव", "mail")):
+    check(f"in Hindi or Marathi too: {group}", group in Toolbox.pick(said), Toolbox.pick(said))
+check("an ordinary Hindi question brings nothing extra", Toolbox.pick("तुम कैसे हो?") == set(), Toolbox.pick("तुम कैसे हो?"))
 
 print("\n=== 2. simple questions, and what the backup model may do ===")
 from core.router import LIMITED_TOOLS, SIMPLE_TOOLS, is_simple, limited_tools

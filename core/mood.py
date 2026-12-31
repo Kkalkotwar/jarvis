@@ -135,13 +135,13 @@ def voice_of(feelings: dict[str, float], base: Manner = CALM, last: Manner | Non
 
 
 # -- in the words --------------------------------------------------------
-_ONE = r"[a-z]+(?:\s+\d*\.?\d+)?"
+_ONE = r"[a-z]+(?:\s*\d*\.?\d+)?"
 _MARK = re.compile(rf"\[\s*(?:mood:\s*)?({_ONE}(?:\s*,\s*{_ONE})*)\s*\]", re.I)
 _MAYBE = re.compile(r"\[\s*(?:[a-z][a-z0-9.,:\s]{0,60})?$", re.I)
 # The notes JARVIS puts in front of a message. A model copied "[Now: Wednesday
 # 30 December...]" to the start of its answer, and it was read out (30 Dec).
 _NOTES = (r"\[\s*(?:Now:|JARVIS check|Background updates|Running in the background|What you remember|Speaking now|"
-          r"Looked up|Outside text|People you know|An earlier answer)")
+          r"Looked up|Outside text|People you know|An earlier answer|You ran |conversation (?:ends?|over)|end of )")
 _NOTE = re.compile(_NOTES + r"[^\[\]]*\]\s*", re.I)
 _NOTE_OPEN = re.compile(_NOTES + r"[^\[\]]*$", re.I)
 
@@ -180,7 +180,7 @@ class Marks:
             self._eat = self._after_space
             felt = {}
             for one in m.group(1).lower().split(","):
-                name, _, amount = one.strip().partition(" ")
+                name, amount = re.fullmatch(r"([a-z]*)\s*(.*)", one.strip()).groups()
                 if name in FEELINGS:
                     felt[name] = min(1.0, float(amount)) if amount.strip() else 0.5
             if felt or m.group(1).lower().startswith(("calm", "neutral")):

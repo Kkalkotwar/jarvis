@@ -109,6 +109,10 @@ def close_app(name: str) -> str:
     try:
         import psutil
 
+        from skills import visuals
+        if page := visuals.close_page(name):            # one of JARVIS's own
+            return f"Closed the page {page}."
+
         killed = 0
         needle = name.strip().lower()
         for p in psutil.process_iter(["name"]):
@@ -120,7 +124,8 @@ def close_app(name: str) -> str:
                 except Exception:
                     pass
         return f"Closed {killed} process(es) matching '{name}'." if killed \
-            else f"Nothing running that matches '{name}'."
+            else (f"NOT closed: no program or page called '{name}' is open. Tell the user nothing was "
+                  "closed; never say it was.")
     except Exception as e:
         return f"Couldn't close it: {e}"
 
@@ -137,13 +142,69 @@ def open_url(url: str) -> str:
 # ======================================================================
 # System state
 # ======================================================================
+def _all_processes() -> list[tuple[int, str, float, int]]:
+    """Every process as (id, name, seconds of processor time so far, bytes of
+    memory), all in one question to Windows (a few ms). psutil opens each one,
+    and the security software looks at every opening: 4 s on a good day, 15.8
+    on 31 Dec. The layout is SYSTEM_PROCESS_INFORMATION, 64-bit."""
+    import ctypes
+    import struct
+
+    ask, size = ctypes.windll.ntdll.NtQuerySystemInformation, 1 << 20
+    while True:
+        buf, need = ctypes.create_string_buffer(size), ctypes.c_ulong(0)
+        status = ask(5, buf, size, ctypes.byref(need)) & 0xFFFFFFFF
+        if status == 0:
+            break
+        if status != 0xC0000004 or size > 1 << 26:      # anything but "too small"
+            raise OSError(f"NtQuerySystemInformation: {status:#x}")
+        size = max(size * 2, need.value + 65536)
+    base, at, rows = ctypes.addressof(buf), 0, []
+    while True:
+        step, = struct.unpack_from("<I", buf, at)
+        user, kernel, length = struct.unpack_from("<qqH", buf, at + 40)
+        text, = struct.unpack_from("<Q", buf, at + 64)
+        pid, = struct.unpack_from("<Q", buf, at + 80)
+        memory, = struct.unpack_from("<Q", buf, at + 144)
+        name = ctypes.wstring_at(text, length // 2) if text and base <= text < base + size else ""
+        rows.append((pid, name, (user + kernel) / 1e7, memory))
+        if not step:
+            return rows
+        at += step
+
+
+def _busiest_programs(n: int) -> list[dict]:
+    """The busiest over one second, a program's processes counted together
+    (a browser is thirty of them)."""
+    import time
+
+    before, t = {r[0]: r[2] for r in _all_processes()}, time.perf_counter()
+    time.sleep(1.0)
+    after, share = _all_processes(), (time.perf_counter() - t) * (os.cpu_count() or 1)
+    totals: dict[str, list] = {}
+    for pid, name, used, memory in after:
+        if pid == 0 or not name:
+            continue                                    # spare CPU, not a program
+        row = totals.setdefault(name.lower(), [name, 0.0, 0])
+        row[1] += max(0.0, used - before.get(pid, used))
+        row[2] += memory
+    rows = [{"name": name, "cpu": round(100 * used / share, 1), "memory_gb": round(memory / 1e9, 2)}
+            for name, used, memory in totals.values()]
+    return sorted(rows, key=lambda r: (r["cpu"], r["memory_gb"]), reverse=True)[:n]
+
+
 def _busiest_processes(n: int = 5) -> list[dict]:
-    """Top processes by CPU and memory. Slow on this laptop (reading each
-    process costs about 4 s in total, likely the security software), so
-    only on request. CPU needs two readings: a first read always says 0%."""
+    """Top programs by CPU and memory. Elsewhere than on Windows, through
+    psutil, which needs two readings: a first read always says 0%."""
     import time
 
     import psutil
+
+    if OS == "Windows":
+        try:
+            return _busiest_programs(n)
+        except Exception as e:
+            print(f"   [system] {e}")
 
     procs = list(psutil.process_iter(["name"]))
     for p in procs:
@@ -302,7 +363,7 @@ def take_screenshot(save_to: str = "") -> str:
 
 
 def look_at_screen(question: str = "What is on the screen right now?") -> str:
-    """Capture the screen and actually read it, using Gemini's vision."""
+    """Capture the screen and actually read it, with a model that can see."""
     try:
         from google.genai import types
 
@@ -316,7 +377,7 @@ def look_at_screen(question: str = "What is on the screen right now?") -> str:
             config=types.GenerateContentConfig(
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                 thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)),
-        )
+            models=_cfg.screen_models)
         return resp.text or "Couldn't make anything out."
     except Exception as e:
         try:

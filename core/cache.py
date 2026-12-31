@@ -726,7 +726,7 @@ def cache_note(turn: dict | None, voice_hits: int, cached_tokens: int | None) ->
     if answer:
         parts.append("checked answer" if answer == "maths" else "earlier paper answer")
     if cached_tokens is not None:
-        parts.append(f"Google cached {cached_tokens:,} tokens")
+        parts.append(f"prompt cached {cached_tokens:,} tokens")
     return ("cache: " + " · ".join(parts)) if parts else ""
 
 

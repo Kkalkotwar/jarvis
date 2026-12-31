@@ -69,7 +69,10 @@ _FULL = r"full ?screen(?: mode| view)?"
 _SOUNDS = r"(?:(?:the|your|those|these) )?(?:sounds|chimes|beeps)"
 THEMES = {"cyan": "cyan|blue|normal|usual|default|first|original", "red": "red(?: and gold)?|gold|iron ?man(?:'?s)?", "calm": "calm|quiet|gr[ae]y"}
 # What Whisper made of them (30 Dec).
-_HEARD = ((re.compile(r"\bcome? ?colou?rs?\b"), "calm colours"), (re.compile(r"\bred (?:n|and|in) ?(?:board|bold|cold|old)\b"), "red and gold"))
+_HEARD = ((re.compile(r"\bcome? ?colou?rs?\b"), "calm colours"), (re.compile(r"\bred (?:n|and|in) ?(?:board|bold|cold|old)\b"), "red and gold"),
+          # 31 Dec: "change to red team", "shift it to blue bar" built a page each instead.
+          (re.compile(r"\b(red|blue|cyan|calm|gold|normal|usual|default) (?:teams?|them|thing|dream|bar|back|bag|pack)$"), r"\1 theme"),
+          (re.compile(r"\b(the|your) team(?= (?:back )?to )"), r"\1 theme"), (re.compile(r"^shift\b"), "change"))
 _NAMED, _LOOK = "|".join(THEMES.values()), r"(?:the|your) (?:theme|colou?rs?|look)"
 _ASKED = [(kind, re.compile(rf"(?:{words})")) for kind, words in (
     ("open", r"open (?:yourself )?up|go big|show me what you(?:'re| are) (?:doing|working on)(?: right now| now)?"
@@ -86,7 +89,7 @@ _ASKED = [(kind, re.compile(rf"(?:{words})")) for kind, words in (
     ("on", rf"(?:turn|switch) (?:back )?on {_SOUNDS}|(?:turn |switch )?{_SOUNDS} (?:back )?on"),
     ("theme", rf"(?:(?:(?:go|change|switch|turn|set)(?: it| {_LOOK})?(?: back)?(?: to| into)|use|put on|i want|make it) )?(?:the |a |your )?(?P<theme>{_NAMED}) (?:theme|colou?rs?|look)"
               rf"|(?:change|switch|set|turn) {_LOOK}(?: back)? to (?:the )?(?P<theme2>{_NAMED})"
-              r"|(?:go |make it )?(?P<theme3>red and gold)|(?:go )?back to (?:the )?(?P<theme4>blue|cyan|red and gold|red|(?:normal|usual|default|calm)(?= (?:theme|colou?rs?|look)))(?: (?:theme|colou?rs?|look))?"))]
+              r"|(?:go |make it )?(?P<theme3>red and gold)|(?:(?:go|change|switch|turn)(?: it)? )?back to (?:the )?(?P<theme4>blue|cyan|red and gold|red|(?:normal|usual|default|calm)(?= (?:theme|colou?rs?|look)))(?: (?:theme|colou?rs?|look))?"))]
 
 
 def plain(text: str, name: str = "jarvis", again: bool = False) -> str:

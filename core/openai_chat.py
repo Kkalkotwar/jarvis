@@ -68,6 +68,10 @@ def _to_openai(system: str, messages: list[dict]) -> list[dict]:
 def service(cfg):
     """The second service set in config.yaml (assistant.second), or None:
     switched off, or no key in .env for one that needs it."""
+    if cfg.service == "openrouter":     # its small model, for the simple questions only
+        from core import openrouter
+        key = cfg.secret(cfg.model_key)
+        return OpenAIChat(openrouter.URL, key, ping="/key") if key and cfg.get("assistant.openrouter.quick") else None
     base = cfg.get("assistant.second.base_url")
     env = cfg.get("assistant.second.key_env", "")
     key = cfg.secret(env) if env else ""
@@ -80,7 +84,8 @@ WARM_SECONDS = 30.0         # still open after 30 s of quiet (28 Dec); not measu
 
 
 class OpenAIChat:
-    def __init__(self, base_url: str, key: str = "", http=None, clock=time.monotonic):
+    def __init__(self, base_url: str, key: str = "", http=None, clock=time.monotonic, ping: str = "/models"):
+        self.ping = ping
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.key = key
         if http is None:
@@ -111,7 +116,7 @@ class OpenAIChat:
 
         def run() -> None:
             try:
-                self.http.get(self.url.replace("/chat/completions", "/models"), timeout=5,
+                self.http.get(self.url.replace("/chat/completions", self.ping), timeout=5,
                               headers={"Authorization": f"Bearer {self.key}"} if self.key else {})
             except Exception:
                 pass                    # the real request will say what's wrong
@@ -167,6 +172,8 @@ class OpenAIChat:
             text = (said.get("content") or "").strip()
             calls = [(c["function"]["name"], json.loads(c["function"].get("arguments") or "{}"))
                      for c in said.get("tool_calls") or []]
+            calls = [(n, {k: v for k, v in a.items() if v is not None} if isinstance(a, dict) else a)
+                     for n, a in calls]     # null: a setting it left out
         except Exception as e:
             raise Busy(f"sent something unreadable ({type(e).__name__})") from e
         offered = {t["name"] for t in tools}

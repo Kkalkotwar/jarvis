@@ -47,7 +47,7 @@ from core.brain import Brain          # noqa: E402
 from core.config import Config        # noqa: E402
 import numpy as np  # noqa: E402
 
-from core import address, greeting, guests, home, telemetry  # noqa: E402
+from core import address, greeting, guests, home, language, telemetry  # noqa: E402
 from core.address import tidy         # noqa: E402
 from core.lines import translated     # noqa: E402
 from core.consent import (ALWAYS_YES_OK, Declined, always_answer, correction, describe_action,  # noqa: E402
@@ -118,12 +118,22 @@ SIGN_OFFS = {"bye", "bye bye", "that's all", "thats all", "that is all", "that's
              "thats all for now", "stop listening", "go to sleep"}
 _AROUND_SIGN_OFF = {"ok", "okay", "so", "alright", "well", "then", "thanks"}
 
+# "We can talk later." got a talk about their work instead, "We will come back by
+# Jarvis." (bye) a welcome (31 Dec).
+_LATER = re.compile(r"(?:(?:ok|okay|so|alright|well|then|thanks|thank you|fine|right|jarvis|bye|bye bye) )*"
+                    r"(?:(?:we|i|let'?s|let us)(?:'ll| will| can| shall)? (?:talk|speak|chat|continue)(?: to you| with you| about (?:this|it))?|"
+                    r"(?:talk|speak) to you|see you|catch you|bye(?: bye)?|we(?:'ll| will) (?:come|be) back)"
+                    r"(?: (?:later|soon|tomorrow|tonight|again|then|some other time|another time|in a while|bye|by|jarvis|thanks|thank you|for now|ok|okay))*")
+
 _CUT_IN_LOG = threading.Lock()
 
 # Requests that may lead to a yes/no question (safety.confirm_before): no
 # "One moment" on its own just before "Shall I go ahead?".
 _MAY_ASK = re.compile(r"\b(?:delet\w*|remov\w*|eras\w*|cancel\w*|send\w*|upload\w*|run|"
                       r"script|python|command|install\w*)\b", re.I)
+
+
+_BE_QUIET = re.compile(r"\bi (?:said|told)\b|\byou stop\b|\bquiet\b|\bshut up\b|\benough\b|\bstop talking\b")
 
 
 def _plain(text: str) -> str:
@@ -150,6 +160,8 @@ def exit_intent(text: str, name: str = "jarvis") -> str | None:
     clean = _plain(text)
     if clean in GOODBYES or clean.startswith("goodbye"):
         return "quit"
+    if _LATER.fullmatch(clean) or (len(clean.split()) <= 8 and re.search(rf"\b(?:bye|by) {re.escape(name)}$", clean)):
+        return "end"
     if _is_sign_off(clean, name):
         return "end"
     # A farewell closing a longer message ("Nothing much, just having my
@@ -961,7 +973,7 @@ class Jarvis:
         self._asked_at, self._asking, self._correction = None, 0.0, None
 
         def speak(sentence: str) -> None:
-            if self._quiet or (self._aside and not spoken and self._is_quiet(sentence)):
+            if self._quiet or (not spoken and self._is_quiet(sentence) and (self._aside or "(" in sentence)):
                 self._quiet = True
                 return
             if (not spoken and self._acked
@@ -1298,7 +1310,8 @@ class Jarvis:
         if making is not None and making >= 1:
             parts.append(f"making the voice {making:.1f}s")
         if t.get("service") in ("simple", "limited"):
-            parts.append("second service" + (" (Google down)" if t["service"] == "limited" else ""))
+            parts.append("small model" if self.cfg.service == "openrouter" else
+                         "second service" + (" (Google down)" if t["service"] == "limited" else ""))
         if t.get("tools"):
             parts.append("tools: " + ", ".join(f"{n} {s:.1f}s" for n, s in t["tools"])
                          + (f" (of that, waiting for your yes or no {self._asking:.1f}s)"
@@ -1347,6 +1360,34 @@ class Jarvis:
             with self._my_turn():
                 self._chime("alert")
                 self.say(f"{self.cfg.address()}, {due[1]}")
+
+    def _remind_credit(self) -> None:
+        """OpenRouter's prepaid credit, or the key's monthly limit, is running
+        out: on the card, and said once at each of the two levels."""
+        from core import openrouter
+        left, which = self.brain.llm.client.check_credit()
+        due = openrouter.low_credit(left, which, self.cfg)
+        stage = due[0] if due else ""
+        if stage == (self.memory.get_state("credit_said") or ""):
+            return
+        self.memory.set_state("credit_said", stage)     # topped up: it may be said again
+        if not due:
+            return
+        print(f"  [model] {due[1]}")
+        self.hud.alert(due[1][0].upper() + due[1][1:], seconds=300)
+        with self._my_turn():
+            self._chime("alert")
+            self.say(f"{self.cfg.address()}, {due[1]}")
+
+    def credit_watcher(self) -> None:
+        """Background thread: the credit, every ten minutes."""
+        self._greeted.wait(60)              # after the start-up greeting
+        while self.running:
+            try:
+                self._remind_credit()
+            except Exception as e:
+                print(f"  [model] couldn't check the credit: {type(e).__name__}")
+            time.sleep(600)
 
     def google_signin_watcher(self) -> None:
         """Background thread: the sign-in's reminders, on time."""
@@ -1602,7 +1643,8 @@ class Jarvis:
             if self.room.guest_gone(now):           # the next guest starts afresh
                 self.brain.guest_left()
                 (self._met or {}).pop(0, None)
-            role = self.room.role(who, seconds, text, now, bool((turn or {}).get("cut_in")))
+            score = float(getattr(self._heard, "score", 0.0) or 0.0)
+            role = self.room.role(who, seconds, text, now, bool((turn or {}).get("cut_in")), score=score)
             if role == "unsure":
                 self._pending_voice = None
                 print("  (not sure whose voice that was)")
@@ -1667,7 +1709,22 @@ class Jarvis:
         else:
             self.say("I couldn't hear that well enough, so I haven't kept anything.", pin=True)
 
+    def _close_page(self, order: tuple) -> str | None:
+        """"Close this dashboard": a page in a window of its own."""
+        if order[0] != "close" or "visuals" not in getattr(self.registry, "loaded", ()):
+            return None
+        from skills import visuals
+        if order[1] == "everything":
+            closed = 0
+            while visuals.close_page("page"):
+                closed += 1
+            return "All clear." if closed else None
+        page = visuals.close_page(order[1])
+        return f"Closed {page}." if page and order[1] else "Closed." if page else None
+
     def _handle(self, text: str) -> str:
+        from core.voice_in import is_stop_request
+
         clean = text.strip().lower().rstrip(".!?")
         intent = exit_intent(text, self.cfg.assistant_name)
         owner = self._role == "owner"
@@ -1688,7 +1745,17 @@ class Jarvis:
             self.say("Context cleared.")
             return "continue"
 
-        if owner and (order := asked_of_panels(text, self.cfg.assistant_name)) and (done := (hud_module.current or self.hud).obey(order)):
+        if owner and _BE_QUIET.search(clean) and is_stop_request(text):     # it already has: nothing to answer
+            self._pending_voice = None
+            print("  (quiet)")
+            return "continue"
+        if owner and language.only_switch(text) and self.brain.set_language_from(text):
+            self._pending_voice = None
+            self.say(language.switched(self.brain.language, self.cfg.address_devanagari()
+                                       if self.brain.language != "english" else self.cfg.address()))
+            return "continue"
+        if owner and (order := asked_of_panels(text, self.cfg.assistant_name)) and (
+                done := (hud_module.current or self.hud).obey(order) or self._close_page(order)):
             self._pending_voice = None
             self.say(done, pin=True)
             return "continue"
@@ -1720,7 +1787,7 @@ class Jarvis:
                 return self._after_interruption(text, heard)
         else:
             reply = self.brain.think(text, **self._speaker_is())
-            self._quiet = self._aside and self._is_quiet(reply)
+            self._quiet = self._is_quiet(reply) and (self._aside or "(" in reply)
             if not self._quiet:
                 self.say(reply)
         if self._quiet:                 # said to somebody else: as if never heard
@@ -2000,6 +2067,8 @@ class Jarvis:
         telemetry.open_log(self.cfg.data_dir / "telemetry")
         threading.Thread(target=self.reminder_watcher, daemon=True).start()
         threading.Thread(target=self.background_watcher, daemon=True).start()
+        if self.cfg.service == "openrouter":
+            threading.Thread(target=self.credit_watcher, daemon=True).start()
         if "visuals" in self.registry.loaded:
             from skills import visuals
             visuals.prewarm(float(self.cfg.get("ui.prewarm_after_seconds", 25)))
@@ -2063,6 +2132,70 @@ class Jarvis:
 
 
 # ======================================================================
+def _check_openrouter(cfg: Config) -> bool:
+    """The credit, then every model on every host JARVIS uses, one word each."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from google.genai import types
+
+    from core import gemini, openai_chat, openrouter
+
+    client = openrouter.Client(cfg.secret(cfg.model_key), timeout=20)
+    try:
+        left, which = client.check_credit()
+    except Exception as e:
+        if gemini.status_of(e) == 401:
+            print("    MISSING OpenRouter refused OPENROUTER_API_KEY. Make a new one at https://openrouter.ai/keys")
+            return False
+        left, which = None, ""
+        print(f"    note  couldn't read the credit ({gemini.error_label(e)})")
+    if left is not None:
+        print(f"    ok    ${left:.2f} left ({'your credit' if which == 'credit' else 'the limit on your key'} "
+              "runs out first)")
+    jobs: dict[str, list[str]] = {}
+    for job, chain in (("everyday", cfg.models), ("hard problems", cfg.strong_models),
+                       ("documents and pages", cfg.writing_models),
+                       ("reading the screen", cfg.screen_models)):
+        for m in chain:
+            jobs.setdefault(m, []).append(job)
+
+    def ping(model):
+        t0 = time.monotonic()
+        try:
+            # As it's used: some can't work without thinking (Kimi).
+            level = types.ThinkingLevel.MINIMAL if model in cfg.models + cfg.screen_models else types.ThinkingLevel.LOW
+            client.generate_content(model, "Reply with the single word: ready", types.GenerateContentConfig(
+                max_output_tokens=20, thinking_config=types.ThinkingConfig(thinking_level=level)))
+            return model, None, time.monotonic() - t0
+        except Exception as e:
+            return model, e, time.monotonic() - t0
+
+    with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
+        results = list(pool.map(ping, jobs))
+    for model, err, secs in results:
+        if err is None:
+            print(f"    ok    {model:36s} answering in {secs:.1f}s ({', '.join(jobs[model])})")
+        else:
+            print(f"    note  {model:36s} {gemini.short_error(err)[:110]}")
+    small = openai_chat.service(cfg)
+    if small is not None:
+        model, options = openrouter.quick(cfg)
+        t0 = time.monotonic()
+        try:
+            small.generate(model, "Answer briefly.", [
+                {"role": "user", "content": "Reply with the single word: ready"}], [], options=options)
+            print(f"    ok    {model:36s} answering in {time.monotonic() - t0:.1f}s (quick questions)")
+        except openai_chat.Busy as e:
+            print(f"    note  {model:36s} {e}. Quick questions go to the everyday model meanwhile.")
+    print("    ok    every request goes only to these hosts, which promise to keep nothing")
+    if not {m for m, err, _s in results if err is None} & set(cfg.models):
+        print("    MISSING none of the everyday models answered. Check the internet connection and the "
+              "credit, or try again in a few minutes.")
+        return False
+    return True
+
+
 def _check_gemini(cfg: Config) -> bool:
     """Ask every model in the chain for one word, all at once. The only
     place you can see Google's side of things: which models are answering,
@@ -2502,6 +2635,22 @@ def _check_whisper(cfg: Config) -> None:
     talking."""
     import numpy as np
 
+    if str(cfg.get("voice.engine", "parakeet")) == "parakeet":
+        try:
+            from core import parakeet
+
+            fine, why = (True, "") if parakeet.ready(cfg) else parakeet.download(cfg)
+            if not fine:
+                raise RuntimeError(why)
+            model = parakeet.Parakeet(cfg)
+            two = np.random.default_rng(0).normal(0, 0.003, 32000).astype("float32")
+            model.hear(two)
+            t0 = time.perf_counter()
+            model.hear(two, cfg.assistant_name)
+            print(f"    ok    speech-to-text: Parakeet, about {time.perf_counter() - t0:.1f}s for a two-second request")
+        except Exception as e:
+            print(f"    note  the better speech model isn't available ({e}); Whisper does it alone, "
+                  "slower and with more mistakes")
     size = cfg.get("voice.whisper_model", "base")
     try:
         from faster_whisper import WhisperModel
@@ -2518,7 +2667,7 @@ def _check_whisper(cfg: Config) -> None:
             list(segments)
             secs.append(time.perf_counter() - t0)
         slow = "  (slow: try whisper_model: base)" if secs[-1] > 2 and size != "base" else ""
-        print(f"    ok    speech-to-text: whisper '{size}', about {secs[-1]:.1f}s per "
+        print(f"    ok    second listener (Hindi, unclear words): whisper '{size}', about {secs[-1]:.1f}s per "
               f"utterance on this computer{slow}")
     except Exception as e:
         print(f"    note  couldn't load whisper '{size}' ({e}); voice mode needs it.")
@@ -2707,13 +2856,14 @@ def preflight() -> None:
     print("\n  Checking configuration...")
     cfg = Config()
 
-    has_key = bool(cfg.secret("GEMINI_API_KEY"))
+    ours = cfg.service == "openrouter"
+    has_key = bool(cfg.secret(cfg.model_key))
     if has_key:
-        print("    ok    GEMINI_API_KEY found")
+        print(f"    ok    {cfg.model_key} found")
     else:
         ok = False
-        print("    MISSING GEMINI_API_KEY — copy .env.example to .env and add "
-              "one from https://aistudio.google.com")
+        print(f"    MISSING {cfg.model_key} — copy .env.example to .env and add one from "
+              + ("https://openrouter.ai/keys" if ours else "https://aistudio.google.com"))
 
     if cfg.get("wake_word.mode", "name") != "push":
         from core.attention import load_spellings
@@ -2726,17 +2876,18 @@ def preflight() -> None:
               "(a few MB) on first run — needs internet once.")
 
     if has_key:
-        print("\n  Checking Gemini models (live, one word each)...")
+        print(f"\n  Checking {'OpenRouter' if ours else 'Gemini'} models (live, one word each)...")
         try:
-            ok = _check_gemini(cfg) and ok
+            ok = (_check_openrouter if ours else _check_gemini)(cfg) and ok
         except Exception as e:
             print(f"    note  couldn't run the live model check: {e}")
 
-    print("\n  Checking the second model service (optional)...")
-    try:
-        _check_second(cfg)
-    except Exception as e:
-        print(f"    note  couldn't check it: {e}")
+    if not ours:
+        print("\n  Checking the second model service (optional)...")
+        try:
+            _check_second(cfg)
+        except Exception as e:
+            print(f"    note  couldn't check it: {e}")
 
     if cfg.skill_enabled("claude_code"):
         print("\n  Checking Claude Code (big builds, on your Claude plan)...")

@@ -41,6 +41,14 @@ def needs_owner(text: str) -> bool:
     return bool(_NEEDS_OWNER.search(text or ""))
 
 
+# Words that ask for nothing, so nothing can get out by answering them: too short
+# to know a voice by, and taken for a guest's five times on 31 Dec ("Jarvis.",
+# "What?", "Okay, great.").
+_NOTHING_ASKED = re.compile(
+    r"\W*(?:(?:jarvis|hey|hi|hello|ok|okay|yes|yeah|no|right|sure|fine|great|good|nice|cool|perfect|wow|"
+    r"thanks|thank you|what|sorry|pardon|stop|wait|hold on|got it|all ?right|hmm?|oh)\b\W*)+", re.I)
+
+
 def safe_address(url: str) -> str | None:
     """The address if it's a page on the internet, else None: never a file,
     this laptop or anything on the home network. A bare "cricbuzz.com" gets
@@ -125,12 +133,13 @@ class Room:
     SHORT = 1.0             # seconds of speech too short to know anyone by (speaker.min_seconds)
     GONE = 120.0            # a guest quiet for this long: the next one starts afresh
     ALONE = 600.0           # nobody else heard for this long: a doubtful word is likely the owner's
+    NEARLY = 0.41           # above every score of the one real guest (0.30 to 0.38), below speaker.accept
 
     def __init__(self, voiceprint: bool, fresh: float = 15.0):
         self.voiceprint = voiceprint        # the owner has enrolled: `who` means something
         self.fresh = fresh                  # voice.reply_window_seconds
         self._reply = self._other = self._guest = self._asked = -1e9
-        self._last = "owner"
+        self._last, self._doubt = "owner", False
 
     def heard_other(self, now: float) -> None:
         """A voice that isn't the owner's, whether it spoke to JARVIS or not."""
@@ -139,7 +148,9 @@ class Room:
     def answered(self, role: str, now: float) -> None:
         self._reply, self._last = now, role
         if role == "guest":
-            self._guest = self._other = now
+            self._guest = now
+            if not self._doubt:                 # a short doubtful word isn't proof of somebody else
+                self._other = now
 
     def with_guest(self, now: float) -> bool:
         """JARVIS has just answered a guest: what comes next is likely theirs."""
@@ -156,10 +167,12 @@ class Room:
         """Somebody else may be in the room: say nothing private unasked."""
         return now - self._other <= self.ALONE
 
-    def role(self, who: str, seconds: float, text: str, now: float, cut_in: bool = False) -> str:
+    def role(self, who: str, seconds: float, text: str, now: float, cut_in: bool = False,
+             score: float = 0.0) -> str:
         """"owner", "guest", or "unsure": ask them to say it again. `who` is a
         speaker.Verdict's; "not sure" is never simply taken for the owner: the
         one real guest so far scored exactly that (0.30 to 0.38, 16 Dec)."""
+        self._doubt = False
         if not self.voiceprint or who in ("you", "off"):
             return "owner"
         if who != "not_you" and self._last == "owner" and not self.guest_about(now):
@@ -168,11 +181,17 @@ class Room:
             # JARVIS's own voice is under theirs and lowers the score.
             if cut_in and not needs_owner(text):
                 return "owner"
-            if not cut_in and seconds < self.SHORT and now - self._reply <= self.fresh:
+            if _NOTHING_ASKED.fullmatch(text or ""):
+                return "owner"
+            if not cut_in and now - self._reply <= self.fresh and (
+                    seconds < self.SHORT or (score >= self.NEARLY and not needs_owner(text))):
                 return "owner"
         if (who != "not_you" and needs_owner(text) and not self.with_guest(now)
                 and now - self._asked > 60):
             self._asked = now
             return "unsure"
-        self._guest = self._other = now
+        self._doubt = who != "not_you" and (seconds < self.SHORT or score >= self.NEARLY)
+        self._guest = now
+        if not self._doubt:
+            self._other = now
         return "guest"

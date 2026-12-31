@@ -126,6 +126,8 @@ class Scene:
             from faster_whisper import WhisperModel
             self.ears._whisper = WhisperModel(model, device="cpu", compute_type="int8",
                                               cpu_threads=threads)
+        if not model:                       # --model names a Whisper to compare with
+            self.ears.load_parakeet()
         self.ears.load_whisper()
         if clean is not None:
             plain = self.ears.transcribe

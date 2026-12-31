@@ -200,8 +200,8 @@ def what_is_real(src: str) -> str:
 def _chain() -> list[str]:
     """The designer models, then the everyday ones: a plainer page beats
     none when the stronger models are all busy."""
-    strong = list(_cfg.get("assistant.reasoning_models") or [])
-    return strong + [m for m in _cfg.models if m not in strong]
+    writers = _cfg.writing_models
+    return writers + [m for m in _cfg.models if m not in writers]
 
 
 def _detailed(handle: str, title: str, request: str, previous: str | None,
@@ -220,8 +220,7 @@ def _detailed(handle: str, title: str, request: str, previous: str | None,
         try:
             resp, model = llm.generate(contents=[prompt], config=config, models=_chain())
         except gemini.AllModelsBusy as e:
-            raise RuntimeError("Google's models were all busy. Ask me again in a few "
-                               f"minutes. ({e})") from None
+            raise RuntimeError(f"{e.spoken(_cfg.address())} ({e})") from None
         src = visuals.strip_fences(getattr(resp, "text", "") or "")
         if not _looks_like_page(src):
             raise RuntimeError("the designer sent back no page")

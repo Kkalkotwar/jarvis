@@ -34,6 +34,9 @@ def generate_image(prompt: str, name: str = "", show: bool = True) -> str:
     image is saved to data/images/ and, unless show is false, opened in a
     window so they can look at it. Not for figures in Word documents: those
     are computed (```figure blocks, fill_figure_slots)."""
+    if _cfg.service == "openrouter":     # no service for pictures chosen yet (31 Dec 2026)
+        return ("NOT DONE: creating pictures isn't set up at the moment. Tell the user so in one short "
+                "sentence, and don't try another way unless they ask.")
     try:
         from google import genai
         from google.genai import types

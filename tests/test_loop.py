@@ -9,6 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # replace a variable that is already set, so an empty one keeps them out.
 for _key in ("GROQ_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"):
     os.environ[_key] = ""
+os.environ["OPENROUTER_API_KEY"] = ""
+os.environ["JARVIS_SERVICE"] = "google"    # written for Gemini's chain; OpenRouter has its own
 
 class FakeFunctionCall:
     def __init__(self, name, args): self.name, self.args = name, args

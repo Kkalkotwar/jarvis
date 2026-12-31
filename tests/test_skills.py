@@ -12,6 +12,8 @@ import os
 # replace a variable that is already set, so an empty one keeps them out.
 for _key in ("GROQ_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"):
     os.environ[_key] = ""
+os.environ["OPENROUTER_API_KEY"] = ""
+os.environ["JARVIS_SERVICE"] = "google"    # written for Gemini's chain; OpenRouter has its own
 
 # --- stub the google-genai package (only needs to exist for the import
 # inside core/brain.py to succeed; this file never calls b.think()) ---
@@ -2539,6 +2541,12 @@ $$ E = \frac{1}{2} m v^2 $$
 ![Caliper render]()
 ![Missing photo](C:\nowhere\photo.png)
 """
+def _doc_other_maths():
+    got = docs._usual_maths("At \\(E = 71\\) GPa.\n\\[\nF = m a\n\\]\n```python\nre.match(r'\\(x\\)')\n```\nEnd \\(y\\).")
+    assert got == "At $E = 71$ GPa.\n$$ F = m a $$\n```python\nre.match(r'\\(x\\)')\n```\nEnd $y$.", got
+check("maths written the other way, \\( \\) and \\[ \\], is maths too, but not in code", _doc_other_maths)
+
+
 def _doc_build():
     out = docs.create_document("Unit Test Doc", content=_DOC, folder=str(_docdir), open_when_done=False)
     assert out.startswith("Saved ") and "1 table" in out and "1 equation" in out and "1 chart" in out, out

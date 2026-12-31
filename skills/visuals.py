@@ -168,6 +168,7 @@ def save_page(name: str, html: str, title: str, kit: bool = True,
 # windows
 # ----------------------------------------------------------------------
 _windows: dict[str, object] = {}       # name -> the window showing it
+_titles: dict[str, str] = {}           # name -> what it's called
 _wlock = threading.Lock()
 _spare: list = []                      # a warmed hidden window, used next
 _last: list = ["", 0.0]                # the page put on screen last, and when
@@ -311,6 +312,32 @@ def enlarge_latest(within: float = 120.0) -> bool:
         return False
 
 
+def close_page(words: str) -> str:
+    """Close the page those words name ("bench press dashboard"), or with no
+    words the one that came up last. Its title; "" when there's no such page.
+    On 31 Dec "close this dashboard" looked for a program of that name, found
+    none, and JARVIS said it was closed."""
+    said = {w for w in re.findall(r"\w+", words.lower()) if w not in _ANY_PAGE}
+    with _wlock:
+        names = list(_windows)
+        if not words.strip():
+            name = _last[0] if _last[0] in names else ""
+        else:
+            named = {n: set(re.findall(r"\w+", f"{n.replace('-', ' ')} {_titles.get(n, '')}".lower())) for n in names}
+            fits = [n for n in names if said and said <= named[n]]
+            if not said and names:                          # "close the page"
+                fits = [_last[0]] if _last[0] in names else names[-1:]
+            name = _last[0] if _last[0] in fits else fits[-1] if fits else ""
+        window = _windows.pop(name, None)
+    if window is None:
+        return ""
+    _shut(window)
+    return _titles.get(name) or name.replace("-", " ")
+
+
+_ANY_PAGE = {"page", "window", "tab", "screen", "display", "the", "a", "my", "your"}
+
+
 def _track(name: str, window) -> None:
     with _wlock:
         _windows[name] = window
@@ -335,6 +362,7 @@ def reveal(name: str, window, path: Path, title: str = "") -> None:
     in the window already showing `name` (reloaded), else in the checking window
     itself."""
     _last[:] = name, time.monotonic()
+    _titles[name] = title or name.replace("-", " ").capitalize()
     if _inside(name, path, title or name.replace("-", " ").capitalize(), "page", False, 0) is not None:
         _shut(window)
         return
@@ -383,6 +411,7 @@ def present(name: str, path: Path, title: str, wait_errors: bool = True,
     _freshen(path)
     url = path.resolve().as_uri()
     _last[:] = name, time.monotonic()
+    _titles[name] = title
     errors = _inside(name, path, title, kind, private, 0.6 if wait_errors else 0)
     if errors is not None:
         return errors if wait_errors else []

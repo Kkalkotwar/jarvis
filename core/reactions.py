@@ -140,9 +140,10 @@ def without_opener(sentence: str, names: tuple[str, ...] = ()) -> str:
     """The answer's first sentence without its own "Right, ..." or "Hmm, ...":
     a reaction was just said, and two in a row sound odd."""
     who = "|".join(re.escape(n) for n in names if n)
-    m = re.match(r"\s*(?:ah|oh|right|well|so|okay|ok|hm+|mm+|sure|alright|yeah|got it)"
+    m = re.match(r"\s*(?:ah|oh|right|well|so|okay|ok|hm+|mm+|sure(?: thing)?|alright|yeah|got it|of course|"
+                 r"certainly|absolutely|gladly|no problem|will do|understood|very well)"
                  + (rf"(?:,?\s+(?:{who})\b)?" if who else "")
-                 + r"\s*(?:[,.!…]+|\s[-–—])(?:\s+|$)", sentence, re.I)
+                 + r"(?:\s*[,.!…]+(?:\s+|$)|\s*[–—]\s*|\s+-\s+)", sentence, re.I)
     if not m:
         return sentence
     rest = sentence[m.end():]

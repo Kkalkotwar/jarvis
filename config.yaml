@@ -14,7 +14,7 @@ user:
   address_sometimes_devanagari: "बॉस"
   address_sometimes_share: 0.2
   # Your birthday as "MM-DD" (e.g. "03-21"), for a birthday greeting. Blank = none.
-  birthday: "21-02-1996"
+  birthday: "02-21-1996"
   timezone: "Asia/Kolkata"
   # Your city, e.g. "Mumbai, India". Used for "what's the weather" when you
   # don't name a place. Blank = detected from your internet connection,
@@ -47,6 +47,34 @@ learning:
 
 assistant:
   name: "Jarvis"
+  # Who runs the models JARVIS thinks with:
+  #   openrouter   one prepaid key (OPENROUTER_API_KEY in .env), a model per job
+  #   google       Gemini (GEMINI_API_KEY in .env), as it was until 31 Dec 2026
+  service: "openrouter"
+  # Each entry is model@host; the ones after the first are its backups, in order.
+  # JARVIS only uses hosts that promise to keep nothing it sends: that is fixed in
+  # core/openrouter.py, and Google's hosts are refused (they may keep some of it).
+  # Prices, tests and every other host: doc/model-architecture/.
+  openrouter:
+    quick:                      # short general questions, in English
+      - "openai/gpt-oss-20b@coreweave/fp4"
+      - "openai/gpt-oss-20b@groq"
+    everyday:                   # talking, doing things, email, calendar, Hindi
+      - "openai/gpt-oss-120b@groq"
+      - "openai/gpt-oss-120b@baseten"
+      - "openai/gpt-oss-120b@cerebras/fp16"
+    writing:                    # documents and pages (GPT-OSS wrote a third of the length asked for)
+      - "moonshotai/kimi-k3.2-flash@modal/mxfp4"
+      - "deepseek/deepseek-v4.1-flash-1214@cloudflare/fp8"
+    strong:                     # hard problems
+      - "openai/gpt-oss-120b@crusoe/bf16"
+      - "openai/gpt-oss-120b@groq"
+    screen:                     # reading the screen
+      - "google/gemma-4-31b-it@modelrun/fp4"
+      - "qwen/qwen3.8-27b@wafer/fp8"
+    warn_dollars: [2.0, 0.5]    # say so when this much credit is left, and again
+    hedge_after_seconds: 2.0    # no word after this long: the next model is asked too (they start within 1 s)
+  # ---- with service: google ----
   # The model that thinks — Gemini, fast and free-tier. Needs GEMINI_API_KEY
   # in .env (get one free at aistudio.google.com). Also handles look_at_screen
   # natively — no separate vision model needed.
@@ -89,7 +117,7 @@ assistant:
     backup_model: "openai/gpt-oss-120b"
     keep_for_outages: 30       # requests a day held back, if both are the same model
     max_request_tokens: 6000   # its free limit was 8,000 tokens a minute
-    simple_timeout_seconds: 4
+    simple_timeout_seconds: 2.5
     limited_timeout_seconds: 15
     options:                   # sent with every request
       reasoning_effort: "low"
@@ -194,13 +222,26 @@ voice:
   # false = the old behaviour: think, then speak the reply in one go.
   streaming: true
   # A long first sentence may be cut at a comma once it's this many
-  # characters, so JARVIS starts talking sooner.
-  first_chunk_min_chars: 80
+  # characters, so JARVIS starts talking sooner: a long one takes ~1.8 s to
+  # make, a short one ~0.8 s (31 Dec).
+  first_chunk_min_chars: 50
+  # The voice service hasn't sent a sentence after this long: a second line to
+  # it is asked too, and the quicker one is used. 0 = one line only.
+  second_line_after_seconds: 0.6
   # When a reply has to wait for a tool (weather, search, ...), say a quick
   # "Let me look." or "Right, on it." at once instead of seconds of silence.
   acknowledge_tools: true
 
   # ---- Input ----
+  # What turns your speech into text, on this computer either way.
+  #   parakeet  half of Whisper base's mistakes (6% of words wrong against 12% on
+  #             Indian speakers of English; 7% against 22% in a noisy room) and
+  #             0.3-0.5 s for a short request instead of ~1.2 s. Whisper is still
+  #             asked when it isn't sure, as with spoken Hindi. The model (662 MB)
+  #             is fetched once by python jarvis.py --setup.
+  #   whisper   Whisper alone, as before 31 Dec 2026
+  engine: "parakeet"
+  parakeet_threads: 4       # 8 were slower here (31 Dec): more isn't better
   # Whisper model size: tiny | base | small | medium. Every utterance costs
   # about the same however short (Whisper works on 30-second windows). On
   # this laptop, measured on noisy technical requests:
@@ -242,6 +283,14 @@ voice:
     - "Gmail"
     - "red and gold"
     - "calm colours"
+    # 31 Dec: "open rotor" and "upon tractor", "skin", "red team", "number".
+    - "OpenRouter"
+    - "screen"
+    - "red theme"
+    - "blue theme"
+    - "umbrella"
+    - "dashboard"
+    - "credits"
 
   # A pause this long ends your request, once what you've said so far has
   # been transcribed (about 1 to 1.5 s after you stop on this laptop) and

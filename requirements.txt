@@ -7,7 +7,8 @@ rich>=13.7.0               # pretty console output
 # ---- Voice (required for voice mode) ----
 sounddevice>=0.4.6         # microphone capture
 numpy>=1.24.0
-faster-whisper>=1.0.0      # speech-to-text, runs locally & free
+sherpa-onnx>=1.12           # speech-to-text (Parakeet), runs locally & free
+faster-whisper>=1.0.0      # ...and Whisper, for what Parakeet isn't sure of (spoken Hindi)
 edge-tts>=7.3.1            # text-to-speech, free Microsoft neural voices (older: 403)
 pygame>=2.5.0              # audio playback
 openwakeword>=0.6.0        # "Jarvis" wake word detection, fully local

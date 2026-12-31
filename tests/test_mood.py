@@ -11,6 +11,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 for _key in ("GROQ_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"):
     os.environ[_key] = ""
+os.environ["OPENROUTER_API_KEY"] = ""
+os.environ["JARVIS_SERVICE"] = "google"    # written for Gemini's chain; OpenRouter has its own
 os.environ.setdefault("GEMINI_API_KEY", "test")
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
@@ -111,8 +113,10 @@ p = run("[sad", "ness 0", ".6] Oh. ", "I'm sorry. [jo", "y 0.4] But look at this
 check("also when it comes in pieces, twice", said(p) == "Oh. I'm sorry. But look at this." and felt(p) == [{"sadness": 0.6}, {"joy": 0.4}], p)
 p = run("[joy 0.5, pride 0.3] Yes!")
 check("two at once", felt(p) == [{"joy": 0.5, "pride": 0.3}], p)
-for odd in ("[bored] Hello.", "[joy] Hello.", "[calm] Hello.", "[bored 0.3] Hello.", "[Joy 0.7]Hello.", "[mood: joy 0.4] Hello."):
+for odd in ("[bored] Hello.", "[joy] Hello.", "[calm] Hello.", "[bored 0.3] Hello.", "[Joy 0.7]Hello.", "[mood: joy 0.4] Hello.", "[joy0.3]Hello."):
     check(f"{odd!r}: never spoken", said(run(odd)) == "Hello.", run(odd))
+for odd in ("[conversation ends] Hello.", "[content] Hello.", "[neutral 0.2] Hello.", "[You ran get_weather {\"place\": \"Pune\"}: 30] Hello."):
+    check(f"GPT-OSS's own notes ({odd[:14]!r}): never spoken", said(run(odd)) == "Hello.", run(odd))
 for keep in ("See reference [1] here.", "The array [3, 4] is short.", "An open [ bracket", "It costs [your price here for the item] now."):
     check(f"{keep!r}: left alone", said(run(keep)) == keep and clean(keep) == keep, run(keep))
 check("an ordinary word isn't held back", run("Hello there")[0] == "Hello there")

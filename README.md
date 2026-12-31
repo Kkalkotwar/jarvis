@@ -199,13 +199,22 @@ patient on the first run.
 - **Linux** — `sudo apt install portaudio19-dev`, then re-run
 - **Windows** — usually fine; if not, `pip install --force-reinstall sounddevice`
 
-### 3. Set up Gemini
+### 3. Set up the brain
 
-**A Gemini API key — required.** This is the brain. It runs in the cloud
-(so it needs internet), but replies land in a couple of seconds rather than
-the minute-plus you'd get running a model locally on a laptop CPU.
+The brain runs in the cloud (so it needs internet), but replies land in a
+couple of seconds rather than the minute-plus you'd get running a model
+locally on a laptop CPU. Choose one of two services with `assistant: service:`
+in `config.yaml`:
 
-Go to [aistudio.google.com](https://aistudio.google.com), sign in with any
+**OpenRouter (`openrouter`, the default).** One key for many models, each used
+for what it does best. It's paid in advance, a few dollars at a time: in tests
+about $5 a month at 100 model calls a day. JARVIS sends your requests only to
+companies that promise to keep nothing, and warns you when the credit runs low.
+Make a key at [openrouter.ai/keys](https://openrouter.ai/keys), give it a
+monthly limit there, and leave automatic top-up off.
+
+**Google Gemini (`google`).** Has a free tier, no card needed. Google may use
+free-tier requests to improve its products, so read its terms first. Go to [aistudio.google.com](https://aistudio.google.com), sign in with any
 Google account, and click **Get API key**. Free tier, no card needed —
 takes about two minutes. Also handles "what's on my screen" natively, no
 separate vision model to download.
@@ -227,7 +236,9 @@ Copy `.env.example` to a new file called exactly `.env` (if you haven't
 already), open it in any text editor, and paste your key in:
 
 ```
-GEMINI_API_KEY=your-actual-key-here
+OPENROUTER_API_KEY=your-openrouter-key
+# or, with service: google
+GEMINI_API_KEY=your-gemini-key
 ```
 
 **Recommended: a web search key.** Without one, web search scrapes result
@@ -246,7 +257,7 @@ the other search services until next month. On another plan, change
 
 Brave (`BRAVE_API_KEY`) and Serper (`SERPER_API_KEY`) keys work too.
 
-**Recommended: a second model service.** Google's free models are sometimes
+**With Google: a second model service.** Google's free models are sometimes
 too busy to answer. With a free key from
 [console.groq.com](https://console.groq.com) JARVIS carries on: Groq answers
 short simple questions, and when Google is down it can still look things up,
@@ -377,14 +388,15 @@ back to a new connection for every sentence.
 **Its personality.** The whole character lives in one string: `PERSONA` at the
 top of `core/brain.py`. Rewrite it and it becomes someone else entirely.
 
-**Accuracy vs speed.** `voice: whisper_model:` — `base` is the default.
-Whisper costs about the same for every sentence, however short: on this
-laptop about 1 s with `base` and about 3 s with `small`. With
-`voice: speech_hint:` (one sentence about the subjects you talk about) `base`
-made as few mistakes as `small` on technical requests, so keep that
-sentence up to date with your work. Switch to `small` if it still mishears
-rare technical words and you'll accept a slower reply; `--setup` shows the
-time per sentence on your machine.
+**Speech to text.** `voice: engine: parakeet` is the default: NVIDIA's
+Parakeet (free, English), which runs on your machine. `python jarvis.py --setup`
+downloads it once (about 630 MB) into `.cache/jarvis/parakeet` in your user
+folder. On recordings of Indian speakers it got 6% of words wrong where
+Whisper `base` got 12%, and it takes 0.3 to 0.5 s for a short sentence instead
+of about 1.2 s. When it isn't sure (spoken Hindi, for example), Whisper listens
+too. Names and terms you use go in `voice: vocabulary:`. `engine: whisper` goes
+back to Whisper alone; `voice: speech_hint:` and `whisper_model:` are for
+Whisper only.
 
 **Hindi and Marathi.** Ask JARVIS to speak Hindi or Marathi and it answers in
 that language with a native voice (`voice: tts_voice_hindi:` and
@@ -591,10 +603,9 @@ starting one). If it misheard the language's name, it asks; answer "yes,
 Hindi".
 
 **It mishears you.** Speak after "● listening..." appears, close to the
-microphone. Names it should expect go in `voice: vocabulary:`. The larger
-speech model understands more but answers later: on noisy test speech
-`whisper_model: "small"` got 1.2% of words wrong against 3.1% for `"base"`,
-and adds about 2.5 s to every reply.
+microphone. Names it should expect go in `voice: vocabulary:`. Run `--setup`
+and check that its speech line says Parakeet: without its files JARVIS falls
+back to Whisper, which makes about twice as many mistakes.
 
 **Web searches come back empty.** Without a search key JARVIS scrapes
 result pages, which some networks block. Add a free `TAVILY_API_KEY` to
@@ -646,11 +657,8 @@ says whether it found it.
 answer. In a meeting, say "hold on", or set `wake_word: mode: push`.
 
 **Transcription is poor.** Add the names and terms it mishears to
-`voice: vocabulary:` (keep the list short), and make sure
-`voice: speech_hint:` names the subjects you're talking about. If it still
-mishears technical words, switch `whisper_model:` to `small` (about 2 s
-slower per reply on this laptop) and keep `beam_size: 5`. Speak a beat
-after the wake word rather than over it.
+`voice: vocabulary:` (keep the list short), and check with `--setup` that
+the Parakeet speech model is in use.
 
 **It's slow to reply.** After each reply JARVIS prints a `[timing]` line,
 counted from the moment you stopped talking:
@@ -659,15 +667,15 @@ counted from the moment you stopped talking:
    [timing] after you stopped: heard you 1.2s, first word 2.6s · model 0.7s to first words
 ```
 
-*heard you* is the speech recognition (mostly the Whisper model), *first
-word* is when JARVIS started talking, *model* is Gemini's share, and any
+*heard you* is waiting for you to finish and writing down your words, *first
+word* is when JARVIS started talking, *model* is the AI service's share, and any
 tools are listed with their times. When a line like "Let me look." filled a wait, an
 *answer* time shows when the real answer began. So the line says whether
-the wait is transcription, Gemini, a slow tool or the network. Whatever
+the wait is transcription, the AI service, a slow tool or the network. Whatever
 *first word* leaves after *heard you* and *model* is the voice: normally
 about half a second. If it's well over a second, run `--setup`: its voice
 line should say "over a connection kept open". First run is
-always slow (it downloads the Whisper model). Beyond that, Gemini's free
+always slow (it downloads the speech models). Beyond that, Google's free
 tier is rate-limited (a handful of requests per minute): if you chain a lot
 of tool calls back to back you can hit a `429` error; wait a few seconds
 and try again.
@@ -677,6 +685,10 @@ the whole time, so your first word is never cut off while it opens. The
 sound only passes through a two-second buffer in memory: nothing is
 kept or sent anywhere. The first words after a silence are written down on
 your machine to look for the name, and thrown away if it isn't there.
+
+**"My OpenRouter credit is used up"**, or its limit. Top up at
+[openrouter.ai/credits](https://openrouter.ai/credits), or raise the limit on
+your key. `python jarvis.py --setup` shows what's left.
 
 **"Gemini servers are swamped" / `503 UNAVAILABLE`.** That's Google turning
 a model away under load. It's not your setup and not your key. JARVIS
@@ -701,8 +713,9 @@ config.yaml            personality, voice, safety rules
 .env                   optional extras only (never share this)
 
 core/
-  brain.py             Gemini + the agentic tool-calling loop
+  brain.py             the model + the agentic tool-calling loop
   gemini.py            busy-model failover, timeouts, model bench
+  openrouter.py        OpenRouter: which host gets what, and its privacy rule
   voice_in.py          the microphone, the name, speech-to-text
   attention.py         is it being spoken to? answer, ignore or ask again
   devices.py           moves to a headset when you plug one in
@@ -768,22 +781,25 @@ reads the description and decides.
 
 ## A word on privacy and safety
 
-Your microphone audio is transcribed **on your own machine** — Whisper runs
+Your microphone audio is transcribed **on your own machine**: Parakeet and Whisper run
 locally, nothing is uploaded to transcribe it. Listening for the name
 "Jarvis" happens there too, and what's said without it is dropped. In voice mode
 the microphone stays open (so no first word is lost), but the sound only
 passes through a two-second buffer in memory; nothing is kept.
 
 What *does* leave your laptop: the transcribed text of what you say, sent
-to Google's Gemini API to be thought about, and screenshots when you
-specifically ask JARVIS to look at your screen. That's the trade made for
+to the AI service to be thought about, with what JARVIS remembers that fits
+the question, and screenshots when you specifically ask JARVIS to look at your
+screen. With OpenRouter it goes only to hosts that promise to keep nothing
+("zero data retention"), named one by one in `config.yaml`; that rule is in the
+code and no setting loosens it. With `service: google` it goes to Google. That's the trade made for
 fast replies — a local model on ordinary laptop hardware is slow enough
 (a minute or more per reply) that it stops feeling like a conversation. If
 you'd rather nothing ever leave the machine and are fine with slower
 replies, `core/brain.py` can be pointed back at a local Ollama model
 instead — ask if you want that reverted.
 
-If you add a second model service (`GROQ_API_KEY`), short simple questions go
+With `service: google` and a second model service (`GROQ_API_KEY`), short simple questions go
 to it instead of Google. When Google is down, everything JARVIS can still do
 goes through it, including an email or calendar you ask it to read then.
 What JARVIS remembers about you is never sent to it.

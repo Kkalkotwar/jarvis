@@ -101,6 +101,9 @@ _ALWAYS_HANGING = {
     "and", "or", "but", "because", "nor", "plus", "although",   # a clause must follow
     "whereas", "unless", "whether", "which", "whose",
 }
+# "Are there any new", "show me the latest": of what?
+_NOUN_TO_COME = {"new", "latest", "other", "any", "recent", "next", "more", "last"}
+_BEFORE_A_NOUN = {"any", "the", "some", "a", "my", "have", "are", "there", "these", "those", "show", "find"}
 # Fine at the end of a question that starts with a question word ("What is it
 # made of?", "What is this for?"), hanging otherwise ("Can you add some
 # figures for?").
@@ -141,6 +144,10 @@ def sounds_unfinished(text: str) -> bool:
         return False
     if t.endswith(("...", "…", ",", ";", ":", "-", "–", "—")):
         return True
+    # A finished request always ends in a mark here (36 of 36 for Parakeet, and
+    # Whisper base): "Tell me one thing, are there any new" was cut off (31 Dec).
+    if len(t.split()) >= 5 and re.search(r"[a-z0-9]$", t, re.I):
+        return True
     sentences = re.split(r"(?<=[.!?])\s+", t)
     last = sentences[-1]
     words = re.findall(r"[a-z0-9']+", last.lower())
@@ -159,6 +166,9 @@ def sounds_unfinished(text: str) -> bool:
         return False                 # a one-word answer: "And?", "So?", "Which?"
     if end in _ALWAYS_HANGING:
         return True
+    if end in _NOUN_TO_COME:
+        before = words[-2] if len(words) > 1 else ""
+        return before in _BEFORE_A_NOUN
     if end in _PREPOSITIONS:
         first = next((w for w in words if w not in _OPENING), "")      # "Jarvis, what's my battery at?"
         return first not in _QUESTION_WORDS
@@ -233,7 +243,7 @@ def strip_own_words(heard: str, said: str) -> str:
 # model as a request, hence the lead-ins.
 _STOP_REQUEST = re.compile(
     r"^(?:(?:okay|ok|jarvis|please|hey|oh|no|yes|yeah|right|let'?s|let us|just|so|"
-    r"(?:can|could|will|would) you|you can)\b[\s,.!]*)*"
+    r"(?:can|could|will|would) you|you can|you|i (?:said|told you|say)(?: you)?(?: to)?)\b[\s,.!]*)*"
     r"(?:stop(?: it| talking| there| now| that)?|wait(?: a (?:second|sec|minute|moment))?|hold on|"
     r"hang on|one (?:second|sec|moment|minute)|(?:that'?s )?enough|(?:be )?quiet|shut up|"
     r"pause|never ?mind|cancel(?: that| it)?|okay|ok|thanks|thank you|got it|alright|"
@@ -808,6 +818,11 @@ class Ears:
     on_transcribing, _whispers = None, 0    # for one made without __init__ (tests)
     _sure: list = []                        # the last transcriptions, and whether Whisper was sure
     min_confidence = -0.9
+    # core/parakeet.py, loaded by prepare(); None: Whisper alone, as before 31 Dec.
+    parakeet = None
+    # Its average log-probability: clear English never went under -0.14, with
+    # noise 5 dB below the voice -0.21; spoken Hindi got -0.14 to -0.39.
+    SECOND_LOOK = -0.2
 
     def __init__(self, cfg, speaker=None, mic: Mic | None = None):
         self.cfg = cfg
@@ -914,10 +929,11 @@ class Ears:
         self.speech_test()
         self.calibrate()
         self._start_guard()
-        model = self.load_whisper()
+        self.load_parakeet()
 
         def warm() -> None:
             try:
+                model = self.load_whisper()     # beside Parakeet only a second opinion: nobody waits for it
                 noise = np.random.default_rng(0).normal(0, 0.003, SAMPLE_RATE).astype("float32")
                 segments, _ = model.transcribe(noise, language=self.language, beam_size=1,
                                                vad_filter=False, without_timestamps=True)
@@ -925,7 +941,39 @@ class Ears:
             except Exception:
                 pass
 
+        if self.parakeet is None:
+            self.load_whisper()
         threading.Thread(target=warm, daemon=True, name="whisper-warmup").start()
+
+    def load_parakeet(self) -> None:
+        """The first listener (voice.engine: parakeet), when its files are there."""
+        from core import parakeet
+
+        if self.parakeet is not None or str(self.cfg.get("voice.engine", "parakeet")) != "parakeet":
+            return
+        if not parakeet.ready(self.cfg):
+            print("[ears] the new speech model isn't here yet (python jarvis.py --setup fetches it): Whisper for now.")
+            return
+        try:
+            model = parakeet.Parakeet(self.cfg)
+            model.hear(np.zeros(SAMPLE_RATE, dtype="float32"))      # the first one is slower
+            self.parakeet = model
+            print("[ears] speech to text: Parakeet, Whisper for what it isn't sure of.")
+        except Exception as e:
+            print(f"[ears] Parakeet unavailable ({e}): Whisper instead.")
+
+    def _parakeet_hears(self, audio: np.ndarray) -> tuple[str, float | None] | None:
+        """(words, score) or None when it isn't there, or has just failed."""
+        if self.parakeet is None:
+            return None
+        try:
+            with self._transcribing():
+                text, score = self.parakeet.hear(audio, self.hotwords)
+            return collapse_repeats(text), score
+        except Exception as e:
+            print(f"[ears] Parakeet stopped working ({e}): Whisper from now on.")
+            self.parakeet = None
+            return None
 
     def _start_guard(self) -> None:
         """Feed the echo guard every mic block for the rest of the session:
@@ -1011,6 +1059,13 @@ class Ears:
             print(f"[ears] {e}")
 
     def transcribe_word(self, audio: np.ndarray) -> tuple[str, bool]:
+        """A word check: Parakeet's words when it's sure, else Whisper's."""
+        first = self._parakeet_hears(audio)
+        if first is not None and first[0] and first[1] is not None and first[1] >= self.SECOND_LOOK:
+            return first[0], True
+        return self._whisper_word(audio)
+
+    def _whisper_word(self, audio: np.ndarray) -> tuple[str, bool]:
         """A word check: (text, sure). No speech filter (Silero drops short
         words), no prompt or vocabulary (with a prompt of stop words, Whisper
         wrote "That's enough." for coughs and knocks), no random retries
@@ -1185,7 +1240,10 @@ class Ears:
                     if since is False:
                         return ""
                 elif text:
-                    return self.called(text) or ""
+                    after = self.called(text)
+                    if after is None and len(text.split()) > 2:
+                        return text     # called, but the name came out misspelt this time
+                    return after or ""
                 elif self.last_timing.get("gave_up"):
                     return ""
             return None
@@ -1235,7 +1293,65 @@ class Ears:
     # Recording + transcription
     # ------------------------------------------------------------------
     def transcribe(self, audio: np.ndarray) -> str:
-        """Speech to text, on this computer.
+        """Speech to text, on this computer: Parakeet, and Whisper too when it
+        isn't sure (spoken Hindi, which Whisper puts into English). Two that
+        heard much the same: the better listener's words. Two that didn't:
+        Whisper's if it is sure, else neither was, and JARVIS asks again."""
+        first = self._parakeet_hears(audio)
+        if first is None:
+            return self._whisper_hears(audio)[0]
+        text, score = first
+        self._score = score
+        if not text or gibberish(text):
+            return ""
+        if score is None or score >= self.SECOND_LOOK:
+            self._keep_sure(text, True)
+            return text
+        second, logprob = self._whisper_hears(audio)
+        # An unclear "Hey Jarvis": often one of them writes the name, the other
+        # "Hey Zaravis" or "He is Arvis" (2 to 3 calls in 24 were missed, 31 Dec).
+        after = self.called(text)
+        if after == "":
+            self._keep_sure(text, True)
+            return text
+        if self.called(second) is not None and logprob is not None and logprob >= self.min_confidence:
+            self._keep_sure(second, True)
+            return second
+        a, b = set(_plain_words(text)), set(_plain_words(second))
+        if a and b and len(a & b) >= 0.5 * min(len(a), len(b)):
+            self._keep_sure(text, True)
+            return text
+        if second and logprob is not None and logprob >= self.min_confidence:
+            if after:                   # only the first one caught the name
+                second = f"{self.cfg.assistant_name}, {second}"
+                self._keep_sure(second, True)
+            return second
+        if not second and len(text.split()) <= 2:
+            return ""                   # a faint "Mm-hmm." that Whisper calls silence
+        self._keep_sure(text, False)
+        return text
+
+    def first_words(self, audio: np.ndarray) -> str:
+        """Standing by: the first words, for the name in them. Parakeet didn't
+        write it and wasn't sure, or made nothing out: Whisper has a look too
+        (in a crowd Parakeet alone caught 43 calls of 48, Whisper 47, this 48).
+        When it was sure, that stands: Whisper makes "Hey Jarvis" of a "Hey
+        Travis" that Parakeet gets right at -0.02 to -0.16; real calls it
+        missed were at -0.2 or empty (31 Dec)."""
+        self._whisper_looked = (None, "")
+        text = self.transcribe(audio)
+        (looked, second), self._whisper_looked = self._whisper_looked, (None, "")
+        if self.parakeet is None or self.called(text) is not None or (text and (self._score or 0) >= self.NAME_LOOK):
+            return text
+        if looked is not audio:
+            second = self._whisper_hears(audio)[0]
+        return second if self.called(second) is not None else text
+
+    NAME_LOOK, _score = -0.17, None         # Parakeet's last score
+    _whisper_looked: tuple = (None, "")     # the last recording Whisper heard, and its words
+
+    def _whisper_hears(self, audio: np.ndarray) -> tuple[str, float | None]:
+        """Whisper's words and its confidence in them.
 
         Whisper always works on a 30-second window, so every utterance
         costs about the same however short: on this laptop ~1 s with
@@ -1261,17 +1377,22 @@ class Ears:
             )
             segments = list(segments)
         text = collapse_repeats(" ".join(s.text.strip() for s in segments).strip())
+        logprob = float(np.mean([s.avg_logprob for s in segments])) if segments else None
+        self._whisper_looked = (audio, text)
         if segments:
-            self._note_sure(text, float(np.mean([s.avg_logprob for s in segments])))
+            self._note_sure(text, logprob)
         if echoes_prompt(text, f"{self.hotwords}. {self.hint}") or gibberish(text):
-            return ""
-        return text
+            return "", None
+        return text, logprob
 
     def _note_sure(self, text: str, logprob: float) -> None:
         """Whisper's confidence in a transcription. On noisy test speech (29 Dec)
         nearly everything under -0.9 was words nobody had said (a car or a crowd
         as loud as the speaker), and most above -0.88 was right."""
-        self._sure = ([*self._sure, (text, logprob >= self.min_confidence)])[-6:]
+        self._keep_sure(text, logprob >= self.min_confidence)
+
+    def _keep_sure(self, text: str, sure: bool) -> None:
+        self._sure = ([*self._sure, (text, sure)])[-6:]
 
     def _was_sure(self, text: str) -> bool:
         return next((sure for t, sure in reversed(self._sure) if t == text), True)
@@ -1383,7 +1504,7 @@ class Ears:
                                            None if gone is None else int((gone + 0.1) * SAMPLE_RATE)]
                         if not gate.allow(first):
                             return None
-                        guess = _Guess(ep.last_speech, self.transcribe, first)
+                        guess = _Guess(ep.last_speech, self.first_words, first)
                     if guess is not None and (not guess.running or stop):
                         first_words = self._from_name(guess.result() or "", gate, voices)
                         if not gate.accept(first_words):

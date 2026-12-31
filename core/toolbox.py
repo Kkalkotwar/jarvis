@@ -16,6 +16,7 @@ below, so Google's prompt cache can go on reusing an unchanged start."""
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import NamedTuple
 
 CORE = ("get_weather", "web_search", "system_status", "current_time", "open_app",
@@ -152,6 +153,27 @@ GROUPS: dict[str, Group] = {
 _OF = {tool: name for name, g in GROUPS.items() for tool in g.tools}
 
 
+# Typed Hindi and Marathi (spoken Hindi reaches here in English). "कोई नया ईमेल
+# आया है क्या?" was answered "I can't see emails" (31 Dec). Beginnings of words,
+# without the dots under letters; \b doesn't work after a Devanagari vowel sign.
+_DEVANAGARI = re.compile("[\u0900-\u097f]")
+HINDI = {name: re.compile("|".join(words.split())) for name, words in {
+    "web": "खबर समाचार न्यूज बातम्या वेबसाइट मतलब अर्थ",
+    "papers": "रिसर्च शोध",
+    "memory": "भूल विसर",
+    "people": "भाई बहन पत्नी बीवी दोस्त माँ मां पापा बायको मित्र",
+    "reminders": "रिमाइंडर याद आठवण",
+    "files": "फाइल फोल्डर डेस्कटॉप",
+    "computer": "टाइप स्क्रीनशॉट लॉक",
+    "documents": "दस्तावेज डॉक्युमेंट डॉक्यूमेंट रिपोर्ट",
+    "data": "डेटा चार्ट ग्राफ",
+    "screens": "डैशबोर्ड डॅशबोर्ड स्क्रीन पेज",
+    "maps": "रास्ता रास्ते रूट नक्श मैप सफर यात्रा प्रवास",
+    "calendar": "कैलेंडर कॅलेंडर मीटिंग बैठक अपॉइंटमेंट",
+    "mail": "ईमेल मेल मैसेज संदेश इनबॉक्स टास्क भेज पाठव",
+}.items()}
+
+
 class Toolbox:
     def __init__(self, registry):
         self.registry = registry
@@ -159,7 +181,11 @@ class Toolbox:
     @staticmethod
     def pick(text: str) -> set[str]:
         """The groups these words point to."""
-        return {name for name, g in GROUPS.items() if g.words.search(text or "")}
+        text = unicodedata.normalize("NFD", text or "").replace("\u093c", "")          # ख़बर and खबर are one word
+        found = {name for name, g in GROUPS.items() if g.words.search(text)}
+        if _DEVANAGARI.search(text):
+            found |= {name for name, words in HINDI.items() if words.search(text)}
+        return found
 
     @staticmethod
     def groups_of(tools) -> set[str]:

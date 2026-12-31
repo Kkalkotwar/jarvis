@@ -2,7 +2,7 @@
 
 Researched and tested on 31 December 2026. Prices and limits change often, so check them again before relying on them.
 
-**Status:** research and tests are finished for both services. Nothing in JARVIS was changed. The final choice is still open.
+**Status:** OpenRouter was chosen and built into JARVIS on 31 December 2026. This page is the comparison made before that. Some models and hosts changed while building; the current list is in the plan below.
 
 Everything about the OpenRouter choice (models, hosts, costs, privacy) is in [2026-12-31-openrouter-plan.md](2026-12-31-openrouter-plan.md).
 

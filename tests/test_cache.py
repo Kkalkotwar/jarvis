@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # replace a variable that is already set, so an empty one keeps them out.
 for _key in ("GROQ_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"):
     os.environ[_key] = ""
+os.environ["OPENROUTER_API_KEY"] = ""
+os.environ["JARVIS_SERVICE"] = "google"    # written for Gemini's chain; OpenRouter has its own
 for _stream in (sys.stdout, sys.stderr):     # Devanagari in the results (cp1252 consoles)
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -771,7 +773,7 @@ def _google_connections():
             self.uses = 0
             made.append(self)
 
-        def request(self, wait=0.0):
+        def request(self, wait=0.0, method="GET"):
             self.uses += 1
             _assert(self.uses == 1, "two requests on one connection at once")
             time.sleep(wait)
@@ -834,7 +836,7 @@ def _note():
             "answer": "maths"}
     got = cache_note(turn, 2, 9914)
     want = ("cache: voice 2 · get_weather 6 min old · shortcut system_status 0.4s · "
-            "checked answer · Google cached 9,914 tokens")
+            "checked answer · prompt cached 9,914 tokens")
     return _assert(got == want, got)
 
 
@@ -857,7 +859,7 @@ def _note_slow():
                       "shortcut": {"tool": "system_status", "seconds": 0.81, "used": False},
                       "answer": "papers"}, 0, 0)
     want = ("cache: web_search <1 min old · shortcut system_status too slow (0.8s) · "
-            "earlier paper answer · Google cached 0 tokens")
+            "earlier paper answer · prompt cached 0 tokens")
     return _assert(got == want, got)
 
 

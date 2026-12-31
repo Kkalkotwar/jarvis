@@ -23,7 +23,7 @@ from dataclasses import dataclass
 _BEFORE = {"hey", "hi", "hello", "hay", "he", "he's", "a", "ay", "ok", "okay", "oh", "yo", "so", "and",
            "yes", "yeah", "um", "uh", "dear", "good", "morning", "evening", "afternoon", "night"}
 # "Jarvis" the ways it gets written: Jarvis, Jaarvis, Jarwis, Jervis, Jarves, Garvis, Jharvis, Javis.
-_JARVIS = re.compile(r"(?:j|g|dj|jh|zh)[aeou]+r+h?[vwbf]+h?[aeiouy]+(?:s|z|ss|sh|se|ce|st)|ja+[vw]is")
+_JARVIS = re.compile(r"(?:j|g|dj|jh|zh?)[aeou]+r+h?[vwbf]+h?[aeiouy]+(?:s|z|ss|sh|se|ce|st)|ja+[vw]is")
 _NOT_IT = {"gives", "jars", "journeys", "service", "services", "harvest", "george's"}
 
 _TIME = (r"(?:for |just )*(?:(?:a|an|one|two|three|four|five|ten|fifteen|twenty|thirty|\d+|some|a few|a couple of) )?"
@@ -33,6 +33,10 @@ _PAUSE = re.compile(r"(?:(?:please|just|ok|okay|so|and|wait) )*(?:(?:hold on|han
                     r"don't listen|do not listen|go to sleep|be quiet|mute|pause)"
                     rf"(?: {_TIME})?|wait {_TIME}|{_BACK})(?: please)?(?: {_BACK})?")
 _NEEDS_TIME = re.compile(r"(?:give me|one|just)$")       # "One." or "Give me." alone is no pause
+
+
+_ASKING = re.compile(r"\?$|\b(?:tell me|do one thing|show me|can you|could you|will you)\b|^(?:\W*(?:ok|okay|so|and|now|please|then)\b\W*)*"
+                     r"(?:open|close|play|set|turn|read|check|find|search|remind|what|when|where|which|how|why|is there|are there)\b", re.I)
 
 
 def _words(text: str) -> list[str]:
@@ -160,4 +164,7 @@ class Attention:
             return Decision("again", words)
         self._asked_again = not sure and self._asked_again
         self.active(now)
-        return Decision("answer", words, aside=not named and not fresh)
+        # The owner asking for something is asking JARVIS (31 Dec: "Okay, do one
+        # thing, or tell me." was let go as said to somebody else).
+        asking = who == "you" and bool(_ASKING.search(words.strip()))
+        return Decision("answer", words, aside=not named and not fresh and not asking)

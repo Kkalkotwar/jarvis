@@ -240,9 +240,10 @@ class Speaker:
         if (self.enabled and cfg.get("voice.live_connection", True)
                 and not (self.eleven_key and self.eleven_voice)):
             try:
-                from core.live_voice import LiveVoice
+                from core.live_voice import LiveVoice, TwoLines
 
-                self.live = LiveVoice(float(cfg.get("voice.keep_connection_seconds", 300)))
+                keep, after = float(cfg.get("voice.keep_connection_seconds", 300)), float(cfg.get("voice.second_line_after_seconds", 0.6))
+                self.live = TwoLines(LiveVoice(keep), LiveVoice(keep), after) if after > 0 else LiveVoice(keep)
             except Exception:
                 self.live = None      # older/newer edge-tts: one connection per sentence
 
@@ -962,6 +963,9 @@ class SpeechQueue:
         self.turn_started = time.perf_counter()
         self.first_audio = None
         self.first_render = None
+        self._last_text = ""
+
+    _last_text = ""             # this turn's last sentence, without its marks
 
     def say(self, text: str, audio: Path | None = None, keep: bool = False, manner=None) -> bool:
         """Queue one sentence. `audio` is a file already rendered for it (a
@@ -972,6 +976,10 @@ class SpeechQueue:
         text = (text or "").strip()
         if not text or not self.speaker.enabled or not self.speaker._ensure_mixer():
             return False
+        plain = re.sub(r"\W+", " ", text).strip().lower()
+        if plain and plain == self._last_text:
+            return True             # "Noted, Sir." before the tool and again after it (31 Dec)
+        self._last_text = plain
         with self._lock:
             self._pending += 1
             self._idle.clear()

@@ -43,6 +43,10 @@ _ASKED = [re.compile(p, re.I) for p in (
     rf"(?:\b(?:{_VERB})|\b(?:start|keep|begin|try|prefer|like|love|go on|continue)\s+"
     rf"(?:speaking|talking|replying|answering|chatting))"
     rf"(?:\s+(?:{_GAP})){{0,4}}\s+(?:in|to|into|with)\s+{_LANG}",
+    # "back to English", "Okay, back to Hindi now" (31 Dec: it answered the message before)
+    rf"^\W*(?:(?:ok|okay|so|now|right|alright|please|jarvis|and|let'?s|can we|go|come|switch|change|get)\W+)*back\s+(?:to|in|into)\s+{_LANG}",
+    # "speaking Hindi now", "English again"
+    rf"\b(?:speaking|talking)\s+(?:in\s+)?{_LANG}\s+(?:now|please|from now)", rf"^\W*(?:(?:ok|okay|now|so)\W+)*{_LANG}\s+again\b",
     # "speak Hindi", "let's talk Marathi"
     rf"\b(?:speak|talk)\s+{_LANG}",
     # "Hindi mein baat karo", "हिंदी में बात करो"
@@ -91,6 +95,23 @@ def requested(text: str, current: str = "english") -> str | None:
     if current in refused and current != "english":
         return "english"
     return None
+
+
+_ONLY = re.compile(
+    rf"\W*(?:(?:ok|okay|so|now|and|right|alright|yes|yeah|no|please|jarvis|just|then|let'?s|i said|i want you to|can (?:you|we)|could (?:you|we)|"
+    rf"will you|you (?:can|should)|start|{_VERB}|speaking|talking|replying|answering|go|come|get|to|with|me|in|into|back|the|language|"
+    rf"only|from|on|again|mein|me|baat|karo|kar|{_LANG.replace('?P<lang>', '?:')})\b\W*)+", re.I)
+
+
+def only_switch(text: str) -> bool:
+    """The whole message is about which language to speak: nothing for the model."""
+    return bool(requested(text) or requested(text, "hindi")) and bool(_ONLY.fullmatch((text or "").strip()))
+
+
+def switched(language: str, title: str) -> str:
+    """What JARVIS says to it, in that language."""
+    return {"hindi": f"ठीक है {title}, अब हिंदी में बात करते हैं।", "marathi": f"ठीक आहे {title}, आता मराठीत बोलूया."}.get(
+        language, f"Back to English, {title}.")
 
 
 def prompt_line(language: str, user: str) -> str:

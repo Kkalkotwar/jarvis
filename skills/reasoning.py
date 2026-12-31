@@ -98,7 +98,7 @@ def solve_carefully(reg, problem: str, speak_answer: bool = True,
     if tell is not None:
         tell()                  # "This one needs my stronger model, Sir."
     llm = llm or gemini.shared(cfg)
-    chain = list(cfg.get("assistant.reasoning_models") or []) or cfg.models
+    chain = cfg.strong_models
     level = str(cfg.get("assistant.reasoning_thinking", "low")).upper()
     timeout = float(cfg.get("assistant.reasoning_timeout_seconds", 90))
     config = types.GenerateContentConfig(
@@ -108,7 +108,7 @@ def solve_carefully(reg, problem: str, speak_answer: bool = True,
             thinking_level=(getattr(types.ThinkingLevel, level, None)
                             or getattr(types.ThinkingLevel, "LOW", None))),
         tools=([types.Tool(code_execution=types.ToolCodeExecution())]
-               if check_with_code else None),
+               if check_with_code and cfg.service != "openrouter" else None),
         # Without it the SDK prints an "automatic function calling" warning
         # into the console on every call.
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
@@ -157,6 +157,11 @@ def solve_carefully(reg, problem: str, speak_answer: bool = True,
 
 
 def register(reg) -> None:
+    check = {} if reg.cfg.service == "openrouter" else {        # Google's own sandbox
+        "check_with_code": boolean("true only for heavy number crunching "
+                                   "(long arithmetic, statistics on a list of "
+                                   "numbers, iterations): it verifies with "
+                                   "Python, about two seconds slower.")}
     reg.add("solve_carefully",
             "Hand a HARD problem to a stronger model that reasons step by step "
             "before answering: multi-step maths (algebra, calculus, combinatorics, "
@@ -175,10 +180,7 @@ def register(reg) -> None:
                                          "now, spoken directly. false: you get the "
                                          "full worked solution back for a next step, "
                                          "such as writing it into a document."),
-                 "check_with_code": boolean("true only for heavy number crunching "
-                                            "(long arithmetic, statistics on a list of "
-                                            "numbers, iterations): it verifies with "
-                                            "Python, about two seconds slower.")},
+                 **check},
                 ["problem"]),
             lambda problem, speak_answer=True, check_with_code=False:
                 solve_carefully(reg, problem, speak_answer, check_with_code))

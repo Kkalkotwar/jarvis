@@ -118,6 +118,18 @@ conversation ends (your own words, in your voice; never passwords, health or
 money). "What have you learned about me?" lists them, "forget that" removes
 one, and `learning: enabled: false` in `config.yaml` turns it off.
 
+People get a card: "Rahul is my brother, his birthday is 4 May." It's used
+only when you mention them. JARVIS never guesses anyone's age.
+
+**Sir or Ma'am.** It picks one from the sound of the voice, on your laptop, and
+uses neither when it isn't clear. It can be wrong (about 4 voices in 100 in our
+test): "call me Ma'am" or "call me Sir" settles it for good.
+
+**Has feelings of its own.** Good news makes it glad, bad news sad, and it
+shows in its words and in the pace and loudness of its voice (the pitch never
+changes). A little sarcasm now and then, never about people. "Tone it down"
+halves it, "show more feeling" brings it back, "no sarcasm" ends the jokes.
+
 **Briefs you in the morning.** "Brief me", or "what's my day like?": the
 weather, today's meetings, reminders, tasks due, unread email and builds
 finished overnight, in about half a minute. It offers once a day, in the
@@ -129,9 +141,25 @@ even mid-conversation.
 
 **Knows your voice.** Once you've recorded your voiceprint (a minute, see
 below), only your voice can approve the risky steps it asks about first:
-deleting, sending email, running code. Anyone else gets a polite "That one
-needs Sir's voice". Everything else works for anyone, as before. The check
-runs on your laptop while JARVIS waits for its model, so it adds no wait.
+deleting, sending email, running code. Other people are guests: JARVIS chats
+with them, looks things up and opens websites in a separate guest window,
+but your calendar, email, files, memories and the laptop itself are closed to
+them, in code. If it isn't sure it's you, it asks you to say that again with a
+few more words. A regular visitor can have their voice remembered, only if
+they say yes themselves. The check runs on your laptop, while you're talking.
+
+**A second person with your access.** "Give Priya the same access as me", then
+"yes, go ahead". From then on Priya's voice counts like yours: private things,
+every tool, and the yes for risky steps. Only your own voice can give this or
+take it back ("make Priya a guest again").
+
+**Shows what it's doing.** "Open full screen" shows a living brain: the part
+that lights up is the one really at work (weather, calendar, memory...). Every
+answer gets a glass panel beside it: "keep that", "close everything", "bring
+back the weather". With nothing to do, it shows the weather, your day, your
+reminders and the last things you asked. Colours: "red and gold", "calm
+colours", "back to blue". Three small sounds (listening, done, needs you):
+"no sounds" turns them off.
 
 **Optional, once you set them up:** your Google account (above), and
 smart-home control over lights, fans, AC and TV.
@@ -533,7 +561,8 @@ Lower `voice: barge_in_margin_db:` to 9 to make it easier, though it may then
 stop itself now and then. With headphones it can't hear itself, so it works
 every time. `--setup` should say "interrupt by voice: on".
 
-**The monitor is heavy on the laptop.** Set `monitor: effects: light`. It also
+**The window is heavy on the laptop.** Set `monitor: effects: light` (fewer
+neurons, no glow). It also
 drops to the light look by itself when it can't keep up, draws nothing while
 nothing happens, and holds still while JARVIS works out what you said.
 
@@ -818,4 +847,10 @@ character, screens, maps and your Google apps, and knowing your voice
   same assistant, with the same memory, from anywhere in the house.
 
 Ask me for any of these and I'll build it into this codebase.
+
+## Credits
+
+`core/voice_title.npz` (Sir or Ma'am from a voice) holds a few numbers fitted on
+speakers of [LibriSpeech](https://www.openslr.org/12) (Panayotov, Chen, Povey and
+Khudanpur; CC BY 4.0). No recordings are included.
 

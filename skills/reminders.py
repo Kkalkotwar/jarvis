@@ -34,6 +34,7 @@ def register(reg) -> None:
         rows = mem.pending_reminders()
         if not rows:
             return "Nothing pending."
+        reg.show("list", {"title": "Reminders", "items": [{"when": r["due"], "text": r["text"]} for r in rows]})
         return "\n".join(f"#{r['id']} — {r['due']} — {r['text']}" for r in rows)
 
     def cancel_reminder(reminder_id: int) -> str:

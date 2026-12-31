@@ -23,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 
-from core import background, hud, telemetry
+from core import background, hud, mindmap, telemetry
 from core.config import Config, path_is_allowed
 from core.hud import tool_label
 from skills import claude_code, visuals
@@ -431,9 +431,10 @@ def card_work() -> dict | None:
         reader = claude_code.reader_of(job["id"])
         return {"about": "Building " + job["name"].replace("-", " "),
                 "now": _capital(_unnamed(reader.now(None).split(", ")[0])) if reader and reader.steps else "Getting started",
-                "steps": [x.status for x in list(reader.steps)][-400:] if reader else []}
+                "steps": [x.status for x in list(reader.steps)][-400:] if reader else [], "part": "builds"}
     others = background.running()
-    return {"about": "Working on the " + others[0], "now": "Working on the " + others[0], "steps": []} if others else None
+    return {"about": "Working on the " + others[0], "now": "Working on the " + others[0], "steps": [],
+            "part": mindmap.behind(others[0])} if others else None
 
 
 def show(job_id: int | None) -> None:
@@ -518,14 +519,26 @@ def obey(order: tuple) -> str | None:
                 return "How's that?"
             open_up()                       # (29 Dec: this did nothing, and the model said "Done")
             return "Here you go."
-        there.bigger(1 if kind == "bigger" else -1)
+        if there.shelf.newest():            # the map or page that just came up, more likely
+            there.obey((kind, ""))
+        else:
+            there.bigger(1 if kind == "bigger" else -1)
         return "How's that?"
     there.words(kind == "show")
     return "Your words are hidden." if kind == "hide" else "They're back on screen."
 
 
-def show_monitor(job: str = "", action: str = "open", screen: str = "") -> str:
+def show_monitor(job: str = "", action: str = "open", screen: str = "", theme: str = "", sounds: str = "") -> str:
     try:
+        if theme or sounds:
+            look = getattr(_reg, "look", None)
+            if look is None:
+                return "Not done: the window's colours and sounds only exist in voice mode."
+            theme = theme and next((t for t in ("red", "calm", "cyan") if t in theme.lower()), "cyan" if "blue" in theme.lower() else "")
+            if not theme and not sounds:
+                return "Not done: the window comes in blue, red (red and gold) or calm."
+            done = [look(("theme", theme)) if theme else "", look(("sounds", "off" if "off" in sounds.lower() else "on")) if sounds else ""]
+            return " ".join(d for d in done if d)
         action = str(action or "open").strip().lower()
         if screen and action == "open" or action == "move":
             there = window()
@@ -658,7 +671,13 @@ def demo(name: str = "", speed: float = 10.0) -> str | None:
 PAGE_CALLS = (step_details, stop_build, redirect_build, show_item)
 
 
+_reg = None
+
+
 def register(reg) -> None:
+    global _reg
+    _reg = reg
+
     def started(job_id: int) -> None:
         threading.Thread(target=show_monitor, args=(str(job_id),), daemon=True).start()
     claude_code.on_start = started if _cfg.get("monitor.open_with_builds", False) else None
@@ -668,10 +687,12 @@ def register(reg) -> None:
             "code as it's typed, or your own requests and background work and where their time "
             "goes. Use for 'show me the build', 'open the monitor', 'let me watch it', 'show me "
             "what you're doing', 'why was that slow', 'full screen' (never a key press like F11 for that); "
-            "also to put it on a TV or another screen, make it bigger or smaller, or put it back in its corner. For a finished build's page itself, "
+            "also to change its colours or its sounds, put it on a TV or another screen, make it bigger or smaller, or put it back in its corner. For a finished build's page itself, "
             "use show_claude_job.",
             obj({"job": s("The build's name or number; 'live' for your own requests and work. Blank: "
                           "what's running now, else the latest build."),
                  "action": s("open (the default), corner, move, bigger, smaller, hide_words or show_words."),
-                 "screen": s("With move: which screen, e.g. 'TV', 'projector', 'other', 'laptop'.")}),
+                 "screen": s("With move: which screen, e.g. 'TV', 'projector', 'other', 'laptop'."),
+                 "theme": s("New colours for the window: blue, red (red and gold) or calm."),
+                 "sounds": s("on or off.")}),
             show_monitor)

@@ -233,7 +233,8 @@ def chart_data(path: str, y: str, x: str = "", kind: str = "line", aggregate: st
         png = chart_png(spec, out_dir=_media_dir())
     except Exception as e:
         return f"Couldn't draw that chart: {e}"
-    shown = show and _show(png, spec["title"])
+    shown = show and ((_panel("picture", {"title": spec["title"], "path": png}) if kind == "pie" else _panel("chart", spec))
+                      or _show(png, spec["title"]))
     facts = []
     for name, vals in list(spec["series"].items())[:3]:
         if vals:
@@ -380,7 +381,12 @@ def _warm_up() -> None:
         pass
 
 
+_panel = lambda *_a: False      # a panel in JARVIS's window, when that's open
+
+
 def register(reg) -> None:
+    global _panel
+    _panel = reg.show
     reg.add("inspect_data",
             "Look inside a data file (CSV, Excel, JSON, Parquet): rows, columns, "
             "types, missing values, summary statistics, top categories, strongest "

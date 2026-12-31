@@ -50,6 +50,11 @@ def _w(pattern: str) -> re.Pattern:
     return re.compile(rf"\b(?:{pattern})\b", re.I)
 
 
+RELATIONS = (r"brothers?|sisters?|mother|mom|mum|father|dad|parents?|wife|husband|partner|son|daughter|"
+             r"child(?:ren)?|kids?|friends?|cousins?|uncle|aunt|nephew|niece|grand\w+|boss|manager|"
+             r"colleagues?|neighbou?rs?|teacher|doctor|girlfriend|boyfriend|fianc\w+|family|roommates?|"
+             r"flatmates?|classmates?|(?:\w+-|\w+ )in-law")
+
 GROUPS: dict[str, Group] = {
     "briefing": Group("the briefing on the user's day", ("morning_briefing",),
                       _w(r"brief\w*|good morning|my (?:day|morning)|catch me up|what did i miss")),
@@ -66,6 +71,11 @@ GROUPS: dict[str, Group] = {
                        r"forget|forgot|remember\w*|memor\w+|yesterday|last (?:time|week|night)|"
                        r"earlier|previous\w*|(?:did|have) (?:we|i) (?:talk\w*|discuss\w*|say|said|"
                        r"tell|told|ask\w*)|we (?:talked|discussed|spoke)|the other day")),
+    "people": Group("the people in the user's life, knowing a voice, giving somebody the user's own access",
+                    ("remember_person", "forget_person", "remember_voice", "trust_person"),
+                    _w(r"birthdays?|born|who(?:'s| is| \w+ (?:is|was))|(?:my|our) (?:\w+ )?(?:" + RELATIONS + r")|"
+                       r"guests?|owners?|access\w*|trust\w*|users?|voices?|"
+                       r"(?:his|her|their|\w+'s) voice|forget (?!about|it|that|this)\w+")),
     "reminders": Group("listing and cancelling reminders",
                        ("list_reminders", "cancel_reminder"),
                        _w(r"remind\w*|alarms?|timers?")),
@@ -132,7 +142,7 @@ GROUPS: dict[str, Group] = {
                     ("delegate_to_claude", "refine_claude_job", "check_claude_jobs",
                      "show_claude_job", "cancel_claude_job", "claude_edit_project",
                      "claude_usage", "show_monitor", "redirect_claude_job"),
-                    _w(r"claude|monitor\w*|full ?screen|bigger|windows?|redirect\w*|instead|watch|build\w*|built|jobs?|apps? (?:for|that|to|which)|"
+                    _w(r"claude|monitor\w*|themes?|colou?rs?|sounds?|chimes?|full ?screen|bigger|windows?|redirect\w*|instead|watch|build\w*|built|jobs?|apps? (?:for|that|to|which)|"
                        r"applications?|websites?|web ?apps?|games?|projects?|develop\w*|"
                        r"make (?:it|the|this|that)|refactor\w*|codebase|progress|status|usage|"
                        r"finished|ready|how (?:long|much (?:time|longer))|time (?:is )?left|"

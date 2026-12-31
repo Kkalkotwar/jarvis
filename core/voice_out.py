@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")  # no banner in the console
 
@@ -39,8 +40,8 @@ VOICE_REST_SECONDS = 300
 VOICE_REST_MAX = 3600
 DEFAULT_BACKUP_VOICES = {
     "english": ["en-GB-ThomasNeural"],
-    "hindi": ["en-US-BrianMultilingualNeural", "hi-IN-SwaraNeural"],
-    "marathi": ["en-US-BrianMultilingualNeural", "mr-IN-AarohiNeural"],
+    "hindi": ["en-US-BrianMultilingualNeural", "en-AU-WilliamMultilingualNeural"],
+    "marathi": ["en-US-BrianMultilingualNeural", "en-AU-WilliamMultilingualNeural"],
 }
 # Sentences in a row that no voice could make before Microsoft's service
 # counts as down (it changed something), not one voice being busy.
@@ -166,7 +167,7 @@ class Speaker:
         # English voice can't read that script at all.
         self.voices = {
             "english": self.voice,
-            "hindi": cfg.get("voice.tts_voice_hindi", "hi-IN-MadhurNeural"),
+            "hindi": cfg.get("voice.tts_voice_hindi", "mr-IN-ManoharNeural"),
             "marathi": cfg.get("voice.tts_voice_marathi", "mr-IN-ManoharNeural"),
         }
         backups = cfg.get("voice.tts_backup_voices", None)
@@ -211,6 +212,8 @@ class Speaker:
         self._decoded: dict = {}      # path -> samples, for clips played again (acks)
 
         self._mixer_ready = False
+        self.sounds = bool(cfg.get("window.sounds", True))      # core/sounds.py
+        self.sounds_dir = cfg.data_dir / "sounds"
         self._lock = threading.Lock()
         self._edge_down_until = 0.0   # skip edge-tts until then (it just failed)
         self._no_audio = 0            # sentences in a row no voice could make
@@ -347,7 +350,7 @@ class Speaker:
         import edge_tts
 
         comm = edge_tts.Communicate(
-            text, voice or self.voice, rate=self.rate, pitch=self.pitch
+            text, voice or self.voice, rate=self._manner().rate, pitch=self.pitch
         )
         await comm.save(str(out_path))
 
@@ -409,7 +412,25 @@ class Speaker:
         if out_path.stat().st_size <= 64:   # a WAV header and nothing else
             raise NoSystemVoice("the Windows voice made no audio for that")
 
-    def render(self, text: str, base: Path, pin: bool = False) -> Path:
+    def _manner(self) -> "SimpleNamespace":
+        """How this thread's sentence is said: its feeling's (render), or as
+        always. The pitch isn't in it: that never changes."""
+        m = getattr(getattr(self, "_made", None), "manner", None)
+        if m is None:
+            return SimpleNamespace(rate=getattr(self, "rate", "+0%"), volume=0, gap=getattr(self, "gap", 0.3))
+        return SimpleNamespace(rate=f"{m.rate:+d}%", volume=m.volume, gap=m.gap)
+
+    def render(self, text: str, base: Path, pin: bool = False, manner=None) -> Path:
+        """_render, said with a feeling (`manner`, a core.mood.Manner)."""
+        if manner is None:
+            return self._render(text, base, pin)
+        self._made.manner = manner
+        try:
+            return self._render(text, base, pin)
+        finally:
+            self._made.manner = None
+
+    def _render(self, text: str, base: Path, pin: bool = False) -> Path:
         """Turn text into an audio file next to `base` (no extension) and
         return its path. With the voice cache (self.clips, Phase 9): a
         sentence said before comes from disk; one said for the second time,
@@ -420,7 +441,8 @@ class Speaker:
         if clips is None:
             return self._render_coloured(text, base)
         voice = self.voices.get(self.language_of(text)) or self.voice
-        key = clips.key(text, voice, self.rate, self.pitch, self.fx, getattr(self, "gap", 0.3))
+        how = self._manner()
+        key = clips.key(text, voice, how.rate, self.pitch, self.fx, how.gap, how.volume)
         hit = clips.get(key)
         if hit is not None:
             self.last_route = "cache"
@@ -456,7 +478,7 @@ class Speaker:
             try:
                 from core import voice_fx
 
-                return voice_fx.colour_file(out, self.fx, getattr(self, "gap", 0.3))
+                return voice_fx.colour_file(out, self.fx, self._manner().gap, self._manner().volume)
             except Exception as e:
                 self.warn(f"the AI colour failed ({type(e).__name__}: {e}); plain voice",
                           key="fx")
@@ -493,7 +515,7 @@ class Speaker:
                 too_long = False
                 for voice in chain:
                     try:
-                        audio = self.live.synthesize(text, voice, self.rate, self.pitch)
+                        audio = self.live.synthesize(text, voice, self._manner().rate, self.pitch)
                     except TooLong:
                         too_long = True             # edge-tts splits long text itself
                         break
@@ -558,8 +580,9 @@ class Speaker:
         try:
             from core import voice_fx
 
-            return voice_fx.colour_bytes(audio, out.with_suffix(".wav"), self.fx,
-                                         getattr(self, "gap", 0.3)), True
+            how = self._manner()
+            return voice_fx.colour_bytes(audio, out.with_suffix(".wav"), self.fx, how.gap,
+                                         **({"volume": how.volume} if how.volume else {})), True
         except Exception as e:
             self.warn(f"the AI colour failed ({type(e).__name__}: {e}); plain voice",
                       key="fx")
@@ -766,6 +789,21 @@ class Speaker:
         if self.echo is not None:
             self.echo.clip_ended(time.perf_counter())
 
+    def chime(self, name: str) -> None:
+        """One of the small sounds (core/sounds.py), unless something is being
+        said: a sound never makes the voice wait. is_speaking stays off, since
+        the microphone ignores what it hears while that's set."""
+        if not (self.sounds and self.enabled and self._ensure_mixer() and self._lock.acquire(blocking=False)):
+            return
+        try:
+            from core import sounds
+
+            self.play_file(sounds.path(name, self.sounds_dir))
+        except Exception as e:
+            print(f"[voice] no sound ({e})")
+        finally:
+            self._lock.release()
+
     def _tell_echo(self, audio: Path, t_call: float) -> None:
         """Tell the echo guard what just started playing. Decoding at 16 kHz
         takes 13-19 ms here, after play(), so it never delays the voice;
@@ -925,9 +963,10 @@ class SpeechQueue:
         self.first_audio = None
         self.first_render = None
 
-    def say(self, text: str, audio: Path | None = None, keep: bool = False) -> bool:
+    def say(self, text: str, audio: Path | None = None, keep: bool = False, manner=None) -> bool:
         """Queue one sentence. `audio` is a file already rendered for it (a
-        cached acknowledgement), kept afterwards if `keep`. Returns False
+        cached acknowledgement), kept afterwards if `keep`; `manner`, how it
+        feels (core/mood.py), None as always. Returns False
         when there's no voice to speak with, so the caller can show the
         text instead."""
         text = (text or "").strip()
@@ -938,7 +977,7 @@ class SpeechQueue:
             self._idle.clear()
             generation = self._generation
         self.speaker.is_speaking.set()
-        self._texts.put((generation, text, audio, keep))
+        self._texts.put((generation, text, audio, keep, manner))
         return True
 
     def wait_idle(self, timeout: float | None = None) -> bool:
@@ -984,7 +1023,7 @@ class SpeechQueue:
 
     def _render_loop(self) -> None:
         while True:
-            generation, text, audio, keep = self._texts.get()
+            generation, text, audio, keep, manner = self._texts.get()
             if generation != self._generation:
                 self._finished_one()
                 continue
@@ -999,7 +1038,8 @@ class SpeechQueue:
                 keep = False
                 begun = time.perf_counter()
                 try:
-                    audio = self.speaker.render(text, base)
+                    audio = (self.speaker.render(text, base) if manner is None
+                             else self.speaker.render(text, base, manner=manner))
                     if self.first_render is None:
                         self.first_render = time.perf_counter() - begun
                     # A clip the voice cache keeps is played, never deleted.

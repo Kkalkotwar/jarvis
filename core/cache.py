@@ -332,6 +332,7 @@ class Cache:
         self.stats: dict[str, int] = {}
         self.turn: dict = {}
         self.start_turn()
+        self.look_now = threading.Event()        # something kept fresh was changed: read it again
         self._lock = threading.Lock()
         self._results: dict[str, list] = {}       # key -> [tool, result, at]
         location = str(cfg.get("user.location") or "")
@@ -405,6 +406,10 @@ class Cache:
                 args["location"] = ""
         return args_key(name, args, handler)
 
+    def lookup(self, name: str, args: dict, handler) -> str:
+        """The key of this lookup, here and in Registry.kept."""
+        return self._key(name, args, handler)
+
     def recent(self, name: str, args: dict, handler) -> tuple[str, float] | None:
         """A result still fresh enough, and its age in seconds; or None."""
         minutes = self.fresh_minutes(name)
@@ -439,6 +444,8 @@ class Cache:
             for key in [k for k, e in self._results.items() if e[0] == name]:
                 self._results.pop(key, None)
         self.store.write("DELETE FROM results WHERE tool = ?", (name,))
+        if any(name == tool for tool, _ in REFRESH):
+            self.look_now.set()
 
     # -- layer 3: shortcuts --------------------------------------------
     def _matches(self, stored: frozenset, tool: str, words: frozenset) -> bool:
@@ -650,9 +657,11 @@ class Cache:
         return (f"Forgotten: the stored answer to '{gone['question'][:100]}'. "
                 f"It won't be used again.")
 
-    def refresh_once(self, registry) -> list[str]:
+    def refresh_once(self, registry, first: bool = False) -> list[str]:
         """Home weather and today's calendar, when missing or within a
-        minute of going stale. Returns the tools refreshed."""
+        minute of going stale. Returns the tools refreshed. `first` in this
+        session: also when only the words are left from the last one (the
+        window's home view needs the numbers)."""
         done = []
         if not self.cfg.get("cache.refresh", True):
             return done
@@ -665,10 +674,12 @@ class Cache:
             key = self._key(name, args, handler)
             with self._lock:
                 entry = self._results.get(key)
-            if entry is not None and self.clock() - entry[2] < minutes * 60 - 60:
+            if (entry is not None and self.clock() - entry[2] < minutes * 60 - 60
+                    and not (first and not registry.kept(key))):
                 continue
             try:
-                result = handler(**args)
+                with registry.watching(name, key, quiet=True):      # its panel is kept, not put up
+                    result = handler(**args)
             except Exception:
                 continue
             if not looks_failed(result):
@@ -678,15 +689,20 @@ class Cache:
 
     def start_refresh(self, registry, running) -> threading.Thread:
         def loop() -> None:
+            first = True
             while running():
                 try:
-                    self.refresh_once(registry)
+                    self.refresh_once(registry, first)
                 except Exception:
                     pass
+                first = False
                 for _ in range(60):
                     if not running():
                         return
-                    time.sleep(1)
+                    time.sleep(1)           # also what Google needs to show a change
+                    if self.look_now.is_set():
+                        self.look_now.clear()
+                        break
         t = threading.Thread(target=loop, daemon=True, name="cache-refresh")
         t.start()
         return t

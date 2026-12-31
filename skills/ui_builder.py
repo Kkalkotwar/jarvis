@@ -181,6 +181,22 @@ def _designer_config(max_tokens: int):
     )
 
 
+def being_built() -> list[str]:
+    """The pages being made right now."""
+    with _lock:
+        return list(_building)
+
+
+def what_is_real(src: str) -> str:
+    """For the model: whether what the page shows is real. "It's all real data,
+    Sir", it said of made-up numbers (30 Dec)."""
+    if re.search(r"\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource", src):
+        return " Some of what it shows is fetched live; the rest is only what was in the request."
+    n = len(re.findall("SIMULATED", src))
+    return (" It shows no live data: any number that wasn't in the request is made up as an example"
+            + (f" ({n} marked SIMULATED)" if n else "") + ". Say so if asked; never call it real.")
+
+
 def _chain() -> list[str]:
     """The designer models, then the everyday ones: a plainer page beats
     none when the stronger models are all busy."""
@@ -232,7 +248,7 @@ def _detailed(handle: str, title: str, request: str, previous: str | None,
             except Exception as e:
                 print(f"   [ui] fixing '{handle}' failed: {str(e)[:120]}")
         background.step("putting it on screen")
-        visuals.reveal(handle, window, path)
+        visuals.reveal(handle, window, path, title)
     finally:
         with _lock:
             _building.pop(handle, None)
@@ -246,7 +262,8 @@ def _detailed(handle: str, title: str, request: str, previous: str | None,
             + (f", after fixing what the browser reported ({'; '.join(first_errors)})"
                if first_errors and not errors else "")
             + (f". It still reports: {'; '.join(errors)}" if errors else "")
-            + f". To change it: build_ui(name='{handle}', request='<the change>'); for something "
+            + "." + what_is_real(src)
+            + f" To change it: build_ui(name='{handle}', request='<the change>'); for something "
               f"far richer, level='advanced'.")
     return spoken, note
 

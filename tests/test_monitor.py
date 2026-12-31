@@ -877,7 +877,7 @@ def part6():
     (TMP / "work" / "tea2").mkdir(parents=True, exist_ok=True)
     cc._start("a tea page", "tea", TMP / "work" / "tea2", kind="workspace", advanced=True)
     first = last_job()
-    until(lambda: cc.reader_of(first["id"]) and len(cc.reader_of(first["id"]).steps) > 1, 8)
+    until(lambda: cc.reader_of(first["id"]) and len(cc.reader_of(first["id"]).steps) > 2, 8)      # the third is cut off halfway
     said = cc.redirect_claude_job("tea", "use a dark theme")
     second = last_job()
     until(lambda: len(given) > 1, 5)

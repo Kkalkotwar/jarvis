@@ -1098,7 +1098,15 @@ def _latest(status: str | None = "done") -> dict | None:
 def show_claude_job(job: str = "") -> str:
     """Put a finished Claude build's page on screen (a JARVIS window)."""
     try:
-        rec = _find(job) if str(job or "").strip() else (_latest("done") or _latest(None))
+        from core import background
+        from skills import ui_builder
+        asked = str(job or "").strip()
+        rec = _find(asked) if asked else (_latest("done") or _latest(None))
+        making = ui_builder.being_built()
+        if making and (rec is None or not asked or asked.lower().replace(" ", "-") in making):
+            work = " ".join(background.running_now())
+            return (f"'{making[-1]}' is still being made, by you: nothing to show yet. It goes on screen by itself "
+                    "when it's ready." + (f" Now: {work}" if work else ""))
         if rec is None:
             names = sorted({j["name"] for j in _jobs.values()})
             return (f"No Claude job called '{job}'. Known jobs: "

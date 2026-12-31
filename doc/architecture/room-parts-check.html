@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JARVIS: the parts check</title>
+<style>
+:root{--void:#04121a;--panel:#0a222e;--line:#1d4a5c;--cyan:#2fd4ff;--ink:#e2f5ff;--quiet:#9fc2d0;--warm:#ffd3a1;--amber:#ffb020;
+  --font:Bahnschrift,"DIN Alternate","Segoe UI Variable","Segoe UI",system-ui,sans-serif}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--void);color:var(--ink);font:18px/1.55 var(--font)}
+main{max-width:1120px;margin:0 auto;padding:0 32px 96px}
+h1{font-size:clamp(34px,5vw,56px);line-height:1.08;font-weight:600;margin:56px 0 14px;max-width:17em}
+h2{font-size:30px;line-height:1.2;font-weight:600;margin:72px 0 8px}
+p{margin:0 0 16px;max-width:44em}
+.lead{font-size:21px;color:var(--quiet)}
+nav{position:sticky;top:0;z-index:2;background:var(--void);border-bottom:1px solid var(--line)}
+nav div{max-width:1120px;margin:0 auto;padding:0 32px;display:flex;gap:26px;overflow-x:auto}
+nav a{color:var(--quiet);text-decoration:none;padding:13px 0;white-space:nowrap;font-size:16px}
+nav a:hover{color:var(--cyan)}
+section{scroll-margin-top:52px}
+:focus-visible{outline:2px solid var(--warm);outline-offset:3px}
+a{color:var(--cyan)}
+figure{margin:28px 0 0}
+svg{display:block;width:100%;height:auto}
+svg text{font-family:var(--font);fill:var(--ink)}
+svg .s{fill:var(--quiet);font-size:15px}
+.scroll{overflow-x:auto;margin-top:20px}
+table{border-collapse:collapse;width:100%;min-width:640px}
+th,td{text-align:left;vertical-align:top;padding:12px 18px 12px 0;border-bottom:1px solid var(--line)}
+thead th{color:var(--quiet);font-weight:400;font-size:16px}
+tbody th{font-weight:600}
+td.n,th.n{text-align:right;white-space:nowrap;padding-right:0;font-variant-numeric:tabular-nums}
+tr.sum th,tr.sum td{border-bottom:0;color:var(--warm);font-size:20px}
+.bar{display:flex;height:64px;margin:26px 0 6px;border-radius:4px;overflow:hidden}
+.bar span{display:flex;align-items:center;padding:0 14px;color:#02141c;font-weight:600;white-space:nowrap;overflow:hidden}
+.ok{color:#7fe3b0}.no{color:var(--amber)}
+ol.steps{list-style:none;margin:28px 0 0;padding:0;counter-reset:k}
+ol.steps>li{counter-increment:k;display:grid;grid-template-columns:64px 1fr 210px;gap:0 20px;padding:0 0 34px;position:relative}
+ol.steps>li::before{content:counter(k);width:44px;height:44px;border-radius:50%;border:2px solid var(--cyan);background:var(--void);display:grid;place-items:center;font-size:20px;z-index:1}
+ol.steps>li:not(:last-child)::after{content:"";position:absolute;left:21px;top:44px;bottom:0;width:2px;background:var(--line)}
+ol.steps h3{margin:6px 0 6px;font-size:22px;font-weight:600;line-height:1.25}
+ol.steps p{margin:0 0 8px}
+ol.steps .cost{padding-top:9px;color:var(--warm);text-align:right}
+ol.steps ul,ul.plain{margin:0;padding-left:20px}
+ol.steps li li,ul.plain li{margin:4px 0;max-width:44em}
+ol.steps .buy::before{border-color:var(--amber)}
+.talk{display:grid;gap:10px;margin-top:22px;padding:0;list-style:none;counter-reset:t;max-width:46em}
+.talk li{counter-increment:t;display:grid;grid-template-columns:34px 1fr;padding:12px 16px;background:var(--panel);border-radius:4px}
+.talk li::before{content:counter(t);color:var(--cyan)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 56px}
+.two h2{margin-bottom:12px}
+.src{font-size:15px;color:var(--quiet);margin-top:16px}
+@media(max-width:760px){main{padding:0 18px 64px}nav div{padding:0 18px}.two{grid-template-columns:1fr}
+ ol.steps>li{grid-template-columns:54px 1fr}ol.steps .cost{grid-column:2;text-align:left;padding:2px 0 0}
+ .bar{height:auto;flex-direction:column}.bar span{width:auto!important;padding:9px 14px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Will the parts work together? The check on paper</h1>
+<p class="lead">On paper, yes. The main parts fit one Raspberry Pi, if the microphone goes in by USB and the speaker is the only Bluetooth sound device. Checked on 30 December 2026 from published specs, user reports and one measurement on your laptop. No real Pi has been tested yet.</p>
+
+<section><h2>How to connect everything</h2>
+<figure><svg viewBox="0 0 1056 330" role="img" aria-label="Camera and microphone connect to the Raspberry Pi by USB. The speaker connects by cable or Bluetooth, the screen by a micro HDMI cable. The Pi reaches the server by Wi-Fi.">
+<g fill="none" stroke="#2fd4ff" stroke-width="2"><path d="M250 60H410"/><path d="M250 165H410"/><path d="M646 60H806"/><path d="M646 165H806"/><path d="M528 205V262"/></g>
+<g fill="#0a222e" stroke="#1d4a5c"><rect x="1" y="20" width="249" height="80" rx="4"/><rect x="1" y="125" width="249" height="80" rx="4"/><rect x="806" y="20" width="249" height="80" rx="4"/><rect x="806" y="125" width="249" height="80" rx="4"/><rect x="380" y="262" width="296" height="60" rx="4"/></g>
+<rect x="410" y="20" width="236" height="185" rx="4" fill="#0e3a4b" stroke="#2fd4ff" stroke-width="2"/>
+<g font-size="21" font-weight="600"><text x="20" y="67">Camera</text><text x="20" y="172">Microphone</text><text x="434" y="105">Raspberry Pi 5</text><text x="826" y="67">Speaker (boAt)</text><text x="826" y="172">Screen</text><text x="404" y="299">Cloud server: the brain</text></g>
+<text class="s" x="434" y="131">4 USB sockets, Bluetooth</text>
+<g text-anchor="middle"><text class="s" x="330" y="48">USB</text><text class="s" x="330" y="153">USB</text><text class="s" x="726" y="48">cable or Bluetooth</text><text class="s" x="726" y="153">micro HDMI</text></g><text class="s" x="542" y="240">Wi-Fi</text>
+</svg></figure>
+</section>
+
+<section><h2>Each part</h2>
+<div class="scroll"><table><thead><tr><th>Part</th><th>Result</th><th>What I found</th></tr></thead><tbody>
+<tr><th>Power supply</th><td class="ok">Fine, buy the 27 W one</td><td>With a weaker supply the Pi gives all its USB parts together only 600 mA. With this one they get 1.6 A.</td></tr>
+<tr><th>Camera, C270</th><td class="ok">Should work</td><td>A normal USB webcam, 720p. I found no report for this exact pair. Its own microphone reaches only about 1 metre.</td></tr>
+<tr><th>USB table microphone</th><td class="ok">Good first choice</td><td>Plugs straight in. How well a cheap one hears across the room is the biggest open question.</td></tr>
+<tr><th>Wireless clip-on microphone</th><td class="no">Only if it says Linux or Raspberry Pi</td><td>You can walk anywhere, but you must wear and charge it. The one I found names only Windows, Mac and phones.</td></tr>
+<tr><th>boAt speaker</th><td class="no">Works, a cable is better</td><td>Bluetooth sound usually arrives 0.15 to 0.3 seconds late. JARVIS expects under 0.1, so interrupting it needs new tuning. A cable needs an AUX socket on the speaker and a small USB sound adapter, as the Pi has no headphone socket.</td></tr>
+<tr><th>Jabra earphones</th><td class="no">Backup only</td><td>With the microphone on, Bluetooth drops to call quality. People also report that a speaker and headphones will not stay connected together.</td></tr>
+<tr><th>Screen</th><td class="ok">Any HDMI monitor or TV</td><td>The Pi has micro HDMI sockets, so it needs a micro HDMI to HDMI cable. JARVIS also works without a screen at first.</td></tr>
+<tr><th>Hearing "Jarvis"</th><td class="ok">Easy for a Pi 5</td><td>One core of the much older Pi 3 can run 15 to 20 of these small listening models at once.</td></tr>
+</tbody></table></div></section>
+
+<section><h2>Which Pi size is enough</h2>
+<p>I measured JARVIS's listening parts on your laptop: the wake word, speech to text and your voice check. Together they use about 0.55 GB at most.</p>
+<div class="scroll"><table><thead><tr><th>What uses memory</th><th>How I know</th><th class="n">Amount</th></tr></thead><tbody>
+<tr><th>The Pi's own system with a browser screen</th><td>Published test</td><td class="n">about 1.3 GB</td></tr>
+<tr><th>Listening and voice check</th><td>Measured on your laptop</td><td class="n">about 0.55 GB</td></tr>
+<tr><th>Camera, and faces later</th><td>My estimate</td><td class="n">about 0.2 GB</td></tr>
+<tr class="sum"><th>Everything together</th><td></td><td class="n">about 2.1 GB</td></tr>
+</tbody></table></div>
+<ul class="plain" style="margin-top:18px"><li><b>2 GB:</b> too small for everything together. Enough for listening and speaking without a screen.</li>
+<li><b>4 GB:</b> fits, with almost half left free. This is the one to buy.</li>
+<li><b>8 GB:</b> not needed for this plan.</li></ul></section>
+
+<section><h2>Small things added to the plan</h2>
+<div class="scroll"><table><thead><tr><th>Part</th><th>When you need it</th><th class="n">Listed prices</th></tr></thead><tbody>
+<tr><th>Micro HDMI to HDMI cable</th><td>To connect a monitor or TV</td><td class="n">₹140 to ₹700</td></tr>
+<tr><th>USB sound adapter</th><td>Only for a speaker on a cable</td><td class="n">₹250 to ₹500 (older prices)</td></tr>
+</tbody></table></div></section>
+
+<section><h2>What only a real Pi can tell us</h2>
+<ul class="plain"><li>How far away the microphone still hears you, with a fan or TV on.</li>
+<li>How fast the Pi turns your speech into text.</li>
+<li>How quickly it takes a picture and answers "what am I holding?"</li>
+<li>Whether you can interrupt JARVIS through the boAt speaker.</li></ul>
+<p style="margin-top:18px">So buy the Pi, its power supply, cooler, case, memory card and one USB microphone first, and use your boAt speaker. Buy the camera once the listening tests pass, then test pictures.</p>
+<p class="src">Sources: <a href="https://pip-assets.raspberrypi.com/categories/685-app-notes-guides-whitepapers/documents/RP-009856-WP-1-USB%20Power%20delivery%20on%20Raspberry%20Pi%205.pdf">Pi 5 USB power</a>, <a href="https://futureisnow.logitech.com/en-in/products/webcams/c270-hd-webcam.960-000694.html">C270</a>, <a href="https://www.bhphotovideo.com/c/product/1440151-REG/samson_swxpd2blm8_xpd2_lavalier_usb_wireless.html">wireless microphone</a>, Bluetooth delay (<a href="https://gist.github.com/mrintrepide/700f7065aba9974ee23aa6e3fe3688c1">one</a>, <a href="https://www.rtings.com/headphones/learn/research/latency">two</a>), <a href="https://wiki.debian.org/BluetoothUser/a2dp">Bluetooth microphones</a>, <a href="https://gitlab.freedesktop.org/pulseaudio/pulseaudio/-/issues/880">two Bluetooth devices</a>, <a href="https://community.element14.com/products/raspberry-pi/f/raspberry-pi-5-faq/53752/does-the-raspberry-pi-5-have-an-audio-jack-socket">no headphone socket</a>, <a href="https://www.tomshardware.com/reviews/raspberry-pi-5">micro HDMI</a>, <a href="https://raw.githubusercontent.com/dscripka/openWakeWord/HEAD/README.md">wake word</a>, <a href="https://tomshardware.com/raspberry-pi/raspberry-pi-5s-new-2gb-model-benchmarked-do-you-need-2-4-or-8gb-we-test-against-the-4-and-8gb-versions">Pi memory</a>, <a href="https://robocraze.com/products/hdmi-to-micro-hdmi-cable">cable</a>, <a href="https://www.smartprix.com/external_sound_cards/">sound adapters</a>.</p></section>
+</main>
+</body></html>

@@ -67,6 +67,9 @@ assistant:
   # Ordinary replies start in 1-3 s, so they never send a second request.
   # 0 = off (wait out each model in turn).
   hedge_after_seconds: 6
+  # ...and this soon for the next few minutes, once a model has been that slow
+  # (30 Dec: the main one was silent for 6 s ten times in half an hour).
+  hedge_when_slow_seconds: 2.5
   # Once one reply has waited this long, stop trying further models.
   give_up_after_seconds: 40
   # How long a busy model sits out before it's tried first again. Doubles
@@ -148,17 +151,19 @@ voice:
   tts_pitch: "-4Hz"      # a touch lower
   # Replies in Hindi or Marathi (ask JARVIS to speak them) are written in
   # Devanagari and read by these voices; the English one can't read it.
-  tts_voice_hindi: "hi-IN-MadhurNeural"
+  # 31 Dec: hi-IN-MadhurNeural (the Hindi male voice) dropped 8 of 10 sentences and took
+  # 3.4 s for the rest; Manohar, the Marathi one, reads Hindi in 0.3 s and just as clearly.
+  tts_voice_hindi: "mr-IN-ManoharNeural"
   tts_voice_marathi: "mr-IN-ManoharNeural"
   # When a voice doesn't answer, the sentence goes straight to the next of
   # these, and that voice rests for 5 minutes (longer if it keeps failing).
   # 2 Dec 2026: Madhur failed 8 of 24 Hindi sentences (Microsoft closing the
   # connection after ~3 s, whatever the speed and pitch); Brian (multilingual,
-  # male, reads Hindi and Marathi) and Swara (female) answered all 24.
+  # male, reads Hindi and Marathi) answered all 24. Male voices only: JARVIS is a man.
   tts_backup_voices:
     english: ["en-GB-ThomasNeural"]
-    hindi: ["en-US-BrianMultilingualNeural", "hi-IN-SwaraNeural"]
-    marathi: ["en-US-BrianMultilingualNeural", "mr-IN-AarohiNeural"]
+    hindi: ["en-US-BrianMultilingualNeural", "en-AU-WilliamMultilingualNeural"]
+    marathi: ["en-US-BrianMultilingualNeural", "en-AU-WilliamMultilingualNeural"]
   # The "AI colour" on JARVIS's voice (core/voice_fx.py): light EQ, a faint
   # doubled voice and a short room reverb, suggesting the films' AI without
   # copying anyone. 0 = off, 0.6 = light (chosen by ear 10 Dec 2026), 1 =
@@ -233,6 +238,10 @@ voice:
     - "English"
     # 29 Dec: heard as "please me" and "believe me"; 0 of 6 right without it, 6 of 6 with.
     - "brief me"
+    # 30 Dec: "calm colours" came as "Comcolors", "red and gold" as "Red N-board".
+    - "Gmail"
+    - "red and gold"
+    - "calm colours"
 
   # A pause this long ends your request, once what you've said so far has
   # been transcribed (about 1 to 1.5 s after you stop on this laptop) and
@@ -316,6 +325,22 @@ hud:
   width: 460                 # pixels (at 100% scaling); 150 tall
   opacity: 0.92              # 1 = solid; lower lets what's behind show through
   idle_opacity: 0.6          # while it waits for you
+
+window:
+  # The colours: cyan, red (and gold) or calm. "Change to the red theme" works too.
+  theme: cyan
+  # Three small sounds: it's listening, something is finished, something needs you.
+  # "No sounds" and "sounds on" work too, and are remembered over this line.
+  sounds: true
+
+mood:
+  # JARVIS's own feelings: in its words, and in the pace, loudness and pauses of
+  # its voice (never the pitch). false = one calm tone for everything.
+  enabled: true
+  strength: 1.0              # how much of them shows, 0 to 1. "Tone it down" halves
+                             # it, "show more feeling" brings it back.
+  sarcasm: 0.07              # at most this share of replies (1 in 15); 0 = never.
+                             # "No sarcasm" or "a bit more sarcasm" changes it too.
 
 speaker:
   # Know who's talking: your voiceprint, checked on this laptop (nothing is
@@ -519,6 +544,8 @@ skills:
   monitor: true           # "show me the build": a window with a build as it happens
   smart_home: false      # flip to true once Home Assistant is set up
   briefing: true         # "brief me": weather, meetings, reminders, tasks, unread email
+  people: true           # who's who in your life, and visitors known by voice if they agree
+  guest_browser: true    # websites for guests, in a window without your accounts
   google: true          # flip to true once you've done the Google OAuth step
 
 google:

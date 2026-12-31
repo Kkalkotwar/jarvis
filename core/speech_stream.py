@@ -76,9 +76,14 @@ class SentenceSplitter:
                 self._first = False
         return out
 
-    def flush(self) -> list[str]:
+    def at_sentence_end(self) -> bool:
+        """What's waiting is a whole sentence (nothing has followed it yet)."""
+        return bool(re.search(r"[.!?…।॥][\"')\]*_`]*\s*$", self._buf))
+
+    def flush(self, more: bool = False) -> list[str]:
+        """What's left; `more`: the reply goes on after it."""
         piece, self._buf = spoken(self._buf), ""
-        self._first = True
+        self._first = not more
         return [piece] if piece else []
 
     # ------------------------------------------------------------------

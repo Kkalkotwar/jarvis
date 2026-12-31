@@ -65,12 +65,37 @@ def _launch(cmd, **kw) -> None:
     _launched.append(subprocess.Popen(cmd, **kw))
 
 
+def _start(target: str) -> None:
+    """Windows: raises when there's no such thing. `start` put up an error box
+    instead, and JARVIS said "Opened Jimin" over it (30 Dec, a misheard Gmail)."""
+    os.startfile(target)
+
+
+def _start_menus() -> list[Path]:
+    return [Path(os.environ[v]) / "Microsoft/Windows/Start Menu/Programs" for v in ("APPDATA", "PROGRAMDATA") if os.environ.get(v)]
+
+
+def _in_start_menu(name: str) -> str:
+    """The Start menu's shortcut of that name, or ""."""
+    want = name.strip().lower()
+    links = [p for m in _start_menus() if m.is_dir() for p in m.rglob("*.lnk")]
+    exact = [p for p in links if p.stem.lower() == want]
+    close = [p for p in links if len(want) > 3 and p.stem.lower().startswith(want)]
+    return str((exact or close or [""])[0])
+
+
 def open_app(name: str) -> str:
     key = name.strip().lower()
     target = APP_ALIASES.get(OS, {}).get(key, name.strip())
     try:
         if OS == "Windows":
-            _launch(f'start "" "{target}"', shell=True)
+            try:
+                _start(target)
+            except OSError:
+                if not (found := _in_start_menu(name)):
+                    return (f"Not opened: there's no app called {name!r} on this computer. A website (Gmail, YouTube, "
+                            "Calendar...) opens with open_google or open_url. If the name looks misheard, ask which was meant.")
+                _start(found)
         elif OS == "Darwin":
             _launch(["open", "-a", target])
         else:

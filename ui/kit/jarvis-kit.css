@@ -42,9 +42,12 @@ body.jv {
   overflow-x: hidden;
 }
 body.jv * { box-sizing: border-box; }
-body.jv ::-webkit-scrollbar { width: 6px; height: 6px; }
+/* the page's own bar belongs to <html>, not to anything in the body */
+body.jv ::-webkit-scrollbar, html:has(> body.jv)::-webkit-scrollbar { width: 6px; height: 6px; }
 body.jv ::-webkit-scrollbar-thumb { background: var(--jv-line-strong); border-radius: 3px; }
+html:has(> body.jv)::-webkit-scrollbar-thumb { background: rgba(0, 229, 255, .5); border-radius: 3px; }
 body.jv ::-webkit-scrollbar-track { background: transparent; }
+html:has(> body.jv)::-webkit-scrollbar-track { background: #020a12; }
 body.jv a { color: var(--jv-accent); }
 body.jv h1, body.jv h2, body.jv h3 { font-weight: 400; letter-spacing: 0.12em; text-transform: uppercase; margin: 0 0 8px; }
 .jv-mono { font-family: var(--jv-mono); }

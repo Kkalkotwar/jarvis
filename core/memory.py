@@ -8,11 +8,14 @@ What lives here:
   reminders     — things to nag you about later
   rules         — "always yes" / "always no" to a kind of step, for one person,
                   project or folder (core/consent.py)
+  people        — a card for each person in your life: only what you said
   state         — small bits that outlive a session (greetings said lately)
 """
 
 from __future__ import annotations
 
+import difflib
+import json
 import re
 import sqlite3
 import time
@@ -53,11 +56,23 @@ CREATE TABLE IF NOT EXISTS rules (
     created   REAL NOT NULL,
     PRIMARY KEY (tool, target)
 );
+CREATE TABLE IF NOT EXISTS people (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    name      TEXT NOT NULL,
+    relation  TEXT NOT NULL DEFAULT '',
+    birthday  TEXT NOT NULL DEFAULT '',
+    year      INTEGER NOT NULL DEFAULT 0,
+    notes     TEXT NOT NULL DEFAULT '',
+    updated   REAL NOT NULL,
+    title     TEXT NOT NULL DEFAULT '',     -- what they asked to be called: Sir, Ma'am
+    access    TEXT NOT NULL DEFAULT ''      -- 'full': the owner's own access (set_access)
+);
 CREATE INDEX IF NOT EXISTS idx_facts_topic ON facts(topic);
 CREATE INDEX IF NOT EXISTS idx_conv_ts ON conversations(ts);
 CREATE INDEX IF NOT EXISTS idx_rem_due ON reminders(due_ts, done);
 """
-KINDS = ("user", "project", "research", "decision")     # what remember saves
+KINDS = ("user", "project", "research", "decision", "joke")     # what remember saves
+MAX_JOKES = 10
 PROFILE_CHARS = 1500        # of facts about the user, sent with every request
 
 # In half of all requests: on their own they say nothing about which memory.
@@ -75,6 +90,30 @@ decision news latest last any made fact facts remember said talked design design
 # sees (every path here has the same folder names in it).
 _FACT = ("facts.id, facts.topic, facts.kind, facts.updated, "
          "facts.fact || CASE facts.place WHEN '' THEN '' ELSE ' (' || facts.place || ')' END AS fact")
+
+
+_SAME = {"mom": "mother", "mum": "mother", "mummy": "mother", "dad": "father", "daddy": "father", "papa": "father",
+         "bro": "brother", "sis": "sister"}
+_NOT_A_RELATION = {"the", "a", "an", "of", "from", "at", "in", "my", "our", "best", "old", "close", "elder", "older",
+                   "younger", "big", "little", "work", "college", "school"}
+
+
+def _birthday(text: str) -> tuple[str, int]:
+    """("MM-DD", year or 0) from "03-12", "1994-07-02", "12 March" or "March 12"; ("", 0) if it isn't a day."""
+    text = re.sub(r"(\d)(?:st|nd|rd|th)\b", r"\1", text.strip().replace(",", " ").replace(" of ", " "))
+    text = " ".join(text.split())
+    for given, form in ((text, "%Y-%m-%d"), (text, "%d %B %Y"), (text, "%B %d %Y"), (text, "%d %b %Y")):
+        try:
+            d = datetime.strptime(given, form)
+            return f"{d:%m-%d}", d.year
+        except ValueError:
+            pass
+    for form in ("%m-%d", "%d %B", "%B %d", "%d %b", "%b %d"):
+        try:                                # 2000: 29 February is a birthday
+            return f"{datetime.strptime(f'2000 {text}', f'%Y {form}'):%m-%d}", 0
+        except ValueError:
+            pass
+    return "", 0
 
 
 def _words(text: str) -> set[str]:
@@ -115,6 +154,10 @@ class Memory:
             if column not in have:
                 self.conn.execute(f"ALTER TABLE facts ADD COLUMN {column} "
                                   f"TEXT NOT NULL DEFAULT '{default}'")
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(people)")}
+        for column in ("title", "access"):
+            if column not in have:
+                self.conn.execute(f"ALTER TABLE people ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
         self.fts = True
         try:
@@ -140,8 +183,23 @@ class Memory:
             "INSERT INTO facts (topic, fact, kind, created, updated) VALUES (?,?,?,?,?)",
             (topic, fact.strip(), kind if kind in KINDS else "user", now, now),
         )
+        if kind == "joke":                      # the newest few: an old joke isn't one
+            self.conn.execute("DELETE FROM facts WHERE kind='joke' AND id NOT IN "
+                              "(SELECT id FROM facts WHERE kind='joke' ORDER BY id DESC LIMIT ?)", (MAX_JOKES,))
         self.conn.commit()
         return f"Noted under '{topic}'."
+
+    def joke(self, now: float) -> str | None:
+        """A running joke not used in the last day, the longest unused first."""
+        told = json.loads(self.get_state("jokes_told") or "{}")
+        jokes = [r for r in self.conn.execute("SELECT id, fact FROM facts WHERE kind='joke' ORDER BY id")
+                 if now - told.get(str(r["id"]), -1e9) > 86400]
+        if not jokes:
+            return None
+        pick = min(jokes, key=lambda r: told.get(str(r["id"]), -1e9))
+        told = {k: v for k, v in told.items() if now - v < 30 * 86400} | {str(pick["id"]): now}
+        self.set_state("jokes_told", json.dumps(told))
+        return pick["fact"]
 
     def learn(self, topic: str, fact: str, replaces: int = 0) -> bool:
         """A fact picked up from a conversation (core/learn.py). False if it's
@@ -165,6 +223,10 @@ class Memory:
     def learned(self, limit: int = 25) -> list[dict]:
         return [dict(r) for r in self.conn.execute(
             f"SELECT {_FACT} FROM facts WHERE kind='learned' ORDER BY updated DESC LIMIT ?", (limit,))]
+
+    def how_many(self) -> int:
+        """Facts it knows, about anything (the brain on the screen has a neuron for each, up to a limit)."""
+        return self.conn.execute("SELECT count(*) FROM facts").fetchone()[0]
 
     def note(self, kind: str, what: str, where: str = "") -> None:
         """An automatic one-line memory of something finished (research, a
@@ -217,7 +279,7 @@ class Memory:
         if not words:
             return []
         sent = {r["id"] for r in self._profile_rows(skip)}
-        found = self._search("facts", _FACT, words, limit + len(sent))
+        found = self._search("facts", _FACT, words, limit + len(sent), where="AND facts.kind != 'joke'")
         return [r for r in found if r["id"] not in sent
                 and not (skip and skip(r["fact"]))][:limit]
 
@@ -267,6 +329,102 @@ class Memory:
     # ------------------------------------------------------------------
     # Conversation log
     # ------------------------------------------------------------------
+    def named(self, name: str, relation: str = "") -> list[dict]:
+        """The cards of this name (and relation, when given)."""
+        rows = [dict(r) for r in self.conn.execute("SELECT * FROM people ORDER BY id")
+                if r["name"].lower() == name.strip().lower()]
+        return [r for r in rows if not relation.strip() or r["relation"].lower() == relation.strip().lower()]
+
+    def save_person(self, name: str, relation: str = "", birthday: str = "", note: str = "", who: str = "") -> str:
+        """A new card, or more on one there is. Never a second card for the
+        same name without asking (`who`: "new" or "same", the user's answer)."""
+        name, relation, note = " ".join(name.split()), relation.strip().lower(), note.strip()
+        if not name:
+            return "Couldn't save that: whose name is it?"
+        day, year = _birthday(birthday)
+        if birthday.strip() and not day:
+            return f"Couldn't save that: {birthday!r} isn't a day of the year. Ask for the day and the month."
+        same = self.named(name)
+        exact = [c for c in same if relation and c["relation"] == relation]
+        blank = [c for c in same if not c["relation"]]
+        if who == "new":
+            card = None
+        elif len(exact) == 1:
+            card = exact[0]
+        elif len(same) == 1 and (not relation or blank or who == "same"):
+            card = same[0]
+        elif same:
+            known = ", ".join(c["relation"] or "no relation known" for c in same)
+            return (f"Not saved: you already know {name} ({known}). Ask the user whether it's the same person or "
+                    "which one is meant, then call this again with the relation, and who='same' or who='new'.")
+        else:
+            card = None
+        now = time.time()
+        if card is None:
+            self.conn.execute("INSERT INTO people (name, relation, birthday, year, notes, updated) VALUES (?,?,?,?,?,?)",
+                              (name, relation, day, year, note, now))
+        else:
+            notes = card["notes"]
+            if note and note.lower() not in notes.lower():
+                notes = f"{notes} {note}".strip()
+            self.conn.execute("UPDATE people SET relation=?, birthday=?, year=?, notes=?, updated=? WHERE id=?",
+                              (relation or card["relation"], day or card["birthday"],
+                               year or (0 if day and day != card["birthday"] else card["year"]), notes[-600:], now, card["id"]))
+        self.conn.commit()
+        return f"Saved about {name}."
+
+    def people(self, text: str | None = None) -> list[dict]:
+        """Everyone, or the people these words are about: by name, or as
+        "my brother". At most four."""
+        rows = [dict(r) for r in self.conn.execute("SELECT * FROM people ORDER BY id")]
+        if text is None:
+            return rows
+        words = {_SAME.get(w, w) for w in re.findall(r"\w+", text.lower())}
+        mine = {_SAME.get(w, w) for m in re.finditer(r"\b(?:my|our)\s+((?:[\w-]+\s*){1,3})", text.lower())
+                for w in re.findall(r"\w+", m.group(1))}
+        found = []
+        for r in rows:
+            names = re.findall(r"\w+", r["name"].lower())
+            to_user = {_SAME.get(w, w) for w in re.findall(r"\w+", r["relation"])} - _NOT_A_RELATION
+            # "Vishnavi" is Vaishnavi, as Whisper heard it (30 Dec).
+            near = bool(names) and len(names[0]) >= 6 and any(
+                abs(len(w) - len(names[0])) <= 2 and difflib.SequenceMatcher(None, w, names[0]).ratio() >= 0.85 for w in words)
+            if (names and names[0] in words) or near or to_user & mine:
+                found.append(r)
+        return found[:4]
+
+    def person(self, pid: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM people WHERE id=?", (pid,)).fetchone()
+        return dict(row) if row else None
+
+    def trusted(self) -> list[dict]:
+        """The people who have the owner's own access (skills/people.py: trust_person)."""
+        return [dict(r) for r in self.conn.execute("SELECT * FROM people WHERE access='full' ORDER BY id")]
+
+    def set_access(self, pid: int, full: bool) -> None:
+        self.conn.execute("UPDATE people SET access=? WHERE id=?", ("full" if full else "", pid))
+        self.conn.commit()
+
+    def set_title(self, pid: int, title: str) -> None:
+        self.conn.execute("UPDATE people SET title=? WHERE id=?", (title, pid))
+        self.conn.commit()
+
+    def birthdays(self, day: str) -> list[dict]:
+        """Whose birthday is on this day, "MM-DD"."""
+        return [dict(r) for r in self.conn.execute("SELECT * FROM people WHERE birthday=? ORDER BY id", (day,))]
+
+    def forget_person(self, name: str, relation: str = "") -> tuple[list[int], str]:
+        """(ids removed, what to say). Two of that name: asks which."""
+        cards = self.named(name, relation)
+        if not cards:
+            return [], f"There's no card for {name}, so nothing was removed."
+        if len(cards) > 1:
+            return [], (f"Nothing removed yet. Ask which {name} is meant: "
+                        + ", ".join(c["relation"] or "no relation known" for c in cards) + ".")
+        self.conn.execute("DELETE FROM people WHERE id=?", (cards[0]["id"],))
+        self.conn.commit()
+        return [cards[0]["id"]], f"Forgotten: {cards[0]['name']}, with their voice if it was kept."
+
     def log_turn(self, role: str, content: str) -> None:
         self.conn.execute(
             "INSERT INTO conversations (role, content, ts) VALUES (?,?,?)",
@@ -278,6 +436,11 @@ class Memory:
         """Take back what was logged from `since` on: it wasn't said to JARVIS."""
         self.conn.execute("DELETE FROM conversations WHERE ts >= ?", (since,))
         self.conn.commit()
+
+    def last_said(self, limit: int) -> list[str]:
+        """What the user said last, the newest first."""
+        return [r["content"] for r in self.conn.execute(
+            "SELECT content FROM conversations WHERE role='user' ORDER BY id DESC LIMIT ?", (limit,))]
 
     def last_user_turn(self) -> float | None:
         """When the user last said something (epoch seconds), or None."""
@@ -366,9 +529,9 @@ class Memory:
         )
         return [dict(r) for r in cur.fetchall()]
 
-    def pending_reminders(self) -> list[dict]:
+    def pending_reminders(self, before: float = 1e12) -> list[dict]:
         cur = self.conn.execute(
-            "SELECT id, text, due_ts FROM reminders WHERE done=0 ORDER BY due_ts"
+            "SELECT id, text, due_ts FROM reminders WHERE done=0 AND due_ts<=? ORDER BY due_ts", (before,)
         )
         out = []
         for r in cur.fetchall():

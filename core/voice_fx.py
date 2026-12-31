@@ -157,23 +157,31 @@ def trim(x: np.ndarray, sr: int = SR, tail: float = 0.3, floor_db: float = -40.0
     return x[a:b]
 
 
-def colour_bytes(audio: bytes, out: Path, strength: float, tail: float = 0.3) -> Path:
+def louder(x: np.ndarray, percent: int) -> np.ndarray:
+    """A few percent louder or quieter (a feeling, core/mood.py), never clipped."""
+    if not percent or len(x) == 0:
+        return x
+    peak = float(np.max(np.abs(x))) or 1.0
+    return x * min(1 + percent / 100, max(1.0, 0.99 / peak))
+
+
+def colour_bytes(audio: bytes, out: Path, strength: float, tail: float = 0.3, volume: int = 0) -> Path:
     """Colour an encoded clip held in memory (Microsoft's MP3) and write it
     as the WAV `out`, its silent start and end trimmed. Straight from
     memory: writing the MP3 and reading it back cost ~20 ms more a sentence
     here (the security software checks a file written and reopened at once)."""
     import io
 
-    return write_wav(out, trim(colour(decode(io.BytesIO(audio), SR), SR, strength), SR, tail))
+    return write_wav(out, trim(louder(colour(decode(io.BytesIO(audio), SR), SR, strength), volume), SR, tail))
 
 
-def colour_file(src: Path, strength: float, tail: float = 0.3) -> Path:
+def colour_file(src: Path, strength: float, tail: float = 0.3, volume: int = 0) -> Path:
     """Colour a rendered clip (MP3 or WAV): writes `src` as a .wav beside it
     (replacing a WAV source), its silent start and end trimmed, and returns
     that path."""
     samples = decode(src, SR)
     out = src.with_suffix(".wav")
-    write_wav(out, trim(colour(samples, SR, strength), SR, tail))
+    write_wav(out, trim(louder(colour(samples, SR, strength), volume), SR, tail))
     if out != src:
         src.unlink(missing_ok=True)
     return out

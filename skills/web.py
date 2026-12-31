@@ -490,11 +490,23 @@ def _open_meteo(location: str) -> str | None:
         "current": "temperature_2m,apparent_temperature,relative_humidity_2m,"
                    "weather_code,wind_speed_10m",
         "daily": "temperature_2m_max,temperature_2m_min,sunrise,sunset",
-        "timezone": "auto", "forecast_days": 1}, headers=UA, timeout=10)
+        "hourly": "temperature_2m,precipitation_probability",       # for the window (core/panels.py)
+        "timezone": "auto", "forecast_days": 2}, headers=UA, timeout=10)
     r.raise_for_status()
     d = r.json()
     cur, day = d["current"], d["daily"]
     desc = _WMO.get(int(cur.get("weather_code", -1)), "conditions unknown")
+    try:
+        by = d.get("hourly") or {}
+        hours = [{"at": at[11:16], "temp": temp, "rain": rain} for at, temp, rain in zip(
+            by.get("time") or [], by.get("temperature_2m") or [], by.get("precipitation_probability") or [])
+            if at >= str(cur.get("time") or "")[:13]]
+        _show("weather", {"place": label, "about": desc, "now": cur["temperature_2m"], "feels": cur["apparent_temperature"],
+                          "humidity": cur["relative_humidity_2m"], "wind": cur["wind_speed_10m"],
+                          "min": day["temperature_2m_min"][0], "max": day["temperature_2m_max"][0],
+                          "sunrise": _clock(day["sunrise"][0]), "sunset": _clock(day["sunset"][0]), "hours": hours})
+    except (KeyError, TypeError, IndexError):
+        pass                        # only the panel is lost
     return (f"{label}: {desc}, {round(cur['temperature_2m'])}°C "
             f"(feels like {round(cur['apparent_temperature'])}°C), "
             f"humidity {round(cur['relative_humidity_2m'])}%, "
@@ -517,6 +529,9 @@ def _wttr(location: str) -> str:
         ])
     ) or location or "your area"
     today = d["weather"][0]
+    _show("weather", {"place": place, "about": cur["weatherDesc"][0]["value"].lower(), "now": cur["temp_C"], "feels": cur["FeelsLikeC"],
+                      "humidity": cur["humidity"], "wind": cur["windspeedKmph"], "min": today["mintempC"], "max": today["maxtempC"],
+                      "sunrise": today["astronomy"][0]["sunrise"], "sunset": today["astronomy"][0]["sunset"]})
     return (
         f"{place}: {cur['weatherDesc'][0]['value']}, {cur['temp_C']}°C "
         f"(feels like {cur['FeelsLikeC']}°C), humidity {cur['humidity']}%, "
@@ -562,7 +577,12 @@ def define_word(word: str) -> str:
     return "\n".join(lines)
 
 
+_show = lambda *_a: False       # a panel in the window: the registry's, once registered
+
+
 def register(reg) -> None:
+    global _show
+    _show = reg.show
     reg.add("web_search", "Search the web for anything current (news, prices, "
             "releases, recent events, live details) or that you don't reliably know. "
             "Don't search for well-known facts you're sure of: answering directly is "

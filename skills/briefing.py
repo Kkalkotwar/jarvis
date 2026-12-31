@@ -122,8 +122,8 @@ def register(reg) -> None:
         now = f"{datetime.now():%A %d %B, %H:%M}"
         if not reg.is_owner():
             got, _wrong = _gather({"weather": lambda: look(*REFRESH[0])}, WAIT)
-            return (f"Only the weather can be told: this wasn't clearly {reg.cfg.address_as}'s voice, and the "
-                    f"rest is private. Say so politely, and that {reg.cfg.address_as} can ask again in a "
+            return (f"Only the weather can be told: this wasn't clearly {reg.cfg.owner_address}'s voice, and the "
+                    f"rest is private. Say so politely, and that {reg.cfg.owner_address} can ask again in a "
                     f"longer sentence.\nWeather: {got.get('weather', 'could not be read')}")
         mark_given(mem)
         # (what it's called when it can't be read, its heading, how to get it)
@@ -137,6 +137,7 @@ def register(reg) -> None:
         got, wrong = _gather({name: fetch for name, _h, fetch in parts}, WAIT)
         lines = [how, f"Now: {now}."]
         lines += [f"{heading}: {got[name] or 'none'}" for name, heading, _f in parts if name in got]
+        reg.show("list", {"title": "Today", "items": [{"when": heading, "text": got[name]} for name, heading, _f in parts if got.get(name)]})
         signed_out = [n for n in ("calendar", "email", "tasks") if wrong.get(n) == "sign in"]
         if signed_out:
             names = " and ".join(filter(None, [", ".join(signed_out[:-1]), signed_out[-1]]))

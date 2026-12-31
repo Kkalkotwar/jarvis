@@ -44,6 +44,7 @@ _NUMBERS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight"
 # request and cold 4 s after (see core/voice_out.py), so the same short
 # window here. See Gemini.warm_up for Gemini's own measurements.
 COLD_AFTER_SECONDS = 1.5
+SLOW_FOR = 300.0             # seconds a model that lost to the next one counts as slow
 
 
 def status_of(exc: BaseException) -> int | None:
@@ -135,6 +136,10 @@ class Gemini:
         # Ask the next model too when a streamed reply has sent nothing for
         # this long (stream(); 0 turns it off).
         self.hedge_after = float(cfg.get("assistant.hedge_after_seconds", 6))
+        # A model that has just lost to the next one is likely slow again: for a
+        # few minutes that one is asked sooner (30 Dec: 6 s of silence, ten times).
+        self.hedge_slow = float(cfg.get("assistant.hedge_when_slow_seconds", 2.5))
+        self._slow: dict[str, float] = {}       # model -> until when (monotonic)
         # model -> (monotonic time it's allowed first again, strikes in a row)
         self._bench: dict[str, tuple[float, int]] = {}
         self._last_used = 0.0       # monotonic end of the last request or warm-up
@@ -213,6 +218,10 @@ class Gemini:
         with self._lock:
             self._bench.pop(model, None)
 
+    def _hedge_wait(self, model: str, usual: float) -> float:
+        slow = self._slow.get(model, 0.0) > time.monotonic()
+        return min(usual, self.hedge_slow) if slow and self.hedge_slow > 0 else usual
+
     # ------------------------------------------------------------------
     def generate(self, contents, config, models: list[str] | None = None):
         """Call generate_content, failing over between models.
@@ -277,6 +286,7 @@ class Gemini:
         `stopped()`: the user cut in. Nobody waits any longer then: it ends
         with nothing, and late answers are closed."""
         give_up = float(self.cfg.get("assistant.give_up_after_seconds", 40))
+        watched = hedge is None and models is None      # the everyday chain
         if hedge is None:
             hedge = self.hedge_after if models is None else 0.0
         start = time.monotonic()
@@ -316,7 +326,8 @@ class Gemini:
             newest = max((a for a in attempts if not a.get("done")), key=lambda a: a["started"])
             if (hedge > 0 and queued and running < 2 and fatal is None
                     and time.monotonic() - start <= give_up):
-                timeout = max(0.0, newest["started"] + hedge - time.monotonic())
+                wait_for = self._hedge_wait(newest["model"], hedge) if watched else hedge
+                timeout = max(0.0, newest["started"] + wait_for - time.monotonic())
             left = start + first_within - time.monotonic() if first_within > 0 else None
             if left is not None:
                 timeout = max(0.0, left if timeout is None else min(timeout, left))
@@ -373,11 +384,21 @@ class Gemini:
             if running:
                 self._settle_losers(results, running)
             model = attempt["model"]
+            if watched:
+                if time.monotonic() - attempt["started"] < self.hedge_slow:
+                    self._slow.pop(model, None)
+                for a in attempts:
+                    if not a.get("done"):
+                        self._slow[a["model"]] = time.monotonic() + SLOW_FOR
             try:
                 if first is not None:
                     yield first, model
                 for chunk in chunks:
                     yield chunk, model
+            except Exception as e:
+                if is_transient(e):         # asked again, the next one gets it
+                    self._bench_model(model, e)
+                raise
             finally:
                 self._used()
             return

@@ -73,7 +73,7 @@ def generate_image(prompt: str, name: str = "", show: bool = True) -> str:
     path = _images_dir() / f"{_slug(name or prompt)}-{int(time.time())}.{ext}"
     path.write_bytes(data)
 
-    if show:
+    if show and not _panel("picture", {"title": name or prompt, "path": path}):
         try:
             import base64
 
@@ -93,7 +93,12 @@ def generate_image(prompt: str, name: str = "", show: bool = True) -> str:
     return f"Generated and saved to {path}."
 
 
+_panel = lambda *_a: False      # a panel in JARVIS's window, when that's open
+
+
 def register(reg) -> None:
+    global _panel
+    _panel = reg.show
     reg.add("generate_image", generate_image.__doc__,
             obj({"prompt": s("What the image should show. Be descriptive."),
                  "name": s("Short name for the file and window title."),

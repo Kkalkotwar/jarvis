@@ -282,6 +282,14 @@ def is_aside(text: str) -> bool:
     return bool(_ASIDE.match((text or "").strip()))
 
 
+def gibberish(text: str) -> bool:
+    """"S7, S7, S7." or "5-5-5-5-5-5": what Whisper makes of a hum (30 Dec).
+    One thing with a number in it, over and over and nothing else."""
+    said = re.findall(r"[^\W_]+", (text or "").lower())
+    return (len(set(said)) == 1 and any(c.isdigit() for c in said[0])
+            and len(said) >= (4 if said[0].isdigit() else 3))
+
+
 def one_phrase_over_and_over(text: str) -> bool:
     """"It's a little dirty. It's a little dirty, but it's a little dirty."
     (a December log): what Whisper makes of a noise or of JARVIS's own voice.
@@ -707,6 +715,35 @@ def left_at(voices):
     return None if voices is None else voices.left_at
 
 
+EARLY_AFTER = (1.5, 3.0)        # seconds of speech
+
+
+class _early:
+    """Whose voice is it, asked while they're still talking (Phase 11): the
+    computer is idle then, and the answer is there when the request is. After
+    1.5 seconds of speech, and once more after 3. Only a "you" stands; anything
+    else is judged again on the whole recording."""
+
+    def __init__(self, voice_id):
+        self.voice_id = voice_id if hasattr(voice_id, "submit") else None
+        self.checks = []
+
+    def look(self, seconds: float, audio) -> None:
+        n = len(self.checks)
+        if self.voice_id is None or n >= len(EARLY_AFTER) or seconds < EARLY_AFTER[n]:
+            return
+        try:
+            self.checks.append(self.voice_id.submit(audio()))
+        except Exception:
+            self.voice_id = None        # never at the cost of listening
+
+    def verdict(self):
+        for f in self.checks:
+            if f.done() and not f.exception() and f.result().who == "you":
+                return f.result()
+        return None
+
+
 class NameGate:
     """Is this the start of something said to JARVIS? Three looks, cheapest
     first (29 Dec: the small wake model alone heard a bare "Jarvis" 3 times in
@@ -834,6 +871,7 @@ class Ears:
         # after it, it fills the wait for Gemini, when the CPU is idle.
         # last_word_audio: what the last accepted word check heard.
         self.voice_id = None
+        self.last_early = None
         self.last_audio: np.ndarray | None = None
         self.last_cut_in = False
         self.last_word_audio: np.ndarray | None = None
@@ -1225,7 +1263,7 @@ class Ears:
         text = collapse_repeats(" ".join(s.text.strip() for s in segments).strip())
         if segments:
             self._note_sure(text, float(np.mean([s.avg_logprob for s in segments])))
-        if echoes_prompt(text, f"{self.hotwords}. {self.hint}"):
+        if echoes_prompt(text, f"{self.hotwords}. {self.hint}") or gibberish(text):
             return ""
         return text
 
@@ -1305,6 +1343,8 @@ class Ears:
         voices = (getattr(self.voice_id, "follower", lambda: None)()
                   if not cut_in and self.cfg.get("speaker.only_owner", True) else None)
         look, theirs, left = None, None, None
+        early = _early(None if cut_in else self.voice_id)
+        self.last_early = None
         if gate is not None:
             gate.begin()
         source = self.mic.listening(PREROLL_SECONDS) if since is None else self.mic.listening(since=since)
@@ -1331,6 +1371,7 @@ class Ears:
                     self._notify(self.on_speech)
                 if voices is not None and ep.started:
                     look = self._follow(voices, look, ep)
+                    early.look(ep.hits * ep.block_seconds, lambda: self._yours(ep.audio(), voices))
                 if ep.started and not passed:
                     # The first words: at the first pause, or after a while.
                     # Yours only, when you started over somebody else.
@@ -1403,6 +1444,7 @@ class Ears:
                 guess = None                    # it was made with their words in it
         if audio is not None and len(audio) >= SAMPLE_RATE * 0.3:
             self.last_audio, self.last_cut_in = audio, cut_in     # for take_voice()
+            self.last_early = early
         if audio is None or len(audio) < SAMPLE_RATE * 0.3:
             # What it did hear, for data/confirmations.log when an answer is lost.
             self.last_timing = {"confirmed": ep.confirmed, "best": round(ep.best, 2),
@@ -1446,16 +1488,19 @@ class Ears:
         return audio[int(voices.began_at * SAMPLE_RATE):end]
 
     def take_voice(self, judge: bool = True) -> dict | None:
-        """Who said what the last listen() heard: {"verdict": a Future of
+        """Who said what the last listen() heard: {"early": a Verdict of "you"
+        reached while they were still talking (or None), "verdict": a Future of
         a speaker.Verdict (None with judge=False: an answer, judged later
         with its request), "audio", "cut_in"}. Handed over once (None
         without voice ID or audio), so a later request can't pick up a
         stale one. The check starts here, after Whisper (see __init__)."""
         audio, self.last_audio = self.last_audio, None
+        early, self.last_early = self.last_early, None
         if audio is None or self.voice_id is None:
             return None
         return {"verdict": self.voice_id.submit(audio) if judge else None,
-                "audio": audio, "cut_in": self.last_cut_in}
+                "audio": audio, "cut_in": self.last_cut_in,
+                "early": early.verdict() if early is not None else None}
 
     def word_voice(self, judge: bool = True) -> dict | None:
         """The same for a request or answer the word check heard (a quick

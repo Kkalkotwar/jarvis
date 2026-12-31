@@ -86,7 +86,8 @@ check("words it isn't sure of are asked again, once",
       [D("Fifty hello bat", "you", sure=False).action, D("Fifty hello bat", "you", sure=False).action]
       == ["again", "answer"])
 D("Fine.", "you")
-check("...and once more after a clear one", D("bat", "you", sure=False).action == "again")
+mumble = D("bat", "you", sure=False)
+check("...and after a clear one the model decides, not the same question again", mumble.action == "answer" and mumble.aside)
 check("a stranger's mumble isn't asked about", D("bat", "not_you", sure=False).action == "ignore"
       and D("bat", "unsure", sure=False, now=570.0).action == "ignore")
 for t in ("Hold on.", "Hold on a minute, Jarvis.", "Jarvis, stop listening.", "Give me a minute.", "One second.",
@@ -102,12 +103,13 @@ b.replied(500.0)
 check("no voiceprint: anyone, while the reply is fresh", b.decide("And tomorrow?", "off", True, 505).action == "answer")
 check("...then the name", b.decide("And tomorrow?", "off", True, 560).action == "ignore"
       and b.decide("Jarvis, and tomorrow?", "off", True, 560).action == "answer")
-b2 = att()
-b2.replied(500.0)
-check("judge first only when it matters: a gap, or someone else about",
-      not b2.judge_first(505.0) and b2.judge_first(570.0))
-D("Blah blah blah.", "not_you", now=506.0)
-check("...someone else was heard a moment ago", a.judge_first(507.0) and not att(voiceprint=False).judge_first(9e9))
+check("a guest JARVIS is talking with needs no name either", b.decide("And you?", "off", True, 506).action == "answer"
+      and att().decide("And you?", "not_you", True, 506, guest=True).action == "ignore")
+g = att()
+g.replied(500.0)
+check("...while the reply is fresh", g.decide("And you?", "not_you", True, 506, guest=True).action == "answer"
+      and g.decide("And you?", "not_you", True, 506).action == "ignore"
+      and g.decide("And you?", "not_you", True, 560, guest=True).action == "ignore")
 
 print("=== 3. when a request starts and ends ===")
 from core.config import Config

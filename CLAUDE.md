@@ -60,10 +60,17 @@ day, waiting for the second live test. Always listening (just "Jarvis", no ENTER
 conversation that stays open, the owner's voice among others) and one window (the HUD
 card and the monitor in one, Phase 13 moved up) built together 29 Dec beside it
 (`core/attention.py`, `core/devices.py`, `core/window.py`, `core/hud.py`,
-`ui/jarvis/`; specs and plan of 2026-12-29), waiting for the user's live test.
+`ui/jarvis/`; specs and plan of 2026-12-29), tested, committed and pushed (30 Dec).
+**Phases 11 and 14 built together 30 Dec** (plans `doc/plans/2026-12-30-phase-11-*` and
+`-phase-14-*`; the whole road is `doc/plans/2026-12-30-roadmap-phases-11-to-20.md`), waiting
+for the user's second live test (the first, 30 Dec, is in the gotchas). Phase 11: guests kept apart in code, people cards,
+JARVIS's own feelings (`core/guests.py`, `core/mood.py`, `skills/people.py`,
+`skills/guest_browser.py`). Phase 14: the living brain, a panel for every answer, the home
+view, three themes, three sounds (`core/mindmap.py`, `core/panels.py`, `core/home.py`,
+`core/sounds.py`, `ui/jarvis/{brain,cards,home}.js`).
 JARVIS will be open-sourced: free tiers only, and as few tokens as possible,
 never at the cost of accuracy (the user, 28 Dec).
-Voice loop, brain, memory and 58 tools all work (79 with Google signed in). Heavy builds (apps,
+Voice loop, brain, memory and all tools work (85 with Google signed in). Heavy builds (apps,
 multi-file code, the advanced UI level) are handed off to Claude Code
 running on the user's Claude Pro plan — see `skills/claude_code.py`. The
 signed-in Google tools and smart-home skills are written but ship disabled
@@ -116,7 +123,7 @@ mode when you're specifically changing voice code.
     └───┬────────┬───┘
         │        │ tool_use
         │   ┌────▼─────────┐
-        │   │ skills/*     │  58 tools, executed locally. Hard problems and
+        │   │ skills/*     │  the tools, run locally. Hard problems and
         │   └────┬─────────┘  long documents go to assistant.reasoning_models
         │        │ tool_result (fed back, loop continues), or a SpokenAnswer
         │        │ (solve_carefully already said it: the turn ends there)
@@ -167,6 +174,15 @@ mode when you're specifically changing voice code.
 | `core/outside.py` | Text written by others (29 Dec). `label()` marks results of the `SOURCES` tools with "[Outside text: ...]" (`RULE` in `PERSONA` explains it); `orders_in()` is a word check, no model (<3 ms for 12,000 characters: plain words are looked for before any pattern), for text giving an assistant orders; `locks(tool)`: everything that isn't in `READ_ONLY_TOOLS` (now in `core/toolbox.py`) or `_HARMLESS`, plus `read_webpage` (an address can carry something out). The brain marks the message (`orders`), and while one is in `Brain.messages` `_run_tool` asks before a locked step with `Brain.warning` saying why; no standing or blanket yes skips it. `Brain.will_ask(name)` says whether a question is coming. A new tool that returns outside text: add it to `SOURCES`. |
 | `core/learn.py` | `Learner` (29 Dec): `heard()` keeps the owner's sentences about themselves (`worth_sending`; no secrets; with a voiceprint only turns judged "you"), `conversation_over()` sends them in one small request on its own thread, `_worth_keeping` drops secrets, health, money and anything not said. Facts are kind `learned` (`Memory.learn`): never in the profile, only attached when the words match. Unsent sentences wait in `state` (`learn_pending`) for the next time; `learning.per_day`. Google only, never the second service. |
 | `skills/briefing.py` | `morning_briefing` (29 Dec): collects everything at the same time, `WAIT` 3 s in all, names what couldn't be read; the reply itself is the briefing, no extra request. `asked_for()` recognises the request in code and `Brain._briefing` collects before the model is asked (told "Brief me", the model said "Let's see what's on the ledger" and looked nothing up); the result rides like a memory, so it's gone from the next request and never reaches the second service. Offered once a day by `core/greeting.py` (`briefing` in the reasons, `briefed_day` in `state`); `Brain.offered_briefing` makes a short yes count. Not clearly the owner's voice (`registry.is_owner`): the weather only. |
+| `core/guests.py` | Who is being answered (Phase 11), no audio, no model. `Room` decides owner or guest from the voice verdict BEFORE anything is sent (`Jarvis._whose` waits 0.4 s at most for it; the check starts while the user still talks); not sure = guest, and if the words need the owner (`needs_owner`) JARVIS asks once to hear it again. `GUEST_TOOLS` is an allowlist: a guest's request is sent with those only, and `refuse` stops anything else in code. `Brain._role` / `messages`: two histories, never mixed; a guest's request holds no memory, card or owner's mood. A new tool is closed to guests until it's added there. |
+| `core/mood.py` | JARVIS's feelings (Phase 11). `notice(text)` (what the user's words give), `Mood` (one kept in `state` for the owner, a fresh one per guest: `feel`, `hear`, `at(now)` with half-lives, `line()` for the user's message, never the system prompt), `Marks` (takes "[joy 0.6]" out of a reply wherever a chunk cuts it, and gives it to `Brain.on_feeling`), `voice_of` (pace, loudness, pause; NEVER pitch: it went thin and thick, the user, 30 Dec). `strength` ("tone it down" halves, `softened`), `may_tease` (sarcasm decided in code, 1 in 15 at most). `RULES` is its part of the prompt. |
+| `core/address.py`, `core/voice_title.npz` | Who is spoken to and how: `Speaking` (`cfg.speaking`; None = the owner; `cfg.owner_address` is always the owner's), "Sir" / "Ma'am" / neither from the voice embedding and pitch (`title_heard`; pitch alone called three of eleven women Sir), `title_said` ("call me Ma'am"). |
+| `core/lines.py` | The lines JARVIS says itself, in Hindi and Marathi, found by their English template (`translated`). A new fixed line needs its translation here. |
+| `skills/people.py`, `skills/guest_browser.py` | A card per person, attached only when the request names them (`Brain._people_for`); a visitor's voice only after their own yes. `guest_open`: a guest window of Chrome or Edge, internet addresses only, never the owner's browser. |
+| `core/mindmap.py` | `Lights`: which part of the brain is lit, from telemetry's real work only. A new tool group needs a part here (a test loops over the registry). |
+| `core/panels.py` | A panel per answer: tools call `registry.show(kind, data)` beside their words (no tokens; works with no window), `from_text` covers results that are lists anyway, `Shelf` says which are open (`private` ones go when a guest talks), `asked()` "close that", "keep that", "bring back the weather" without the model. Pages and maps open inside only when the window is open, else in their own. |
+| `core/home.py` | `view()`: the open window at rest, only from what the cache and database already hold; never looks anything up; `private=False` leaves only `OPEN_TO_ALL`. |
+| `core/sounds.py` | The three sounds, made here, all above 1.5 kHz; played by `Speaker.chime` through `play_file`, so the echo guard is told. |
 | `core/background.py` | `run(label, work)` on a daemon thread; `work()` returns (what JARVIS says, what the brain is told). `step(text)` says what the job on this thread does now (nothing outside a job); `running_now()` in words for the model. `pop_finished()` for `jarvis.py`'s `background_watcher`, which speaks between turns and calls `Brain.add_note()`; `wait()` for one-shot `--say`. |
 | `core/speech_stream.py` | `SentenceSplitter` — turns streamed text into speakable sentences (not at "Dr.", "3.5", "example.com"; line breaks cut at once). |
 | `core/voice_in.py` | `Ears` — wake word (openWakeWord), listening driven by streamed Silero VAD (`SileroStream` + the I/O-free `Endpointer`), Whisper transcription that starts speculatively at the first pause (`_Guess`), whose text also decides whether the pause ends the request (`sounds_unfinished`), `on_speech`/`on_pause` hooks, `last_timing`. All of it reads one microphone stream kept open for the session (`Mic`: tags JARVIS's own voice as echo, gives a pre-roll; `listening(since=)` replays every block after a time, echo or not). `Ears.guard` is the session's `EchoGuard`, fed every block from `prepare()` on (`_start_guard`, its own thread and its own Silero state, run on the masked signal); the guard's word checks run here (`_check_word` on a thread: `transcribe_word`, Whisper with no VAD filter, no prompt, temperature 0, and "sure" only at no-speech <= 0.45 and log-probability >= -1.2; `word_accept`, normally `is_stop_word`, decides). `listen(lead_in=, since=)` starts already recording from an interruption (`Endpointer.prime`); speech must follow within `voice.cut_in_confirm_seconds` (0.7) or it stops there, and `last_timing["confirmed"]` says which. Text checks for interruptions: `own_words`, `strip_own_words`, `is_stop_request` ("Let's stop.", "Can you stop?" too), `is_stop_word` (the word check: stop words near the start, with Whisper's mishearings of the user's "Stop."), `is_aside`, `is_filler`. Since Phase 8: `voice_id` (set by jarvis.py); `listen()` keeps `last_audio` / `last_cut_in` and judges nothing itself; `take_voice(judge=)` hands them over once, starting the voice check then (after Whisper); `word_voice()` the same for an accepted word check's audio (`last_word_audio`). Since 29 Dec: `wait_for_name()` (standing by) runs `listen(gate=NameGate)`: the small wake model scores every block, the voiceprint sorts out talk that's clearly someone else's, Whisper writes the first ~2 s and the name must open them; the same recording then goes on as the request. Not for JARVIS: `_let_them_finish` waits for a pause, or for the owner's voice coming in over theirs. While recording, `Follower` (`core/speaker.py`) says when the owner stopped and somebody else goes on; only their part is transcribed (`_yours`). `last_timing["sure"]`: Whisper's confidence; unsure in noise is asked again. |
@@ -204,7 +220,7 @@ mode when you're specifically changing voice code.
 | `skills/build_reader.py` | `BuildReader`: Claude Code's live output (or a session file, `read_session`) → `Step`s (tool, path, status, lines so far, diff). Advanced builds: `_unnamed` takes Claude's and the models' names out of everything it returns. |
 | `core/telemetry.py` | What's happening, as spans (`start`, `event`, `end`; ~1 µs a call, never raises), the last 1,000 in memory and a day log in `data/telemetry/` (14 days). `arguments()` keeps only harmless arguments, none for private tools; attributes starting with "_" (the user's words) are never logged. `within(span)` / `note(text)`: an event on whatever this thread is doing (`core/gemini.py` says which model was busy). Roots: `request` (`Brain.think`, with `model` and `tool` spans under it from `_call_model`, `_ask_second`, `_run_tool`), `work` (`background.run`, its `stage`s from `background.step("writing it")`), `job` (a build). |
 | `skills/monitor.py` | What the window shows when it's open: builds and JARVIS's own work. `View.changes` sends the page only what's new, while `hud.current` is open; `stop_build`, `redirect_build`, `step_details` are what the page may call (`PAGE_CALLS`); `card_work()` the card's one line; `show_monitor(job, action, screen)` the tool, `obey(order)` the phrases `core/window.py` recognised; `Replay` / `demo` for `--monitor-demo`. Opens only when asked (`monitor.open_with_builds`). `Activity` is View's counterpart for JARVIS's own work: rows from telemetry in plain words, never "Claude" (`_BUILD_LABELS`). |
-| `ui/jarvis/` | The window's page. `page.html` (look and layouts: card, wide, tall, across the room), `shell.js` (state, subtitles in parts, waves, layout; loads the 3D core 450 ms after opening), `panels.js` (steps, code, gauges, the redirect box), `hologram.js` (three.js with bloom from `ui/vendor/postprocessing/`; each bar of light is a real line of code; at most 30 frames a second, none when nothing changes; `monitor.effects`). |
+| `ui/jarvis/` | The window's page. `page.html` (look and layouts: card, wide, tall, across the room), `shell.js` (state, subtitles in parts, waves, layout; loads the 3D core 450 ms after opening), `panels.js` (steps, code, gauges, the redirect box), `brain.js` (the living brain; fixed circuit per part, drops a level when slow), `cards.js` (panels), `home.js` (at rest), three themes as colour tokens in `page.html` (`Hud.wear`), `hologram.js` (builds: three.js with bloom from `ui/vendor/postprocessing/`; each bar of light is a real line of code; at most 30 frames a second, none when nothing changes; `monitor.effects`). |
 | `skills/*.py` | The tools themselves. Each module exposes `register(reg)`. |
 | `tests/` | Sandbox tests that stub the Gemini client. Run these after any change. |
 
@@ -307,6 +323,10 @@ python tests/test_live.py     # what the 29 Dec live test found: recipients, cor
 python tests/test_monitor.py  # builds followed, redirected, the monitor; "5 7" runs only those parts
 python tests/test_listening.py # the name, open conversations, whose voice; seconds
 python tests/test_window.py   # screens, the page at 14 sizes (headless Edge), one window; "3" skips the slow part 2
+python tests/test_people.py   # guests, people cards, visitors' voices; seconds
+python tests/test_mood.py     # feelings, sarcasm, "tone it down"; 20 s
+python tests/test_living.py   # brain, panels, home, themes, sounds; 3 5 7 9 drive Edge: run those one at a time
+# timing checks fail when several suites run at once: run that one alone before suspecting a change
 python tests/noise_bench.py requests name talk car crowd talker  # not a test: how well it hears in noise
 # test_skills.py uses data/test.db: never run two of it at once
 ```
@@ -1402,6 +1422,38 @@ python jarvis.py              # say "Jarvis", then "what's my battery at"
   sees it. Words every request has (`_EVERYDAY`) don't count either.
 - **A markdown mark after a full stop hid the sentence end** ("**Pavana
   Lake.** It"): `_END` allows them, and `spoken()` strips them.
+- **Asked what it was doing, the model made it up** ("I was organising your files", in
+  Hindi, 30 Dec, no tool called): `mood.RULES` now says it was simply there, waiting.
+- **A reply that broke off ran into its apology** ("buildingSorry, Sir"): `_end_turn` ends
+  the sentence first.
+- **"Access blocked" maps came back in pages saved before 11 Dec** (30 Dec): the tile address
+  is inside each saved page. `visuals._freshen` moves any refused server to Esri when a page
+  is shown, also in pages built with a map of their own.
+- **While a panel is refreshed, replace it only when the new one is there**
+  (`registry.watching`), or it flickers; and the home view fetches once per session, since
+  the cache keeps the words but not the panel's data.
+- **First live test of Phases 11 and 14 (30 Dec), and what it changed** (`tests/test_live.py` 7,
+  `tests/test_people.py` 8-9):
+  - "Add Vaishnavi with my access" had no tool: the model said it was done. Now `trust_person`
+    (card `access='full'`, their voice counts as "you" with `Verdict.person`; only the owner's own
+    voice approves it). On the real model it still wasn't called two times in three ("access is
+    sorted"), so `wants_access` reads the words and `Brain._must` forces the tool on the first
+    step (Google's mode ANY); `wants_new_look` does the same for the window's colours. When a
+    tool must run, don't rely on its description.
+  - Notes ("[Now: ...]") and half a mark ("[joy 0") were read out: `core/mood.py` strips both; an
+    answer that is nothing else is asked for once more, like an error before the first word. An
+    error's text is only printed, never spoken.
+  - The main model was silent for 6 s ten times: once a model has lost to the next one, that one
+    is asked after `assistant.hedge_when_slow_seconds` (2.5) for five minutes.
+  - `start "" name` puts up an error box and JARVIS said "Opened": `os.startfile` raises (0.07 s),
+    then the Start menu's shortcuts are tried.
+  - hi-IN-MadhurNeural dropped 8 of 10 sentences (31 Dec); mr-IN-ManoharNeural reads Hindi in 0.3 s,
+    as clearly (11.6% of characters wrong against Brian's 9.8%, Whisper small). Backups are men only.
+  - Whisper gets the names of the user's people (`Jarvis._teach_names`, at each conversation):
+    same time, fewer mistakes. Unsure words are asked again at most every two minutes unless
+    JARVIS is named; "S7, S7, S7." is nothing (`gibberish`).
+- **Killing a headless Edge leaves its children** (31 Dec: 103 of them, holding the tests' ports, and
+  the browser tests timed out). `tests/edge.py` ends the whole tree and takes a free port.
 
 ---
 
@@ -1525,11 +1577,9 @@ built), Phase 10 the Live Development Monitor (their
 `doc/Development_Telemetry_Architecture.docx`, designed in
 `doc/specs/2026-12-17-live-monitor-design.md`: the UI kit in a JARVIS
 window fed by `run_js`, not Electron; stop and redirect Claude builds),
-Phase 11 people and guests (people cards, a guest tool tier enforced in
-code, gender and age from stored details rather than guessed from the
-voice), Phase 12 proactive alerts (section 3, after identity so it never
-reads the user's reminders out in front of a guest). Phase 13, a sci-fi HUD, was
-moved up and built 29 Dec (one window).
+and since 30 Dec ten approved phases (the roadmap in `doc/plans/`): 11 people, guests and
+feelings and 14 the living screen (built), 12 eyes, 13 speaks up first, 15 the brain moves to
+a cloud server, 16 hands, 17 workshop, 18 big jobs, 19 everywhere, 20 open source.
 Each phase gets one commit and push after the user has tested it. The user
 plans each phase before any code: present the plan and its open choices
 first (Phases 9 and 10 have design docs in `doc/specs/`, plans in

@@ -344,6 +344,12 @@ def _events(days_ahead: int = 1, query: str = "", start: dt.datetime | None = No
     return out
 
 
+def _show(kind: str, data: dict) -> None:
+    """A panel in the window (skills/registry.py: show)."""
+    if _reg is not None:
+        _reg.show(kind, data)
+
+
 def get_calendar_events(days_ahead: int = 1, query: str = "") -> str:
     try:
         items = _events(days_ahead, query)
@@ -351,6 +357,7 @@ def get_calendar_events(days_ahead: int = 1, query: str = "") -> str:
         return _fail("reach your calendar", e)
     if not items:
         return f"Nothing on the calendar for the next {days_ahead} day(s)."
+    _show("list", {"title": "Calendar", "items": [{"when": e["time"], "text": e["title"], "note": e["location"]} for e in items]})
     return "\n".join(f"{e['time']} — {e['title']}" + (f" @ {e['location']}" if e["location"] else "")
                      + (f"; {e['reminder']}" if e.get("reminder") else "")
                      for e in items)
@@ -656,6 +663,8 @@ def get_emails(query: str = "is:unread", max_results: int = 8) -> str:
         return _fail("reach Gmail", e)
     if not items:
         return f"No messages matching '{query}'."
+    _show("list", {"title": "Email", "items": [{"text": m["subject"] or "(no subject)", "note": f"To {m.get('to') or '?'}" if m.get("sent_only") else m["from"]}
+                                               for m in items]})
     # 29 Dec: a sent email turned up in a search and JARVIS said it was "right
     # there in your inbox"; it had gone to another address.
     return "\n\n".join(
@@ -684,6 +693,7 @@ def read_email(email_id: str) -> str:
         return _fail("open that email", e)
     h = _headers(msg)
     body = re.sub(r"\n{3,}", "\n\n", _body_text(msg.get("payload", {})).strip())
+    _show("text", {"title": h.get("Subject") or "Email", "text": f"From {h.get('From', '?')}\n\n{body or msg.get('snippet', '')}"})
     return (f"From: {h.get('From', '?')}\nTo: {h.get('To', '?')}\nSubject: {h.get('Subject', '')}\nDate: {h.get('Date', '')}"
             f"\n\n{body[:6000] or msg.get('snippet', '')}")
 
@@ -736,6 +746,9 @@ def list_tasks(show_completed: bool = False) -> str:
         return _fail("reach Google Tasks", e)
     if not items:
         return "No tasks."
+    today = f"{dt.date.today()}"
+    _show("list", {"title": "Tasks", "items": [{"text": t["title"], "note": t["due"] and f"Due {t['due']}",
+                                                "state": "done" if t["done"] else "late" if t["due"] and t["due"] < today else ""} for t in items]})
     return "\n".join(f"{'[done] ' if t['done'] else ''}{t['title']}" + (f" (due {t['due']})" if t["due"] else "")
                      for t in items)
 
@@ -1113,7 +1126,7 @@ def show_my_day() -> str:
     page = page.replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
     try:
         path = visuals.save_page("my-day", page, "Your day", keep_source=False)
-        visuals.present("my-day", path, "Your day")
+        visuals.present("my-day", path, "Your day", private=True)
         shown = "On screen: your day."
     except Exception as e:
         shown = f"(Couldn't show the dashboard: {e})"

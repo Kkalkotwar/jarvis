@@ -7,6 +7,8 @@ function, flip it on in config.yaml, and add it to SKILL_MODULES below.
 from __future__ import annotations
 
 import importlib
+import threading
+from contextlib import contextmanager
 
 SKILL_MODULES = {
     "system_control": "skills.system_control",
@@ -27,6 +29,8 @@ SKILL_MODULES = {
     "smart_home": "skills.smart_home",
     "google": "skills.google_services",
     "briefing": "skills.briefing",
+    "people": "skills.people",
+    "guest_browser": "skills.guest_browser",
 }
 
 
@@ -70,6 +74,56 @@ class Registry:
         # The session's cache (core/cache.py, Phase 9), set by the brain when
         # it has one: solve_carefully keeps and reuses checked answers there.
         self.cache = None
+        # The window's panels (Phase 14, core/panels.py), set by jarvis.py:
+        # on_show(kind, data, key, tool) -> True when it's on the screen now.
+        self.on_show = None
+        self._step = threading.local()      # the step this thread is running
+        self._shown: dict[str, list] = {}   # what each lookup showed, for when the cache answers it
+
+    @contextmanager
+    def watching(self, tool: str, lookup: str = "", quiet: bool = False):
+        """While a step runs: what it shows goes on the window and is kept with
+        `lookup`. `quiet`: only kept (a lookup refreshed in the background)."""
+        before, shown = getattr(self._step, "now", None), []
+        self._step.now = (tool, shown, quiet)
+        try:
+            yield
+        finally:                            # until now, what the lookup before showed still counted
+            self._step.now = before
+            if lookup:
+                self._shown.pop(lookup, None)
+                if shown:
+                    self._shown[lookup] = shown
+                while len(self._shown) > 60:
+                    self._shown.pop(next(iter(self._shown)), None)
+
+    def show(self, kind: str, data: dict, key: str = "") -> bool:
+        """A panel for this answer, beside the words the tool returns. True when
+        it's on the screen now. Outside a step, or with no window, nothing."""
+        now = getattr(self._step, "now", None)
+        if now is None:
+            return False
+        tool, shown, quiet = now
+        shown.append((kind, data, key, tool))
+        return False if quiet else self._put_up(kind, data, key, tool)
+
+    def kept(self, lookup: str) -> list[tuple]:
+        """What that lookup showed, (kind, data, key, tool) each."""
+        return list(self._shown.get(lookup) or [])
+
+    def show_again(self, lookup: str) -> bool:
+        """The panels that lookup had, when the cache answered it. False: none known."""
+        kept = self.kept(lookup)
+        for one in kept:
+            self._put_up(*one)
+        return bool(kept)
+
+    def _put_up(self, kind: str, data: dict, key: str, tool: str) -> bool:
+        try:
+            return bool(self.on_show and self.on_show(kind, data, key, tool))
+        except Exception as e:              # the window must never cost an answer
+            print(f"   [window] {e}")
+            return False
 
     # ------------------------------------------------------------------
     def add(self, name: str, description: str, schema: dict, handler, precheck=None) -> None:

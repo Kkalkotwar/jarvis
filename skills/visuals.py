@@ -51,7 +51,14 @@ COLLECTOR = (
     "if(t&&t!==window&&!(t instanceof HTMLScriptElement||t instanceof HTMLLinkElement))return;"
     "__jv.errors.push(t&&t!==window?'could not load '+(t.src||t.href):(e.message||'script error'))},true);"
     "addEventListener('unhandledrejection',function(e){"
-    "__jv.errors.push('promise: '+((e.reason&&e.reason.message)||e.reason))});</script>")
+    "__jv.errors.push('promise: '+((e.reason&&e.reason.message)||e.reason))});"
+    # inside a panel of JARVIS's window (ui/jarvis/cards.js) the two are strangers to
+    # each other, so the page tells how it's doing and takes its live updates by post
+    "if(parent!==window){__jv.say=function(){parent.postMessage({jv:{id:__jv.id,ready:document.readyState,errors:__jv.errors.slice(0,8),"
+    "content:document.body?document.body.innerText.trim().length+document.querySelectorAll('canvas,svg,img,video,jv-panel,jv-map,jv-scene,jv-chart').length:0}},'*')};"
+    "addEventListener('load',function(){[50,600,1500,4000].forEach(function(t){setTimeout(__jv.say,t)})});"
+    "addEventListener('message',function(e){if(e.source===parent&&e.data&&typeof e.data.jv==='string'){try{(0,eval)(e.data.jv)}catch(x){__jv.errors.push(x.message)}__jv.say()}})}"
+    "</script>")
 
 # Which library a page needs, told by what it uses (or a CDN tag for it).
 # Any mention counts: a page may create its components in script
@@ -246,6 +253,51 @@ def _take_window(title: str, url: str, hidden: bool, size: tuple[int, int] | Non
     return _new_window(title, url, hidden, size)
 
 
+INSIDE_WAIT = 15.0          # seconds a page inside JARVIS's window gets to say it runs
+
+
+def _inside(name: str, path: Path, title: str, kind: str, private: bool, settle: float) -> list[str] | None:
+    """Show the page as a panel in JARVIS's window, when that's opened up. The
+    errors it reported; None: it has to go in a window of its own."""
+    from core import hud
+    there = hud.current
+    if there is None or not there.showing:
+        return None
+    page_id = _page_id(path)
+    if page_id and "parent!==window" not in path.read_text(encoding="utf-8")[:4000]:
+        page_id = None                      # saved before pages could report from inside a panel
+    if not there.panel(kind, {"title": title, "path": path, "id": page_id}, name, private):
+        return None
+    said, end = None, time.monotonic() + INSIDE_WAIT
+    while time.monotonic() < end and there.showing:
+        said = there.page_says(name)
+        if said and said.get("ready") == "complete" and (page_id is None or said.get("id") == page_id):
+            break
+        said = None
+        time.sleep(0.1)
+    if said is not None and page_id is not None:
+        time.sleep(settle)
+        said = there.page_says(name) or said
+    errors = list((said or {}).get("errors") or [])
+    if said is None or any(re.search(r"SecurityError|cross-origin|sandbox|Blocked a frame", str(e)) for e in errors):
+        there.shelf.remove(name)            # it doesn't run in there
+        return None
+    if page_id is not None and not said.get("content"):
+        errors.append("the page shows nothing")
+    with _wlock:                            # not on the screen twice
+        old = _windows.pop(name, None)
+    _shut(old)
+    return errors
+
+
+def _shut(window) -> None:
+    try:
+        if window is not None:
+            window.destroy()
+    except Exception:
+        pass
+
+
 def enlarge_latest(within: float = 120.0) -> bool:
     """"Make it bigger", just after a page came up: that page fills the
     screen. False: none came up lately, or it's been closed."""
@@ -278,10 +330,14 @@ def open_hidden(name: str, path: Path, title: str):
     return _take_window(title, path.resolve().as_uri(), hidden=True)
 
 
-def reveal(name: str, window, path: Path) -> None:
-    """Show a checked page: in the window already showing `name` (reloaded),
-    else in the checking window itself."""
+def reveal(name: str, window, path: Path, title: str = "") -> None:
+    """Show a checked page: as a panel in JARVIS's window when that's opened up,
+    in the window already showing `name` (reloaded), else in the checking window
+    itself."""
     _last[:] = name, time.monotonic()
+    if _inside(name, path, title or name.replace("-", " ").capitalize(), "page", False, 0) is not None:
+        _shut(window)
+        return
     with _wlock:
         current = _windows.get(name)
     if current is not None and current is not window:
@@ -300,12 +356,36 @@ def reveal(name: str, window, path: Path) -> None:
     _track(name, window)
 
 
+_ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/%s/MapServer/tile/{z}/{y}/{x}"
+_REFUSED_TILES = re.compile(    # they answer a page like JARVIS's with "Access blocked" or nothing
+    r"""https?://[^"'`\s/]*(?:tile\.openstreetmap\.(?:org|de)|tile\.osm\.org|(opentopomap\.org)|cartocdn\.com|cartodb-basemaps[^"'`\s/]*)"""
+    r"""/([^"'`\s]*?)\{z\}/\{x\}/\{y\}[^"'`\s]*""", re.I)
+
+
+def _freshen(path: Path) -> None:
+    """Maps that refuse JARVIS, moved to the ones it uses: in pages saved
+    before 11 December, or built with a map of their own."""
+    def ours(m) -> str:
+        return _ESRI % ("World_Topo_Map" if m.group(1) else "Canvas/World_Dark_Gray_Base" if "dark" in m.group(2).lower() else "World_Street_Map")
+    try:
+        old = path.read_bytes().decode("utf-8")
+        if (new := _REFUSED_TILES.sub(ours, old)) != old:
+            path.write_bytes(new.encode("utf-8"))
+    except (OSError, UnicodeError) as e:        # it's shown as it is
+        print(f"  [screens] {path.name}: {e}")
+
+
 def present(name: str, path: Path, title: str, wait_errors: bool = True,
-            size: tuple[int, int] | None = None) -> list[str]:
-    """Put a saved page on screen as the window for `name` and return the
-    errors it reported (when wait_errors)."""
+            size: tuple[int, int] | None = None, kind: str = "page", private: bool = False) -> list[str]:
+    """Put a saved page on screen and return the errors it reported (when
+    wait_errors): as a panel in JARVIS's window when that's opened up, else in
+    the window for `name`."""
+    _freshen(path)
     url = path.resolve().as_uri()
     _last[:] = name, time.monotonic()
+    errors = _inside(name, path, title, kind, private, 0.6 if wait_errors else 0)
+    if errors is not None:
+        return errors if wait_errors else []
     with _wlock:
         current = _windows.get(name)
     window = None
@@ -328,7 +408,12 @@ def run_js(name: str, js: str):
     on a route map). Nothing happens if that window was closed."""
     with _wlock:
         window = _windows.get(name)
-    return window.evaluate_js(js) if window is not None else None
+    if window is not None:
+        return window.evaluate_js(js)
+    from core import hud
+    if hud.current is not None and hud.current.showing and hud.current.shelf.has(name):
+        hud.current.tell_page(name, js)
+    return None
 
 
 def html_escape(text: str) -> str:

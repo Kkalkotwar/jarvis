@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import re
 
-KINDS = ("look", "do", "think", "feel", "glad", "ok", "still", "heavy")
-AT_ONCE = ("feel", "glad")      # said as soon as the user has been heard
-_ONLY_WHEN_MEANT = ("feel", "glad", "still", "heavy")
+KINDS = ("look", "do", "think", "feel", "glad", "ok", "still", "heavy", "sorry", "unfair", "really")
+AT_ONCE = ("feel", "glad", "sorry", "unfair", "really")      # said as soon as the user has been heard
+_ONLY_WHEN_MEANT = ("feel", "glad", "still", "heavy", "sorry", "unfair", "really")
 
 # {addr} is user.address_as ("Sir"), {alt} the form used now and then
 # (user.address_sometimes, "Boss"); most say neither, as a person would.
@@ -33,6 +33,9 @@ LINES = {
         # The user, 29 Dec: "let me know earlier you are loading the model".
         "heavy": ("This one needs my stronger model, {addr}. Give me up to half a minute.",
                   "I'm handing this to my heavier model, {addr}. It'll take a little while."),
+        "sorry": ("Oh, no.", "Oh, {addr}. I'm so sorry."),
+        "unfair": ("Oh, that's not right.", "What? That's not fair, {addr}."),
+        "really": ("Wait, really?", "Oh? Go on, {addr}."),
     },
     "hindi": {
         "look": ("जी, {addr}, देखता हूँ।", "एक पल, {addr}।"),
@@ -43,6 +46,9 @@ LINES = {
         "ok": ("अच्छा, {addr}।",),
         "still": ("अभी सोच रहा हूँ, {addr}।",),
         "heavy": ("इसके लिए बड़ा मॉडल लगेगा, {addr}। आधा मिनट दीजिए।",),
+        "sorry": ("अरे नहीं, {addr}।",),
+        "unfair": ("यह तो ठीक नहीं हुआ, {addr}।",),
+        "really": ("सच में, {addr}?",),
     },
     "marathi": {
         "look": ("हो, {addr}, बघतो.", "एक क्षण, {addr}."),
@@ -53,6 +59,9 @@ LINES = {
         "ok": ("बरं, {addr}.",),
         "still": ("अजून विचार करतोय, {addr}.",),
         "heavy": ("यासाठी मोठं मॉडेल लागेल, {addr}. अर्धा मिनिट द्या.",),
+        "sorry": ("अरे नाही, {addr}.",),
+        "unfair": ("हे बरोबर नाही झालं, {addr}.",),
+        "really": ("खरंच, {addr}?",),
     },
 }
 
@@ -86,7 +95,13 @@ def kind_for(request: str, tool: str | None = None) -> str:
         if tool in _THINKING_TOOLS:
             return "think"
         return "look" if tool in READ_ONLY_TOOLS or tool == "show_my_day" else "do"
+    from core.mood import notice
+
     text = (request or "").strip()
+    given = notice(text)
+    for feeling, kind in (("grief", "sorry"), ("anger", "unfair"), ("surprise", "really")):
+        if feeling in given:
+            return kind
     if not text.endswith("?"):
         if _FEEL.search(text):
             return "feel"

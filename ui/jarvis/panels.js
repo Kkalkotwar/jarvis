@@ -10,8 +10,8 @@
   const steps = new Map(), order = [];
   let build = null, live = null, picked = null, shown = 0, wire = null;
 
-  // the 3D core comes the first time the window is opened (shell.js); without it these do nothing
-  const still = { clear() {}, step() {}, code() {}, file() {}, mark() {}, pick() {}, setBusy() {}, setPace() {}, where: () => null, level: "none", drawn: 0, cost: 0 };
+  // the drum round the brain comes the first time the window is opened (shell.js); without it these do nothing
+  const still = { clear() {}, step() {}, code() {}, file() {}, mark() {}, pick() {}, setBusy() {}, show() {} };
   let holo = still, offset = 0;
   const clockNow = () => Date.now() / 1000 + offset;
 
@@ -96,12 +96,6 @@
     t.classList.toggle("typing", s.status === "running");
     sheet(s.path || "A new file", count(live.lines) + (live.lines === 1 ? " line" : " lines"));
     if (!aside) holo.code(text, false);
-  }
-  // on the drum: a bar for every twentieth of a second a step took, long for thinking, short for doing
-  function worked(s) {
-    const n = Math.max(1, Math.min(400, Math.round((s.ended - s.started) * 20))), full = s.kind === "model" ? 62 : s.kind === "stage" ? 44 : 24;
-    let text = ""; for (let i = 0; i < n; i++) text += "x".repeat(full + (i * 37 + s.id * 11) % 34) + "\n";
-    return text;
   }
   // JARVIS's own work: the picked request, else the latest, as bars over its time
   function flow() {
@@ -213,13 +207,12 @@
         $("name").textContent = build.name; $("state").textContent = build.now;
         if (build.ended) clock();
         $("tokens").textContent = build.sum || (build.tokens ? count(build.tokens) + " tokens written" : "");
-        holo.setBusy(build.status === "running"); tidy();
+        holo.show(!isLive() && !build.empty); holo.setBusy(build.status === "running"); tidy();
       }
       if (b.demo) $("doing").textContent = "Demo: a build from before, faster";
       if (b.steps) follow($("list"), () => b.steps.forEach(x => {
         let s = steps.get(x.id); if (!s) { s = Object.assign({}, x); steps.set(x.id, s); order.push(s); } else Object.assign(s, x);
-        row(s); holo.step(s);
-        if (s.label && s.ended && !s.drawn) { s.drawn = true; if (s.root) holo.code(worked(s), false); }
+        row(s); if (!isLive()) holo.step(s);
         if (s.status !== "running" && live && live.step === s) $("text").classList.remove("typing");
         if (picked === s.id && s.ended) pick(s.id);
         last();
@@ -241,14 +234,12 @@
       return true;
     },
     pick, busy: () => !!build, refit() { if (atEnd() || !picked) whole(); },
-    get holo() { return holo === still ? null : holo; },
     back() { if (picked == null) return false; pick(null); return true; },
-    deepen(stage) {                           // the 3D core, on what the panels already have
-      holo = window.JarvisHologram(stage, { effects: document.documentElement.dataset.effects || "auto", onPick: id => pick(id) });
-      holo.setClock(clockNow()); order.forEach(s => holo.step(s)); if (build) holo.setBusy(build.status === "running");
-      return true;
+    deepen(brain) {                           // the drum, on what the panels already have
+      holo = window.JarvisHologram(brain, { onPick: id => pick(id) }); holo.setClock(clockNow());
+      if (build && !isLive()) { holo.show(!build.empty); order.forEach(s => holo.step(s)); holo.setBusy(build.status === "running"); }
     },
-    pace(on) { hushed = !on; holo.setPace(on ? 31 : 0); },
+    hush(on) { hushed = on; },
   };
   tidy();
   $("find").addEventListener("input", () => (order.said || []).forEach(s => { s.row.hidden = !!$("find").value.trim() && !s.text.toLowerCase().includes($("find").value.trim().toLowerCase()); }));

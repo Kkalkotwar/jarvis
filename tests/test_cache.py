@@ -1,6 +1,7 @@
 """Phase 9, the cache (doc/specs/2026-12-17-cache-design.md): the store,
 the helpers and every layer, on temp files only (never data/cache.db or
 data/voice_cache/). Stubs google-genai like test_skills.py."""
+import contextlib
 import json
 import os
 import shutil
@@ -483,6 +484,9 @@ class _FakeRegistry:
 
     def get(self, name):
         return self.tools.get(name)
+
+    def watching(self, *_a, **_k):
+        return contextlib.nullcontext()
 
 
 def _refresh():

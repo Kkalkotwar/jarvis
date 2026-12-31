@@ -823,7 +823,7 @@ def plan_route(origin: str, destination: str, via: str = "", vehicle: str = "car
         plan["gmaps"] = _gmaps_dir(found[0][2], found[-1][2], [f[2] for f in found[1:-1]],
                                    VEHICLES[vehicle][2])
         path = visuals.save_page(name, page_html(plan), title, keep_source=False)
-        errors = visuals.present(name, path, title)
+        errors = visuals.present(name, path, title, kind="route")
         if errors:
             print(f"   [maps] the route page reported: {errors}")
 

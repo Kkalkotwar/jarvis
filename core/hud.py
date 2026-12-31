@@ -37,7 +37,10 @@ import time
 from collections import deque
 from pathlib import Path
 
+from core import mindmap
+from core import panels
 from core import window as desktop
+from core.home import OPEN_TO_ALL
 
 # Plain labels for the tool spinner. Anything not listed shows its name.
 TOOL_LABELS = {
@@ -130,6 +133,8 @@ TOOL_LABELS = {
 HEIGHT = 150                # logical pixels, like hud.width
 WAVE_PUSH = 1 / 15          # waveform updates while somebody talks
 POLL = 0.125                # otherwise: notice speaking starting or stopping
+TONES = {"joy": "gold", "excitement": "gold", "pride": "gold", "warmth": "gold", "sadness": "blue", "grief": "blue",
+         "anger": "red", "worry": "violet"}     # how a feeling colours the brain; the others don't
 CALM_AFTER, CALM_PUSH = 8.0, 0.5    # this long without a sound: the waveform hardly moves
 KEEP = Path(__file__).resolve().parent.parent / "data" / "window.json"
 
@@ -160,7 +165,7 @@ class Hud:
 
     def __init__(self, cfg=None, level=None, speaking=None, enabled: bool | None = None,
                  window_factory=None, voice_level=None, work=None, calls=(), on_open=None,
-                 stay: bool = True, desk=None, keep: Path | None = None):
+                 stay: bool = True, desk=None, keep: Path | None = None, feelings=None, memories=None, home=None, theme: str = "cyan"):
         get = cfg.get if cfg is not None else (lambda _key, default=None: default)
         self.enabled = bool(get("hud.enabled", True)) if enabled is None else bool(enabled)
         self.width = int(get("hud.width", 460))
@@ -176,15 +181,25 @@ class Hud:
         self.on_open = on_open          # a click on the card (None: just open up)
         self.stay = stay
         self.keep = keep or KEEP        # how big it's shown on each screen
+        self.feelings = feelings        # () -> {feeling: 0..1}, the strongest first (core/mood.py)
+        self.memories = memories        # () -> how many facts JARVIS remembers
+        self.home = home                # (private) -> what's beside the brain (core/home.py)
         self._cfg, self._factory = cfg, window_factory
         self._desk = desk or (desktop if window_factory is None and desktop.WINDOWS else None)
         self._lock = threading.Lock()
         self._view = {"state": "starting", "note": "", "tool": "", "you": "", "who": "", "reply": "",
-                      "alert": "", "failed": False, "work": None}
+                      "alert": "", "failed": False, "work": None,
+                      "mood": None, "memories": 0, "battery": False, "trail": 0, "home": None}
+        self._lights = mindmap.Lights()     # which part of the brain this request uses
+        self.shelf = panels.Shelf()         # the answers' panels (core/panels.py)
+        self._polled = -1e9
         self._version = 0
         self._wake = threading.Event()
         self._closed = threading.Event()
         self._orders: deque = deque()
+        self.theme = theme if theme in desktop.THEMES else "cyan"
+        if self.theme != "cyan":
+            self._orders.append(("theme",))
         self._still_until = 0.0
         self._thread: threading.Thread | None = None
         self.window = None
@@ -250,7 +265,18 @@ class Hud:
 
     def thinking(self) -> None:
         """A turn has started: the last reply is cleared."""
-        self._set(state="thinking", note="", tool="", reply="", **self._recovered())
+        self.shelf.turn()
+        self._light("turn", state="thinking", note="", tool="", reply="", **self._recovered())
+
+    def _light(self, what: str, *how, **fields) -> None:
+        with self._lock:
+            getattr(self._lights, what)(*how)
+            trail = self._view["trail"] + 1
+        self._set(trail=trail, **fields)
+
+    def remembered(self, group: str = "memory") -> None:
+        """Remembered facts (or people) went with this request."""
+        self._light("remembered", group)
 
     def resume(self) -> None:
         """Back to the turn in progress (after a false alarm or a question),
@@ -258,22 +284,105 @@ class Hud:
         self._set(state="thinking", note="")
 
     def tool(self, name: str) -> None:
-        self._set(tool=tool_label(name))
+        self._light("tool", name, tool=tool_label(name))
 
-    def tool_done(self) -> None:
-        self._set(tool="")
+    def tool_done(self, name: str = "") -> None:
+        """That tool has finished; without a name, whatever still ran."""
+        self._light("done", name, tool="")
 
     def subtitle(self, text: str) -> None:
         """The sentence JARVIS has started saying (or is printing, with no
         voice), whole: the page shows a long one in parts."""
         self._set(reply=_clip(text, 4000))
 
+    # ------------------------------------------------------------------
+    # the answers' panels: only drawn while the window is opened up
+    # ------------------------------------------------------------------
+    @property
+    def showing(self) -> bool:
+        return self.alive and self.wanted == "full"
+
+    def panel(self, kind: str, data: dict, key: str = "", private: bool = False) -> bool:
+        """A panel for an answer. In the small card it waits, in case the
+        window is opened. True when it's on the screen now."""
+        made = panels.panel(kind, data) if self.enabled else None
+        if made is None:
+            return False
+        self.shelf.add(made, key, private)
+        self._wake.set()
+        return self.showing
+
+    def obey(self, order: tuple) -> str | None:
+        """What core/panels.py's asked() understood, done; what JARVIS says to
+        it. None: there's no such panel, so it was about something else."""
+        what, words = order
+        # "Bring back the weather" with only the card up: it opens up for it.
+        unseen = not self.showing and self.alive and what == "back" and bool(words)
+        if not (self.showing or unseen) or self.shelf.do(what, words) is None:
+            return None
+        if unseen:
+            (self.on_open or self.open_full)()
+        self._wake.set()
+        return ("All clear." if words == "everything" else
+                {"close": "Closed.", "keep": "It stays.", "back": "Here it is."}.get(what, "How's that?"))
+
+    def guest(self) -> None:
+        """Somebody else is talking: what's private goes."""
+        self.shelf.guest()
+        self._set(home={k: v for k, v in (self.view()["home"] or {}).items() if k in OPEN_TO_ALL} or None)
+        self._wake.set()
+
+    def page_says(self, key: str) -> dict | None:
+        """What the page inside that panel reported: its id, errors, whether it shows anything."""
+        try:
+            return json.loads(self.window.evaluate_js("JSON.stringify(hud.cards.page(%s))" % json.dumps(key)) or "null")
+        except Exception:
+            return None
+
+    def tell_page(self, key: str, script: str) -> None:
+        """A script for the page inside that panel (places arriving on a map)."""
+        self.run("hud.cards.tell(%s, %s)" % (json.dumps(key), json.dumps(script)))
+
     def view(self) -> dict:
         """What the page shows now (tests, --setup)."""
         with self._lock:
             view = dict(self._view)
+        return self._whole(view)
+
+    def _whole(self, view: dict) -> dict:
+        """The view as the page gets it: with the state read from the speaker,
+        and what the brain shows (core/mindmap.py)."""
         view["state"] = self._shown(view["state"])
+        view.pop("trail", None)
+        view["brain"] = {**self._lights.now(view["state"], (view["work"] or {}).get("part", "")),
+                         "mood": view.pop("mood"), "memories": view.pop("memories"), "battery": view.pop("battery")}
         return view
+
+    POLL_MIND = 2.0
+
+    @staticmethod
+    def _battery() -> bool:
+        import psutil
+
+        now = psutil.sensors_battery()
+        return bool(now and not now.power_plugged)
+
+    def _look_inside(self, now: float) -> None:
+        """Its mood and how much it remembers, every two seconds; the plug, every thirty."""
+        fields = {}
+        try:
+            feeling, amount = next(iter((self.feelings() if self.feelings else {}).items()), ("", 0))
+            fields["mood"] = [TONES[feeling], round(amount, 1)] if feeling in TONES and amount >= 0.2 else None
+            fields["memories"] = int(self.memories()) if self.memories else 0
+            if now - self._polled >= 30:
+                self._polled, fields["battery"] = now, self._battery()
+        except Exception:               # a look inside must never cost the window
+            pass
+        try:
+            fields["home"] = self.home(not self._hide) or None if self.home and self.wanted == "full" else None
+        except Exception:
+            fields["home"] = None
+        self._set(**fields)
 
     # ------------------------------------------------------------------
     # Where and how big. Any thread may ask; the window's own thread does it.
@@ -317,6 +426,14 @@ class Hud:
 
     def bigger(self, steps: int) -> None:
         self._order("zoom", steps)
+
+    def wear(self, theme: str) -> None:
+        """Another set of colours: cyan, red (and gold), calm."""
+        self.theme = theme
+        self._order("theme")
+
+    def _do_theme(self, window) -> None:
+        window.run_js("hud.theme(%s)" % json.dumps(self.theme))
 
     def words(self, shown: bool) -> None:
         """Hide (or show again) what's said, both ways: others can see the screen."""
@@ -432,8 +549,18 @@ class Hud:
 
         def to_corner() -> None:
             self.to_card()
+
+        def panel_do(key, what) -> None:            # a panel's buttons, and the pointer on it
+            self.shelf.used(str(key)) if what == "used" else self.shelf.press(str(key), str(what))
+            self._wake.set()
+
+        def open_link(url) -> None:
+            if url in self.shelf.links():
+                import webbrowser
+
+                webbrowser.open(url)
         if hasattr(window, "expose"):
-            window.expose(open_up, to_corner, *self.calls)
+            window.expose(open_up, to_corner, panel_do, open_link, *self.calls)
         if desk:
             self._handle = desk.hwnd(window)
             self._sizes = self._read_sizes()
@@ -453,8 +580,9 @@ class Hud:
     # ------------------------------------------------------------------
     def _loop(self, window) -> None:
         sent_version, sent_state, faded = -1, None, None
-        worked = looked = pushed = 0.0
+        worked = looked = pushed = minded = 0.0
         self._layout, hushed = self._desk.layout() if self._desk else None, False
+        none = shown = (-1, False)          # which panels the page has
         sounds: deque = deque()             # (when, how loud), the last CALM_AFTER seconds
         while not self._closed.is_set():
             moving = sent_state == "listening" or (sent_state == "speaking" and self.voice_level is not None)
@@ -477,13 +605,16 @@ class Hud:
             while self._orders:
                 what, *how = self._orders.popleft()
                 getattr(self, "_do_" + what)(window, *how)
-                faded = None
+                faded, minded = None, 0.0
             if self.work is not None and now - worked >= 1:
                 worked = now
                 try:
                     self._set(work=self.work())
                 except Exception as e:
                     print(f"  [window] {e}")
+            if now - minded >= self.POLL_MIND:
+                minded = now
+                self._look_inside(now)
             if self._desk and now - looked >= 0.5:
                 looked = now
                 if (there := self._desk.layout()) != self._layout:
@@ -495,7 +626,12 @@ class Hud:
                     self.to_card()
             with self._lock:
                 view, version = dict(self._view), self._version
-            view["state"] = self._shown(view["state"])
+            self._whole(view)
+            self.shelf.tick(view["state"] == "speaking")
+            put = (self.shelf.version, True) if self._full and self.wanted == "full" else none
+            if put != shown:
+                window.run_js("window.hud && hud.cards && hud.cards.set(%s)" % json.dumps(self.shelf.view() if put[1] else []))
+                shown = put
             payload = view if (version != sent_version or view["state"] != sent_state) else None
             level = self._loudness(view["state"])
             if level is not None:

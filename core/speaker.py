@@ -64,6 +64,8 @@ from pathlib import Path
 
 import numpy as np
 
+from core import address
+
 SAMPLE_RATE = 16000
 
 # Speaker-embedding models published by the sherpa-onnx project (k2-fsa) as
@@ -263,6 +265,8 @@ class Verdict:
     seconds: float = 0.0        # speech judged, silence left out
     ms: float = 0.0             # time to judge it
     vec: np.ndarray | None = field(default=None, repr=False)
+    person: int | None = None   # YOU, but the card of somebody trusted, not the owner
+    woman: float | None = None  # how much it sounds like a woman's voice (address.sounds_like)
 
     @property
     def label(self) -> str:
@@ -282,6 +286,17 @@ YES_MARGIN = 0.05           # how clear of the approval bar "yes, go ahead" must
 def _mean(vectors: np.ndarray) -> np.ndarray:
     v = np.mean(vectors, axis=0)
     return v / (np.linalg.norm(v) + 1e-9)
+
+
+def _blend(enrolled: np.ndarray, learned, full: int) -> np.ndarray:
+    """The enrolment mean, with up to half of the mean of `learned` turns
+    (all of that half from `full` turns on)."""
+    v = _mean(enrolled)
+    if len(learned):
+        share = 0.5 * min(1.0, len(learned) / full)
+        v = (1 - share) * v + share * _mean(learned)
+        v = v / (np.linalg.norm(v) + 1e-9)
+    return v.astype(np.float32)
 
 
 class Follower:
@@ -451,15 +466,7 @@ class VoiceID:
         """The enrolment mean, blended with up to half of the learned turns'."""
         with self._lock:
             if self._print is None:
-                v = self.enrolled.mean(axis=0)
-                v = v / (np.linalg.norm(v) + 1e-9)
-                if self.learned:
-                    a = np.mean(self.learned, axis=0)
-                    a = a / (np.linalg.norm(a) + 1e-9)
-                    share = 0.5 * min(1.0, len(self.learned) / self.FULL_LEARNED)
-                    v = (1 - share) * v + share * a
-                    v = v / (np.linalg.norm(v) + 1e-9)
-                self._print = v.astype(np.float32)
+                self._print = _blend(self.enrolled, self.learned, self.FULL_LEARNED)
             return self._print
 
     # -- judging --------------------------------------------------------
@@ -467,17 +474,37 @@ class VoiceID:
         """you at or above `accept`, not you below `reject`, not sure in
         between. Under `min_seconds` of speech, only a score above
         `short_accept` counts as you, and nothing counts as not you: a
-        lone "Yes." is too short to recognise anyone by."""
+        lone "Yes." is too short to recognise anyone by.
+
+        Somebody the owner trusts (`trusted`) counts as you by the same bars
+        against their own voice, when it's clearly nearer than the owner's;
+        `person` then says who."""
+        def who(score: float) -> str:
+            if seconds < self.min_seconds:
+                return YOU if score >= self.short_accept else UNSURE
+            return YOU if score >= self.accept else NOT_YOU if score < self.reject else UNSURE
+
         score = float(np.dot(vec, self.voiceprint()))
-        if seconds < self.min_seconds:
-            who = YOU if score >= self.short_accept else UNSURE
-        elif score >= self.accept:
-            who = YOU
-        elif score < self.reject:
-            who = NOT_YOU
-        else:
-            who = UNSURE
-        return Verdict(who, score, seconds, vec=vec)
+        best, pid = self._nearest_trusted(vec)
+        if pid is not None and best >= score + self.VISITOR_CLEAR:
+            theirs = who(best)
+            if theirs == YOU:
+                return Verdict(YOU, best, seconds, vec=vec, person=pid)
+            if theirs == UNSURE and who(score) == NOT_YOU:      # ask again rather than refuse
+                return Verdict(UNSURE, best, seconds, vec=vec)
+        return Verdict(who(score), score, seconds, vec=vec)
+
+    trusted = staticmethod(lambda: ())      # the cards with the owner's access (jarvis.py)
+
+    def _nearest_trusted(self, vec: np.ndarray) -> tuple:
+        try:
+            ids = set(self.trusted())
+        except Exception as e:              # nobody then, never a wrong somebody
+            print(f"[voice id] couldn't read who is trusted ({e}).")
+            ids = set()
+        scores = [(float(np.dot(vec, v)), pid) for pid, (path, v) in self._known().items()
+                  if pid in ids and path.exists()] if ids else []
+        return max(scores) if scores else (0.0, None)
 
     def check(self, *audios: np.ndarray) -> Verdict:
         """Judge one recording, or several of the same person together (a
@@ -496,8 +523,75 @@ class VoiceID:
             print(f"[voice id] couldn't check the voice ({e}).")
             return Verdict(UNSURE, seconds=seconds)
         v = self.judge(vec, seconds)
+        if (v.who != YOU or v.person is not None) and seconds >= 0.8:     # Sir or Ma'am? (core/address.py)
+            try:
+                v.woman = address.sounds_like(vec, address.pitch(speech), self.model)
+            except Exception as e:
+                print(f"[voice id] couldn't tell how to address them ({e}).")
         v.ms = (time.perf_counter() - started) * 1000
         return v
+
+    # -- visitors, who agreed to it (Phase 11) --------------------------
+    VISITOR = 0.50              # a visitor is named from this score...
+    VISITOR_CLEAR = 0.10        # ...this far above everybody else, the owner included
+    _visitors: dict | None = None
+
+    def add_visitor(self, pid: int, sentences: list[np.ndarray]) -> bool:
+        """Keep a visitor's voice under their card's number: a few numbers,
+        never the recording. False: too little was said."""
+        clips = [speech_only(a) for a in sentences]
+        vecs = [self.embedder()(x) for x, seconds in clips if seconds >= 1.0]
+        if len(vecs) < 3:
+            return False
+        folder = self.cfg.data_dir / "voices"
+        folder.mkdir(exist_ok=True)
+        np.savez(folder / f"{int(pid)}.npz", model=np.array(self.model), voice=np.array(vecs, dtype=np.float32))
+        self._visitors = None
+        return True
+
+    def visitor(self, vec: np.ndarray) -> int | None:
+        """Whose card this voice belongs to; None unless it's clear. It only
+        gives a guest a name, never anything more."""
+        scores = sorted(((float(np.dot(vec, v)), pid) for pid, (path, v) in self._known().items()
+                         if path.exists()), reverse=True)
+        if not scores or scores[0][0] < self.VISITOR:
+            return None
+        next_best = max([s for s, _ in scores[1:]] + [float(np.dot(vec, self.voiceprint()))])
+        return scores[0][1] if scores[0][0] >= next_best + self.VISITOR_CLEAR else None
+
+    def knows(self, pid: int) -> bool:
+        """Whether this card's voice is kept."""
+        return pid in self._known() and self._known()[pid][0].exists()
+
+    def _known(self) -> dict:
+        """card id: (its file, its voiceprint)."""
+        if self._visitors is None:
+            known = {}
+            for path in (self.cfg.data_dir / "voices").glob("*.npz"):
+                try:
+                    with np.load(path, allow_pickle=False) as z:
+                        if str(z["model"]) == self.model:
+                            known[int(path.stem)] = (path, _blend(
+                                z["voice"], z["learned"] if "learned" in z else (), self.FULL_LEARNED))
+                except Exception as e:
+                    print(f"[voice id] couldn't read a visitor's voice ({e}).")
+            self._visitors = known
+        return self._visitors
+
+    def _learn_trusted(self, verdict: Verdict) -> None:
+        """A trusted person's clear turns refine their voiceprint, as the owner's do."""
+        path = self.cfg.data_dir / "voices" / f"{int(verdict.person)}.npz"
+        with self._file_lock:
+            if not path.exists():
+                return
+            with np.load(path, allow_pickle=False) as z:
+                kept = {k: z[k] for k in z.files}
+            learned = [*kept.get("learned", ()), verdict.vec.astype(np.float32)][-self.MAX_LEARNED:]
+            tmp = path.with_suffix(".tmp")
+            with open(tmp, "wb") as f:
+                np.savez(f, **{**kept, "learned": np.array(learned, dtype=np.float32)})
+            tmp.replace(path)
+        self._visitors = None
 
     def follower(self) -> "Follower | None":
         """For one recording: when the owner stops and someone else goes on."""
@@ -508,7 +602,8 @@ class VoiceID:
         if seconds < 0.35:
             return None
         try:
-            return float(np.dot(self.embedder()(speech), self.voiceprint()))
+            vec = self.embedder()(speech)
+            return max(float(np.dot(vec, self.voiceprint())), self._nearest_trusted(vec)[0])
         except Exception:
             return None
 
@@ -530,7 +625,7 @@ class VoiceID:
             who = NOT_YOU
         else:
             who = UNSURE
-        return Verdict(who, v.score, v.seconds, v.ms, v.vec)
+        return Verdict(who, v.score, v.seconds, v.ms, v.vec, v.person if who == YOU else None)
 
     def approves_request(self, verdict: Verdict | None) -> bool:
         """A request that is itself proof enough of the owner's voice (for
@@ -553,6 +648,9 @@ class VoiceID:
         if (not self.learning or verdict.who != YOU or verdict.vec is None
                 or verdict.score < self.learn_score or verdict.seconds < self.learn_seconds):
             return False
+        if verdict.person is not None:
+            threading.Thread(target=self._learn_trusted, args=(verdict,), daemon=True, name="voice-id-save").start()
+            return True
         with self._lock:
             self.learned.append(verdict.vec.astype(np.float32))
             del self.learned[: -self.MAX_LEARNED]

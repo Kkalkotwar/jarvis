@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JARVIS: all phases</title>
+<style>
+:root{--void:#04121a;--panel:#0a222e;--line:#1d4a5c;--cyan:#2fd4ff;--ink:#e2f5ff;--quiet:#9fc2d0;--warm:#ffd3a1;--amber:#ffb020;
+  --font:Bahnschrift,"DIN Alternate","Segoe UI Variable","Segoe UI",system-ui,sans-serif}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--void);color:var(--ink);font:18px/1.55 var(--font)}
+main{max-width:1120px;margin:0 auto;padding:0 32px 96px}
+h1{font-size:clamp(34px,5vw,56px);line-height:1.08;font-weight:600;margin:56px 0 14px;max-width:17em}
+h2{font-size:30px;line-height:1.2;font-weight:600;margin:72px 0 8px}
+p{margin:0 0 16px;max-width:44em}
+.lead{font-size:21px;color:var(--quiet)}
+nav{position:sticky;top:0;z-index:2;background:var(--void);border-bottom:1px solid var(--line)}
+nav div{max-width:1120px;margin:0 auto;padding:0 32px;display:flex;gap:26px;overflow-x:auto}
+nav a{color:var(--quiet);text-decoration:none;padding:13px 0;white-space:nowrap;font-size:16px}
+nav a:hover{color:var(--cyan)}
+section{scroll-margin-top:52px}
+:focus-visible{outline:2px solid var(--warm);outline-offset:3px}
+a{color:var(--cyan)}
+figure{margin:28px 0 0}
+svg{display:block;width:100%;height:auto}
+svg text{font-family:var(--font);fill:var(--ink)}
+svg .s{fill:var(--quiet);font-size:15px}
+.scroll{overflow-x:auto;margin-top:20px}
+table{border-collapse:collapse;width:100%;min-width:640px}
+th,td{text-align:left;vertical-align:top;padding:12px 18px 12px 0;border-bottom:1px solid var(--line)}
+thead th{color:var(--quiet);font-weight:400;font-size:16px}
+tbody th{font-weight:600}
+td.n,th.n{text-align:right;white-space:nowrap;padding-right:0;font-variant-numeric:tabular-nums}
+tr.sum th,tr.sum td{border-bottom:0;color:var(--warm);font-size:20px}
+.bar{display:flex;height:64px;margin:26px 0 6px;border-radius:4px;overflow:hidden}
+.bar span{display:flex;align-items:center;padding:0 14px;color:#02141c;font-weight:600;white-space:nowrap;overflow:hidden}
+.ok{color:#7fe3b0}.no{color:var(--amber)}
+ol.steps{list-style:none;margin:28px 0 0;padding:0;counter-reset:k}
+ol.steps>li{counter-increment:k;display:grid;grid-template-columns:64px 1fr 210px;gap:0 20px;padding:0 0 34px;position:relative}
+ol.steps>li::before{content:counter(k);width:44px;height:44px;border-radius:50%;border:2px solid var(--cyan);background:var(--void);display:grid;place-items:center;font-size:20px;z-index:1}
+ol.steps>li:not(:last-child)::after{content:"";position:absolute;left:21px;top:44px;bottom:0;width:2px;background:var(--line)}
+ol.steps h3{margin:6px 0 6px;font-size:22px;font-weight:600;line-height:1.25}
+ol.steps p{margin:0 0 8px}
+ol.steps .cost{padding-top:9px;color:var(--warm);text-align:right}
+ol.steps ul,ul.plain{margin:0;padding-left:20px}
+ol.steps li li,ul.plain li{margin:4px 0;max-width:44em}
+ol.steps .buy::before{border-color:var(--amber)}
+.talk{display:grid;gap:10px;margin-top:22px;padding:0;list-style:none;counter-reset:t;max-width:46em}
+.talk li{counter-increment:t;display:grid;grid-template-columns:34px 1fr;padding:12px 16px;background:var(--panel);border-radius:4px}
+.talk li::before{content:counter(t);color:var(--cyan)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 56px}
+.two h2{margin-bottom:12px}
+.src{font-size:15px;color:var(--quiet);margin-top:16px}
+@media(max-width:760px){main{padding:0 18px 64px}nav div{padding:0 18px}.two{grid-template-columns:1fr}
+ ol.steps>li{grid-template-columns:54px 1fr}ol.steps .cost{grid-column:2;text-align:left;padding:2px 0 0}
+ .bar{height:auto;flex-direction:column}.bar span{width:auto!important;padding:9px 14px}}
+</style>
+<style>
+nav div{gap:22px}
+.plans{list-style:none;margin:40px 0 0;padding:0}
+.plans>li{display:grid;grid-template-columns:92px 1fr 200px;gap:0 24px;padding:30px 0;border-top:1px solid var(--line);scroll-margin-top:52px}
+.plans .n{font-size:46px;line-height:1;color:var(--cyan)}
+.plans h3{margin:4px 0 10px;font-size:26px;font-weight:600;line-height:1.2}
+.built>li{padding:22px 0}.built .n{color:#7fe3b0;font-size:38px}.built h3{font-size:23px;margin-bottom:4px}.built .say{font-size:18px;margin-bottom:4px}
+main section>h2{font-size:36px}
+.plans p{margin:0 0 12px}.plans b{display:block;font-weight:400;font-size:16px;color:var(--quiet)}
+.plans .say{font-size:21px;color:var(--warm);line-height:1.4}
+.plans .cost{color:var(--quiet);text-align:right;padding-top:10px}
+.ask{padding-left:22px}.ask li{margin:0 0 14px;max-width:44em}
+@media(max-width:760px){.plans>li{grid-template-columns:1fr}.plans .cost{text-align:left;padding:0}.plans .n{margin-bottom:8px}}
+</style></head>
+<body>
+<nav aria-label="Sections"><div><a href="#built">Already built</a><a href="#next">Still to come</a><a href="#p11">11</a><a href="#p12">12</a><a href="#p13">13</a><a href="#p14">14</a><a href="#p15">15</a><a href="#p16">16</a><a href="#p17">17</a><a href="#p18">18</a><a href="#p19">19</a><a href="#p20">20</a><a href="#yes">Confirm</a></div></nav>
+<main>
+<h1>JARVIS, all twenty phases</h1>
+<p class="lead">Phases 1 to 10 are built and saved in your project. Phases 11 to 20 are planned and wait for your yes.</p>
+<section id="built"><h2>Already built: phases 1 to 10</h2>
+<p>Two extra rounds, marked with a plus, came between phases 9 and 10. The newest parts, from “More reliable” on, still wait for your last live test.</p>
+<ol class="plans built"><li><span class="n">1</span><div><h3>The first JARVIS</h3><p class="say">“Jarvis, what’s my battery at?”</p><p>Listens for its name, understands you on the laptop itself, thinks with Google’s free AI, remembers things, opens apps, handles files, and hands big builds over.</p></div><p class="cost">Saved 2 December</p></li><li><span class="n">2</span><div><h3>Quick voice</h3><p class="say">Any question.</p><p>It starts speaking while the rest of the answer is still being made. The first word came in 3.7 seconds on average instead of 6.5.</p></div><p class="cost">Saved 2 December</p></li><li><span class="n">3</span><div><h3>Work tools</h3><p class="say">“Write a document on brake calipers.”</p><p>Word documents with real equations and calculated figures, hard maths on a stronger model, data and charts, research papers, web search.</p></div><p class="cost">Saved 3 December</p></li><li><span class="n">4</span><div><h3>Interrupt by talking</h3><p class="say">“Stop.” “Wait.”</p><p>Talk over JARVIS and it goes quiet and listens. Typing, knocks and coughs don’t stop it.</p></div><p class="cost">Saved 4 December</p></li><li><span class="n">5</span><div><h3>The small window</h3><p class="say">Nothing, it’s just there.</p><p>A card on the screen that shows whether it’s listening, thinking or speaking, and what it heard.</p></div><p class="cost">Saved 9 December</p></li><li><span class="n">6</span><div><h3>Voice and character</h3><p class="say">“Good morning.”</p><p>Its British voice, “Sir” and now and then “Boss”, greetings that fit the moment, and a spare voice for when the internet is off.</p></div><p class="cost">Saved 10 December</p></li><li><span class="n">7</span><div><h3>Screens, maps and Google</h3><p class="say">“Plan a bike trip to Nashik.” “What’s on my calendar?”</p><p>Dashboards and pages on request, real routes with fuel stops, and your calendar, Gmail, Drive, Docs and Sheets.</p></div><p class="cost">Saved 11 December</p></li><li><span class="n">8</span><div><h3>Knows your voice</h3><p class="say">“Yes, go ahead.”</p><p>Only your voice can approve risky steps, such as deleting a file or sending an email.</p></div><p class="cost">Saved 16 December</p></li><li><span class="n">9</span><div><h3>Faster by remembering</h3><p class="say">The same question again.</p><p>Sentences, weather, news and worked answers are kept for a while, so repeats come sooner and cost less.</p></div><p class="cost">Saved 28 December</p></li><li><span class="n">+</span><div><h3>More reliable</h3><p class="say">“What did we talk about yesterday?”</p><p>Fewer tools sent with each request, a second free AI for when Google is busy, better memory, and natural short reactions.</p></div><p class="cost">Saved 28 December</p></li><li><span class="n">+</span><div><h3>Five ideas</h3><p class="say">“Brief me.” “Always yes for that.”</p><p>A morning briefing, answers it doesn’t ask for twice, quiet learning about you, and protection against hidden orders in web pages and emails.</p></div><p class="cost">Saved 29 December</p></li><li><span class="n">10</span><div><h3>Live monitor, always listening, one window</h3><p class="say">“Show me the build.” “Put it on the TV.”</p><p>Watch, change or stop a build while it runs. Just say “Jarvis”, no key. One window that fits every screen.</p></div><p class="cost">Saved 30 December</p></li></ol></section>
+<section id="next"><h2>Still to come: phases 11 to 20</h2>
+<p>I build one phase, you test it, you save it, and only then the next one starts.</p>
+<ol class="plans"><li id="p11"><span class="n">11</span><div><h3>People, guests and feelings</h3><p class="say"><b>You say</b>“Rahul is my brother.” A guest says “Jarvis, play a song on YouTube.”</p><p>JARVIS checks whose voice it is before anything is sent. A guest can chat, search and open websites, in a separate guest window. Your calendar, email, files and memories never travel with their request. JARVIS also gets feelings of its own: joy, excitement, sadness, grief, anger and more, in its words, its pace and its pauses, with very little sarcasm. The tone of its voice always stays the same, and in Hindi it speaks as a man.</p>
+<p class="done"><b>Done when</b>A guest asks for your calendar in five ways and gets it in none. In ten moments you pick, JARVIS’s feeling fits.</p></div><p class="cost">Free</p></li><li id="p12"><span class="n">12</span><div><h3>Eyes</h3><p class="say"><b>You say</b>“Hey Jarvis, can you see me?” “What am I holding?”</p><p>The camera opens, takes one picture, JARVIS answers, and it closes. In English or Hindi, only for your voice. Pictures are never saved.</p>
+<p class="done"><b>Done when</b>Ten ways of asking all work, and the camera is never on otherwise.</p></div><p class="cost">Free</p></li><li id="p13"><span class="n">13</span><div><h3>Speaks up first</h3><p class="say"><b>You say</b>Nothing. JARVIS says: “Your meeting is in ten minutes.”</p><p>Meetings, battery, finished work, birthdays and rain. Quiet from midnight to 6, silent in meetings, never the same thing twice. “Stop telling me about rain” is remembered.</p>
+<p class="done"><b>Done when</b>A normal day has only alerts you were glad to get.</p></div><p class="cost">Free</p></li><li id="p14"><span class="n">14</span><div><h3>The living screen</h3><p class="say"><b>You say</b>“What’s the weather?” “Keep that.” “Close everything.”</p><p>The living brain you saw, and every answer in its own glass panel. Only the neurons a task needs light up: ask for the weather and the weather neurons work, the rest stays quiet. Its colour follows JARVIS’s mood.</p>
+<p class="done"><b>Done when</b>You like it, it runs smoothly, and replies are not slower.</p></div><p class="cost">Free</p></li><li id="p15"><span class="n">15</span><div><h3>Brain to the cloud</h3><p class="say"><b>You say</b>The same as today, with the laptop off, from the room or your phone.</p><p>Five stages, each with your go: free tests, splitting JARVIS in three, the server, the phone, the Raspberry Pi. The Pi is tested before the other parts are bought.</p>
+<p class="done"><b>Done when</b>With the laptop off, your calendar comes as fast as today and a big build finishes.</p></div><p class="cost">₹20,900 to 24,800 once, then about ₹2,900 a month, never over ₹5,000</p></li><li id="p16"><span class="n">16</span><div><h3>Hands</h3><p class="say"><b>You say</b>“Jarvis, hand control.” Then “open this”, pointing.</p><p>Pinch and move, two hands apart, turn, swipe, point. The camera closes after a minute without hands.</p>
+<p class="done"><b>Done when</b>Nine of ten gestures work, and ten minutes of typing trigger none.</p></div><p class="cost">Free</p></li><li id="p17"><span class="n">17</span><div><h3>The workshop</h3><p class="say"><b>You say</b>“Show me the brake caliper.” “Cut it in the middle.” “Make it lighter.”</p><p>Your 3D models on the screen, with stress and heat as colours, and the old and new design side by side. The calculation is checked against textbook formulas.</p>
+<p class="done"><b>Done when</b>You load your own model, take it apart and explain it to someone.</p></div><p class="cost">GPU only after your yes</p></li><li id="p18"><span class="n">18</span><div><h3>Big jobs</h3><p class="say"><b>You say</b>“Work mode.” “Good night.” “Find three papers, make a summary, put a review on my calendar.”</p><p>Modes start at once. Long jobs run in the background with their steps on the screen, ask before risky steps, and carry on after a stop.</p>
+<p class="done"><b>Done when</b>Three real jobs from your week run from one sentence each.</p></div><p class="cost">Free</p></li><li id="p19"><span class="n">19</span><div><h3>Everywhere</h3><p class="say"><b>You say</b>“Jarvis”, in any room.</p><p>More rooms, any TV or tablet, the phone’s camera, and your own glass screen of about 55 inches, after a small sample.</p>
+<p class="done"><b>Done when</b>The right room answers, and a device without a key gets nothing.</p></div><p class="cost">Later, decided then</p></li><li id="p20"><span class="n">20</span><div><h3>Open source release</h3><p class="say"><b>You say</b>Nothing. Someone else installs it.</p><p>A clean copy without your data or the old history, its own name, a first-start guide, and every licence checked. You press publish.</p>
+<p class="done"><b>Done when</b>Someone who has never seen it installs it alone and talks to it.</p></div><p class="cost">Free</p></li></ol></section>
+<section id="yes"><h2>Four small things I settled for you</h2>
+<p>Tell me if you want any of them different.</p>
+<ol class="ask">
+<li><strong>If JARVIS isn’t sure it’s your voice,</strong> it answers as for a guest. For private things it asks you to say it again.</li>
+<li><strong>On your phone,</strong> a yes to a risky step, like sending an email, needs your fingerprint or face unlock, because the phone can’t check your voice.</li>
+<li><strong>The Raspberry Pi is tested first,</strong> with its power supply, cooler and card. The microphone, camera and speaker are bought after it passes.</li>
+<li><strong>The public version gets its own wake word,</strong> because the free ready-made one doesn’t allow commercial use.</li>
+</ol></section>
+<section><h2>What we don’t know yet</h2>
+<p>Each of these is tested at the start of its phase, before anything depends on it.</p>
+<ul class="plain">
+<li>How fast a Raspberry Pi turns your speech into words. This is the biggest open question.</li>
+<li>Whether Google’s free AI and the voice work from a rented server.</li>
+<li>Whether the living brain and hand tracking slow the listening on this laptop.</li>
+</ul></section>
+</main></body></html>

@@ -6,6 +6,7 @@ window is placed here once its page has loaded.
 Off Windows every call does nothing and the window stays where pywebview puts it."""
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -65,6 +66,11 @@ def edid_inches(edid: bytes) -> float:
 _WHERE = r"(?:the )?(?P<where>tv|television|projector|big screen|other screen|second screen|other monitor|laptop(?: screen)?|main screen)"
 _IT = r"(?:it|this|you|yourself|everything|(?:the|this|your) (?:window|screen|display))"
 _FULL = r"full ?screen(?: mode| view)?"
+_SOUNDS = r"(?:(?:the|your|those|these) )?(?:sounds|chimes|beeps)"
+THEMES = {"cyan": "cyan|blue|normal|usual|default|first|original", "red": "red(?: and gold)?|gold|iron ?man(?:'?s)?", "calm": "calm|quiet|gr[ae]y"}
+# What Whisper made of them (30 Dec).
+_HEARD = ((re.compile(r"\bcome? ?colou?rs?\b"), "calm colours"), (re.compile(r"\bred (?:n|and|in) ?(?:board|bold|cold|old)\b"), "red and gold"))
+_NAMED, _LOOK = "|".join(THEMES.values()), r"(?:the|your) (?:theme|colou?rs?|look)"
 _ASKED = [(kind, re.compile(rf"(?:{words})")) for kind, words in (
     ("open", r"open (?:yourself )?up|go big|show me what you(?:'re| are) (?:doing|working on)(?: right now| now)?"
              rf"|(?:(?:i want|go|open|switch|change|put|make|show|turn|get)(?: {_IT})? )?(?:(?:in|into|to|on|as) )?(?:the |a )?{_FULL}"
@@ -75,20 +81,50 @@ _ASKED = [(kind, re.compile(rf"(?:{words})")) for kind, words in (
     ("bigger", rf"(?:make (?:{_IT}|the text|the words) )?(?:(?:a (?:bit|little)|even|much) )?(?:bigger|larger)|make {_IT} (?:very |really )?(?:big|large)"
                rf"|(?:enlarge|expand)(?: {_IT})?|increase (?:the |your )?(?:(?:screen|window)(?: size)?|size(?: of (?:the|your) (?:screen|window))?)"),
     ("smaller", rf"(?:make (?:{_IT}|the text|the words) )?(?:(?:a (?:bit|little)|even|much) )?smaller"),
-    ("hide", r"hide (?:my|the|our) words"), ("show", r"show (?:my|the|our) words(?: again)?"))]
+    ("hide", r"hide (?:my|the|our) words"), ("show", r"show (?:my|the|our) words(?: again)?"),
+    ("off", rf"(?:no(?: more)?|stop|mute|silence|(?:turn|switch) off)(?: making| with)? {_SOUNDS}|(?:turn |switch )?{_SOUNDS} off"),
+    ("on", rf"(?:turn|switch) (?:back )?on {_SOUNDS}|(?:turn |switch )?{_SOUNDS} (?:back )?on"),
+    ("theme", rf"(?:(?:(?:go|change|switch|turn|set)(?: it| {_LOOK})?(?: back)?(?: to| into)|use|put on|i want|make it) )?(?:the |a |your )?(?P<theme>{_NAMED}) (?:theme|colou?rs?|look)"
+              rf"|(?:change|switch|set|turn) {_LOOK}(?: back)? to (?:the )?(?P<theme2>{_NAMED})"
+              r"|(?:go |make it )?(?P<theme3>red and gold)|(?:go )?back to (?:the )?(?P<theme4>blue|cyan|red and gold|red|(?:normal|usual|default|calm)(?= (?:theme|colou?rs?|look)))(?: (?:theme|colou?rs?|look))?"))]
+
+
+def plain(text: str, name: str = "jarvis", again: bool = False) -> str:
+    """The sentence without marks, politeness and JARVIS's name; `again`: with a last "again"."""
+    said = " ".join(re.sub(r"[^\w' ]", " ", text.lower().replace("’", "'")).split())
+    said = re.sub(rf"^(?:(?:hey|ok|okay|and|now|so|{re.escape(name.lower())}|please|can you|could you|would you|no(?! (?:more|sounds|chimes|beeps)\b)|yes|yeah|all ?right|i said|i mean|i meant|i told you) )+", "", said)
+    last = "please|now" + ("" if again or said.endswith("words again") else "|again")
+    return re.sub(rf"(?: (?:{last}|{re.escape(name.lower())}))+$", "", said)
 
 
 def asked(text: str, name: str = "jarvis") -> tuple | None:
     """("move", "tv") for "Put it on the TV.": only when the whole sentence is
     about JARVIS's own window; everything else goes to the model."""
-    said = " ".join(re.sub(r"[^\w' ]", " ", text.lower().replace("’", "'")).split())
-    said = re.sub(rf"^(?:(?:hey|ok|okay|and|now|so|{re.escape(name.lower())}|please|can you|could you|would you) )+", "", said)
-    said = re.sub(rf"(?: (?:please|now|again|{re.escape(name.lower())}))+$", "", said) if not said.endswith("words again") else said
+    said = plain(text, name)
+    for heard, meant in _HEARD:
+        said = heard.sub(meant, said)
     for kind, pattern in _ASKED:
         if found := pattern.fullmatch(said):
             where = found.groupdict()
+            if kind in ("on", "off"):
+                return "sounds", kind
+            if kind == "theme":
+                named = next(where[k] for k in ("theme", "theme2", "theme3", "theme4") if where[k])
+                return kind, next(t for t, names in THEMES.items() if re.fullmatch(names, named))
             return kind, (f"back to the {where['home']}" if where.get("back") else where.get("where") or "")
     return None
+
+
+_ITS_LOOK = re.compile(r"\b(?:your(?:self)?|you)\b[^.?!]{0,24}\b(?:colou?rs?|theme)\b|\b(?:colou?rs?|theme) (?:for|of) yourself\b|\byour look\b(?! at)", re.I)
+_CHANGE = re.compile(r"\b(?:change|switch|give yourself|make|use|set|put on|try|wear|go for)\b", re.I)
+_OTHER_THINGS = re.compile(r"\b(?:charts?|graphs?|pages?|documents?|slides?|dashboards?|tables?|plots?|website|app)\b", re.I)
+
+
+def wants_new_look(text: str) -> bool:
+    """JARVIS's own colours, put in some way asked() doesn't know: the model
+    picks which, but it has to use the tool (Brain._must)."""
+    return bool(_ITS_LOOK.search(text) and _CHANGE.search(text) and not _OTHER_THINGS.search(text)
+                and not re.match(r"\W*(?:what|which|why|how|who)\b", text, re.I))
 
 
 # ----------------------------------------------------------------------
@@ -97,10 +133,11 @@ def asked(text: str, name: str = "jarvis") -> tuple | None:
 UI = Path(__file__).resolve().parent.parent / "ui"
 LATER = ["vendor/three.min.js", *(f"vendor/postprocessing/{n}.js" for n in (
     "CopyShader", "LuminosityHighPassShader", "EffectComposer", "RenderPass", "ShaderPass", "UnrealBloomPass")),
-    "jarvis/hologram.js"]           # the 3D core: kept as text until the window is first opened up
+    "jarvis/brain.js", "jarvis/hologram.js"]    # the living brain: kept as text until the window is first opened up
 
 
 def page(cfg=None) -> str:
+    from core.mindmap import GROUPS
     from skills.visuals import COLLECTOR
 
     get = cfg.get if cfg is not None else (lambda _key, default=None: default)
@@ -108,7 +145,8 @@ def page(cfg=None) -> str:
     effects = str(get("monitor.effects", "auto"))
     read = lambda file: (UI / file).read_text(encoding="utf-8").replace("</script", "<\\/script")
     scripts = "".join(f'<script type="text/later">\n{read(f)}\n</script>\n' for f in LATER)
-    scripts += "".join(f"<script>\n{read(f)}\n</script>\n" for f in ("jarvis/shell.js", "jarvis/panels.js"))
+    scripts += f"<script>window.JARVIS_PARTS = {json.dumps(GROUPS)};</script>\n"
+    scripts += "".join(f"<script>\n{read(f)}\n</script>\n" for f in ("jarvis/shell.js", "jarvis/cards.js", "jarvis/home.js", "jarvis/panels.js"))
     html = (UI / "jarvis" / "page.html").read_text(encoding="utf-8")
     html = html.replace("<html ", f'<html data-effects="{effects if effects in ("full", "light") else "auto"}" ', 1)
     html = html.replace("<head>", "<head>" + COLLECTOR % "window", 1).replace("<b>JARVIS</b>", f"<b>{name}</b>", 1)

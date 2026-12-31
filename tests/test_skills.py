@@ -648,7 +648,7 @@ _spk = _Speaker(cfg)
 check("voice: English sentence -> English voice", lambda: _expect(
     _spk.voice_for("It's twelve degrees in London."), cfg.get("voice.tts_voice")))
 check("voice: Hindi (Devanagari) -> Hindi voice", lambda: _expect(
-    _spk.voice_for("नमस्ते बॉस, मैं हिंदी में बात कर सकता हूँ।"), "hi-IN-MadhurNeural"))
+    _spk.voice_for("नमस्ते बॉस, मैं हिंदी में बात कर सकता हूँ।"), cfg.get("voice.tts_voice_hindi")))
 check("voice: Marathi (Devanagari) -> Marathi voice", lambda: _expect(
     _spk.voice_for("मी आता मराठीत बोलत आहे, तुम्हाला काय मदत हवी आहे?"), "mr-IN-ManoharNeural"))
 
@@ -796,17 +796,17 @@ def _no_audio_next_voice():
     spk, calls = _offline_speaker(), []
     async def flaky(text, out, voice=None):
         calls.append(voice)
-        if voice == "hi-IN-MadhurNeural":
+        if voice == cfg.get("voice.tts_voice_hindi"):
             _no_audio()
         out.write_bytes(voice.encode())
     spk._edge_to_file = flaky
     out = spk.render("ज़रूर बॉस।", Path(tempfile.gettempdir()) / "jarvis_test_no_audio")
     backup = cfg.get("voice.tts_backup_voices")["hindi"][0]
     assert out.read_bytes() == backup.encode() and spk.last_route == "edge", out.read_bytes()
-    assert calls == ["hi-IN-MadhurNeural", backup] and spk._edge_down_until == 0.0, calls
+    assert calls == [cfg.get("voice.tts_voice_hindi"), backup] and spk._edge_down_until == 0.0, calls
     assert spk.voice_chain("बताइए, आज क्या करना है?")[0] == backup, "the failed voice wasn't rested"
     out.unlink(missing_ok=True)
-    return f"no audio from Madhur: {backup} said it at once; Madhur rests, the voice stays online"
+    return f"no audio from the first voice: {backup} said it at once; the first rests, the voice stays online"
 check("voice: a voice sending no audio hands the sentence to its backup", _no_audio_next_voice)
 class _PickyLive:
     """A live connection on which one voice fails the way Madhur did on
@@ -822,7 +822,7 @@ class _PickyLive:
     def close(self): pass
 def _live_failover():
     spk = _offline_speaker()
-    spk.live = _PickyLive("hi-IN-MadhurNeural")
+    spk.live = _PickyLive(cfg.get("voice.tts_voice_hindi"))
     spk.language_source = lambda: "hindi"
     async def no_edge(*_a):
         raise AssertionError("went to a connection per sentence")
@@ -833,8 +833,8 @@ def _live_failover():
     assert out.read_bytes() == f"audio:{backup}".encode() and spk.last_route == "live", out
     assert spk._live_failures == 0 and spk._live_ready(), "the open connection was blamed"
     spk.render("बताइए, आज क्या करना है?", base).unlink(missing_ok=True)
-    assert spk.live.calls == ["hi-IN-MadhurNeural", backup, backup], spk.live.calls
-    return "Madhur fails on the open connection: the backup says it on the same connection; " \
+    assert spk.live.calls == [cfg.get("voice.tts_voice_hindi"), backup, backup], spk.live.calls
+    return "the first voice fails on the open connection: the backup says it on the same connection; " \
            "the next sentence goes straight to the backup"
 check("voice: a failing voice falls over to its backup on the open connection", _live_failover)
 def _chosen_language_voice():
@@ -884,6 +884,7 @@ check("voice: a network blip benches the online voice briefly", _blip_short_benc
 def _marathi_routing():
     spk = _offline_speaker()
     hi, mr = "hi-IN-MadhurNeural", "mr-IN-ManoharNeural"
+    spk.voices = {**spk.voices, "hindi": hi, "marathi": mr}
     said = [("ज़रूर बॉस।", hi), ("डिज़ाइन के कामों में मैं आपकी कैसे मदद कर सकता हूँ?", hi),
             ("नक्कीच बॉस.", mr), ("आतापासून आपण मराठीत बोलूया.", mr),
             ("सांगा, मी आपल्याला कशी मदत करू?", mr), ("ठीक बॉस?", mr),   # carries on
@@ -1315,6 +1316,19 @@ def _guard_user():
     assert 0 < took < 0.6, events
     return f"user at their real level over JARVIS: ducked, then barged in {took * 1000:.0f} ms in"
 check("echo guard: the user talking over JARVIS is heard", _guard_user)
+def _guard_feelings():
+    """Phase 11: a sad JARVIS is 10% quieter, an angry one 5% louder; the guard is told
+    the clip as it plays, so neither may count as the user, nor hide them."""
+    said = []
+    for loud in (0.9, 1.05):
+        clips = [(t, x * loud, g) for t, x, g in _JARVIS]
+        events, _g = _guard_session(clips)
+        assert not events, (loud, events)
+        events, _g = _guard_session(clips, extra=[(15.0, _voice(2.5, 210, 9, -30))], probs=_USER_PROBS)
+        assert events[-1][0] == "barge" and events[-1][1] - 15.0 < 0.6, (loud, events)
+        said.append(f"{loud:.2f}: barged in {1000 * (events[-1][1] - 15.0):.0f} ms in")
+    return "; ".join(said)
+check("echo guard: the same at JARVIS's quietest and loudest voice", _guard_feelings)
 def _guard_fooled_silero():
     events, _g = _guard_session(_JARVIS, probs=[(0.0, 30.0, 0.95)])
     assert not events, events
@@ -1799,24 +1813,6 @@ def _turn_word_check_stop():
     assert j._interruption == "Stop." and j.brain.cancelled and not calls, (j._interruption, calls)
     return "the word check heard 'Stop.': the reply stops at once, no second transcription"
 check("voice turn: a stop word from the word check stops the reply", _turn_word_check_stop)
-
-def _turn_not_the_owner():
-    from core.attention import Attention
-    def verdict(request):               # the voice is judged while the model thinks
-        def judged(j):
-            j.attention = Attention(cfg, voiceprint=True)
-            j._not_the_owner(request)
-        return judged
-    said = "Did you see the match?"
-    j, spk, plays, _c = _voice_turn(request=said, think_delay=1.0, during=(0.4, verdict(said)))
-    assert j._dropped and j.brain.cancelled and j.brain.forgot and not plays, (j._dropped, plays)
-    named = "Jarvis, did you see the match?"
-    j, spk, plays, _c = _voice_turn(request=named, think_delay=1.0, during=(0.4, verdict(named)))
-    assert not j._dropped and len(plays) == 5, ("called by name", plays)
-    j, spk, plays, _c = _voice_turn(request=said, think_delay=0.0, during=(1.2, verdict(said)))
-    assert not j._dropped and len(plays) == 5, ("the answer had begun", plays)
-    return "someone else's words: not a sound; with the name, or once the answer has begun, it carries on"
-check("voice turn: an answer begun for somebody else's voice is dropped unsaid", _turn_not_the_owner)
 
 def _turn_slow_reply():
     acks = {"english": [("One moment, Sir.", None)]}
@@ -3412,7 +3408,7 @@ def _plan_route_end_to_end():
     for k, v in patches.items():
         setattr(mp, k, v)
     mp.visuals.save_page = lambda name, html, title, kit=True, keep_source=True: saved.setdefault(name, []).append(html) or tmp / "p.html"
-    mp.visuals.present = lambda name, path, title, wait_errors=True: []
+    mp.visuals.present = lambda name, path, title, wait_errors=True, **k: []
     pushed = []
     mp.visuals.run_js = lambda name, js: pushed.append(js)
     mp.background.run = lambda label, work: started.append(work) or 1
@@ -3701,7 +3697,7 @@ def _my_day():
     gs._messages = lambda q, n: [{"id": "m1", "from": "Asha", "subject": "Tickets", "snippet": "Booked", "date": ""}]
     gs._tasks = lambda show_completed=False: [{"id": "t1", "title": "Service the bike", "due": "2000-01-01", "notes": "", "done": False}]
     _v.save_page = lambda name, html, title, kit=True, keep_source=True: pages.append(html) or Path("x.html")
-    _v.present = lambda name, path, title, wait_errors=True: []
+    _v.present = lambda name, path, title, wait_errors=True, **k: []
     try:
         out = gs.show_my_day()
     finally:
@@ -3763,7 +3759,7 @@ def _with_calendar(items, said, work):
     fake = _FakeCalendar(items)
     gs._services["calendar"] = fake
     real_reg = gs._reg
-    gs._reg = _t.SimpleNamespace(user_text=said)
+    gs._reg = _t.SimpleNamespace(user_text=said, show=lambda *a, **k: False)
     try:
         return work(fake), fake
     finally:
@@ -4046,7 +4042,7 @@ def _confirm(request, answers, cut_in=False, approved=(), voice=True, tool="run_
              args=None, memory=None, text_mode=False):
     v, tmp = _voice_id()
     j = jv.Jarvis.__new__(jv.Jarvis)
-    j.cfg = _types.SimpleNamespace(data_dir=tmp, address_as="Sir", get=cfg.get)
+    j.cfg = _types.SimpleNamespace(data_dir=tmp, address_as="Sir", owner_address="Sir", get=cfg.get)
     j.voice = v if voice else None
     j.text_mode, j.speech, j.guard, j._lead_in = text_mode, None, None, None
     j.brain = _types.SimpleNamespace(cancelled=False, warning=warning)

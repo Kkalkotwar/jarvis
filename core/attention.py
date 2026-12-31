@@ -106,6 +106,9 @@ class Decision:
     aside: bool = False     # perhaps said to somebody else: the model decides, in the same request
 
 
+ASK_AGAIN_EVERY = 120       # seconds between two "I didn't catch that", unless it's called by name
+
+
 class Attention:
     def __init__(self, cfg, voiceprint: bool = False, spellings=()):
         self.name = str(cfg.assistant_name).lower()
@@ -113,8 +116,9 @@ class Attention:
         self.spellings = set(spellings)
         self.stay = 60 * float(cfg.get("voice.conversation_minutes", 5))
         self.fresh = float(cfg.get("voice.reply_window_seconds", 15))
-        self._last = self._reply = self._other = -1e9
+        self._last = self._reply = -1e9
         self._asked_again = False
+        self._asked_at = -1e9               # when it last asked to hear something again
 
     def open(self, now: float) -> None:
         self._last = self._reply = now
@@ -131,28 +135,28 @@ class Attention:
     def left(self, now: float) -> float:
         return max(0.0, self._last + self.stay - now)
 
-    def judge_first(self, now: float) -> bool:
-        """Wait for the voice check before asking the model? It costs a moment,
-        so only when the words may not be the owner's: after a gap, or when
-        somebody else has been heard in the last minute."""
-        return self.voiceprint and (now - self._reply > self.fresh or now - self._other < 60)
-
-    def decide(self, text: str, who: str, sure: bool, now: float) -> Decision:
+    def decide(self, text: str, who: str, sure: bool, now: float, guest: bool = False) -> Decision:
         """`who`: a speaker.Verdict's (you / not_you / unsure / off); `sure`: whether
-        Whisper was confident of the words."""
+        Whisper was confident of the words; `guest`: JARVIS has just answered one
+        (core/guests.py), so what somebody else says next is for it too."""
         rest = called(text, self.name, self.spellings)
         named = rest is not None
         words = rest if named else text
         plain = " ".join(w for w in _words(words) if not _is_name(w, self.name, self.spellings))
         fresh = now - self._reply <= self.fresh
-        if who == "not_you":
-            self._other = now
-        if not named and (who == "not_you" or (who != "you" and not fresh)):
+        if not named and ((who == "not_you" and not guest) or (who != "you" and not fresh)):
             return Decision("ignore", words)
         if _PAUSE.fullmatch(plain) and not _NEEDS_TIME.search(plain):
             return Decision("pause", words)
+        if now - self._asked_at > ASK_AGAIN_EVERY:
+            self._asked_again = False
         if not sure and not self._asked_again:
-            self._asked_again = True
+            if not named and now - self._asked_at < ASK_AGAIN_EVERY:
+                # Eight times in half an hour, mostly for talk beside it (30 Dec):
+                # the model sees the words and may stay quiet.
+                self.active(now)
+                return Decision("answer", words, aside=True)
+            self._asked_again, self._asked_at = True, now
             return Decision("again", words)
         self._asked_again = not sure and self._asked_again
         self.active(now)

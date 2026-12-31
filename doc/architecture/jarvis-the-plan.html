@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JARVIS: the plan</title>
+<style>
+:root{--void:#04121a;--panel:#0a222e;--line:#1d4a5c;--cyan:#2fd4ff;--ink:#e2f5ff;--quiet:#9fc2d0;--warm:#ffd3a1;--amber:#ffb020;
+  --font:Bahnschrift,"DIN Alternate","Segoe UI Variable","Segoe UI",system-ui,sans-serif}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--void);color:var(--ink);font:18px/1.55 var(--font)}
+main{max-width:1120px;margin:0 auto;padding:0 32px 96px}
+h1{font-size:clamp(34px,5vw,56px);line-height:1.08;font-weight:600;margin:56px 0 14px;max-width:17em}
+h2{font-size:30px;line-height:1.2;font-weight:600;margin:72px 0 8px}
+p{margin:0 0 16px;max-width:44em}
+.lead{font-size:21px;color:var(--quiet)}
+nav{position:sticky;top:0;z-index:2;background:var(--void);border-bottom:1px solid var(--line)}
+nav div{max-width:1120px;margin:0 auto;padding:0 32px;display:flex;gap:26px;overflow-x:auto}
+nav a{color:var(--quiet);text-decoration:none;padding:13px 0;white-space:nowrap;font-size:16px}
+nav a:hover{color:var(--cyan)}
+section{scroll-margin-top:52px}
+:focus-visible{outline:2px solid var(--warm);outline-offset:3px}
+a{color:var(--cyan)}
+figure{margin:28px 0 0}
+svg{display:block;width:100%;height:auto}
+svg text{font-family:var(--font);fill:var(--ink)}
+svg .s{fill:var(--quiet);font-size:15px}
+.scroll{overflow-x:auto;margin-top:20px}
+table{border-collapse:collapse;width:100%;min-width:640px}
+th,td{text-align:left;vertical-align:top;padding:12px 18px 12px 0;border-bottom:1px solid var(--line)}
+thead th{color:var(--quiet);font-weight:400;font-size:16px}
+tbody th{font-weight:600}
+td.n,th.n{text-align:right;white-space:nowrap;padding-right:0;font-variant-numeric:tabular-nums}
+tr.sum th,tr.sum td{border-bottom:0;color:var(--warm);font-size:20px}
+.bar{display:flex;height:64px;margin:26px 0 6px;border-radius:4px;overflow:hidden}
+.bar span{display:flex;align-items:center;padding:0 14px;color:#02141c;font-weight:600;white-space:nowrap;overflow:hidden}
+.ok{color:#7fe3b0}.no{color:var(--amber)}
+ol.steps{list-style:none;margin:28px 0 0;padding:0;counter-reset:k}
+ol.steps>li{counter-increment:k;display:grid;grid-template-columns:64px 1fr 210px;gap:0 20px;padding:0 0 34px;position:relative}
+ol.steps>li::before{content:counter(k);width:44px;height:44px;border-radius:50%;border:2px solid var(--cyan);background:var(--void);display:grid;place-items:center;font-size:20px;z-index:1}
+ol.steps>li:not(:last-child)::after{content:"";position:absolute;left:21px;top:44px;bottom:0;width:2px;background:var(--line)}
+ol.steps h3{margin:6px 0 6px;font-size:22px;font-weight:600;line-height:1.25}
+ol.steps p{margin:0 0 8px}
+ol.steps .cost{padding-top:9px;color:var(--warm);text-align:right}
+ol.steps ul,ul.plain{margin:0;padding-left:20px}
+ol.steps li li,ul.plain li{margin:4px 0;max-width:44em}
+ol.steps .buy::before{border-color:var(--amber)}
+.talk{display:grid;gap:10px;margin-top:22px;padding:0;list-style:none;counter-reset:t;max-width:46em}
+.talk li{counter-increment:t;display:grid;grid-template-columns:34px 1fr;padding:12px 16px;background:var(--panel);border-radius:4px}
+.talk li::before{content:counter(t);color:var(--cyan)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 56px}
+.two h2{margin-bottom:12px}
+.src{font-size:15px;color:var(--quiet);margin-top:16px}
+@media(max-width:760px){main{padding:0 18px 64px}nav div{padding:0 18px}.two{grid-template-columns:1fr}
+ ol.steps>li{grid-template-columns:54px 1fr}ol.steps .cost{grid-column:2;text-align:left;padding:2px 0 0}
+ .bar{height:auto;flex-direction:column}.bar span{width:auto!important;padding:9px 14px}}
+</style>
+</head>
+<body>
+<nav aria-label="Parts of the plan"><div>
+<a href="#pieces">The pieces</a><a href="#where">What runs where</a><a href="#money">Money</a><a href="#heavy">Heavy work</a><a href="#off">When something is off</a><a href="#order">The order</a><a href="#safe">Safety and tests</a>
+</div></nav>
+<main>
+<h1>One JARVIS, in your room and on your phone, for under ₹5,000 a month</h1>
+<p class="lead">The brain lives on a small cloud server. A Raspberry Pi is its ears, eyes and voice in your room. Very heavy work rents a powerful computer by the hour. No home computer is bought now.</p>
+
+<section id="pieces"><h2>The pieces</h2>
+<figure>
+<svg viewBox="0 0 1056 400" role="img" aria-label="The Raspberry Pi, the phone and the laptop talk to the brain on the cloud server. The brain starts a rented graphics computer when needed.">
+<g fill="none" stroke="#2fd4ff" stroke-width="2"><path d="M300 70H400"/><path d="M300 200H400"/><path d="M300 330H400" stroke-dasharray="7 7"/><path d="M690 200H770" stroke="#ffb020" stroke-dasharray="7 7"/></g>
+<g fill="#0a222e" stroke="#1d4a5c"><rect x="1" y="20" width="299" height="100" rx="4"/><rect x="1" y="150" width="299" height="100" rx="4"/><rect x="1" y="280" width="299" height="100" rx="4"/><rect x="770" y="120" width="285" height="160" rx="4" stroke="#ffb020" stroke-dasharray="7 7"/></g>
+<rect x="400" y="20" width="290" height="360" rx="4" fill="#0e3a4b" stroke="#2fd4ff" stroke-width="2"/>
+<g font-size="21" font-weight="600"><text x="20" y="54">Raspberry Pi, your room</text><text x="20" y="184">Your phone</text><text x="20" y="314">Your laptop</text><text x="424" y="62" font-size="25">Cloud server: the brain</text><text x="790" y="158">Rented GPU computer</text></g>
+<g class="s"><text class="s" x="20" y="80">Listens, sees, speaks, shows.</text><text class="s" x="20" y="101">Your voice and face stay here.</text>
+<text class="s" x="20" y="210">The same JARVIS, anywhere,</text><text class="s" x="20" y="231">over mobile data too.</text>
+<text class="s" x="20" y="340">Only a helper: opens its own</text><text class="s" x="20" y="361">apps and files when it's on.</text>
+<text class="s" x="424" y="104">Always on</text><text class="s" x="424" y="136">Thinking and memory</text><text class="s" x="424" y="168">Email, calendar, reminders</text><text class="s" x="424" y="200">Documents and research</text><text class="s" x="424" y="232">Building apps and programs</text><text class="s" x="424" y="264">All your projects and results</text><text class="s" x="424" y="296">Backup every night</text>
+<text class="s" x="790" y="188">Only for very heavy work.</text><text class="s" x="790" y="212">Starts after your yes,</text><text class="s" x="790" y="236">stops when the job is done.</text></g>
+</svg></figure></section>
+
+<section id="where"><h2>What runs where</h2>
+<div class="scroll"><table><thead><tr><th>Work</th><th>Runs on</th><th>Laptop off?</th></tr></thead><tbody>
+<tr><th>Hearing "Jarvis", knowing your voice (your face later)</th><td>Raspberry Pi</td><td class="ok">Works</td></tr>
+<tr><th>Talking, feelings, reminders, email, calendar, web, documents</th><td>Cloud server</td><td class="ok">Works</td></tr>
+<tr><th>Building apps, programs and engineering tools</th><td>Cloud server</td><td class="ok">Works</td></tr>
+<tr><th>Very heavy simulations and 3D work</th><td>Rented GPU computer, by the hour</td><td class="ok">Works</td></tr>
+<tr><th>Opening an app or a file that exists only on the laptop</th><td>Laptop</td><td class="no">Waits until the laptop is on</td></tr>
+</tbody></table></div></section>
+
+<section id="money"><h2>Money</h2>
+<p>Every month there is one hard limit: ₹5,000. This is how it is divided.</p>
+<div class="bar" role="img" aria-label="Of 5,000 rupees: server 2,250, tax and backup 650, rented GPU up to 1,500, spare 600">
+<span style="width:45%;background:#2fd4ff">Server ₹2,250</span><span style="width:13%;background:#8fe3f7">Tax ₹650</span><span style="width:30%;background:#ffb020">Rented GPU, up to ₹1,500</span><span style="width:12%;background:#33586a;color:#e2f5ff">₹600</span></div>
+<div class="scroll"><table><thead><tr><th>Every month</th><th>What it is</th><th class="n">Amount</th></tr></thead><tbody>
+<tr><th>Cloud server</th><td>Fixed price: 4 GB memory, 80 GB disk ($24)</td><td class="n">about ₹2,250</td></tr>
+<tr><th>Tax and backup</th><td>Money set aside. The exact bill is checked before we start</td><td class="n">up to ₹650</td></tr>
+<tr><th>Rented GPU</th><td>Prepaid, about ₹32 to ₹84 an hour, so roughly 17 to 46 hours</td><td class="n">₹0 to ₹1,500</td></tr>
+<tr><th>Spare</th><td>In case the dollar or a price goes up</td><td class="n">₹600</td></tr>
+<tr class="sum"><th>Month without heavy work</th><td></td><td class="n">about ₹2,900</td></tr>
+<tr class="sum"><th>The most it can be</th><td></td><td class="n">₹5,000</td></tr>
+</tbody></table></div>
+<p style="margin-top:18px">JARVIS's thinking uses the free AI services, as today. The Claude plan you already have, which does the building, is not counted in this table.</p>
+<div class="scroll"><table><thead><tr><th>Bought once, for your room</th><th>What it is</th><th class="n">Amount</th></tr></thead><tbody>
+<tr><th>Raspberry Pi 5</th><td>4 GB is planned, because the server does the heavy thinking</td><td class="n">₹11,500 to ₹13,500</td></tr>
+<tr><th>Power supply, cooler, case</th><td>The official ones</td><td class="n">₹2,500 to ₹3,000</td></tr>
+<tr><th>Camera</th><td>Logitech C270</td><td class="n">about ₹2,000</td></tr>
+<tr><th>Microphone</th><td>A simple USB table microphone that hears from all sides</td><td class="n">₹1,000 to ₹1,600</td></tr>
+<tr><th>Speaker</th><td>A simple one. A Bluetooth speaker you already have makes this ₹0</td><td class="n">about ₹1,000</td></tr>
+<tr><th>Memory card</th><td>64 GB microSD, such as SanDisk Extreme (A2). The Pi starts and runs from it</td><td class="n">₹2,500</td></tr>
+<tr><th>Screen cable</th><td>Micro HDMI to HDMI, to connect a monitor or TV</td><td class="n">₹140 to ₹700</td></tr>
+<tr><th>USB sound adapter</th><td>Only for a speaker on a cable, because the Pi has no headphone socket</td><td class="n">₹250 to ₹500</td></tr>
+<tr class="sum"><th>Together</th><td></td><td class="n">₹20,900 to ₹24,800</td></tr>
+</tbody></table></div>
+<p style="margin-top:18px">If the simple microphone cannot hear you well from across the room, only that part is upgraded later. Until the glass screen is built, any monitor or TV works. How the parts fit together: <a href="room-parts-check.html">the parts check</a>.</p></section>
+
+<section id="heavy"><h2>How heavy work stays inside the budget</h2>
+<ol class="talk"><li>You ask for something very heavy, from the room or the phone.</li>
+<li>JARVIS says the time and the price first, for example: "About three hours, at most ₹250. Shall I start?"</li>
+<li>Nothing starts until you say yes in your own voice, or with your fingerprint on the phone.</li>
+<li>The rented computer works. You can follow it on any screen.</li>
+<li>The results are saved on your server, and the rented computer is closed.</li>
+<li>If the prepaid money for the month is used up, no new job starts. It cannot go over.</li></ol></section>
+
+<section id="off"><h2>When something is off</h2>
+<div class="scroll"><table><thead><tr><th>What happens</th><th>JARVIS in your room</th><th>JARVIS on your phone</th><th>Work already running</th></tr></thead><tbody>
+<tr><th>Laptop is off</th><td class="ok">Works</td><td class="ok">Works</td><td class="ok">Carries on</td></tr>
+<tr><th>No power at home</th><td class="no">Stops</td><td class="ok">Works on mobile data</td><td class="ok">Carries on</td></tr>
+<tr><th>No internet at home</th><td class="no">Only simple things, such as the time and timers</td><td class="ok">Works on mobile data</td><td class="ok">Carries on</td></tr>
+<tr><th>The server has a problem</th><td class="no">Only simple things</td><td class="no">Stops, and your phone gets an alert</td><td class="no">Starts again from the last saved point where possible</td></tr>
+</tbody></table></div></section>
+
+<section id="order"><h2>The order we build it in</h2>
+<ol class="steps">
+<li><div><h3>The plans are written, now your yes</h3><p>All phases, 11 to 20, are talked through and written in full. Everything built so far and everything to come: <a href="jarvis-all-phases.html">all twenty phases</a>.</p></div><div class="cost">₹0</div></li>
+<li><div><h3>Build on the laptop you have</h3><ul><li>Phase 11: people and guests, and JARVIS’s own feelings: joy, excitement, sadness, anger and more, in its words and voice, with very little sarcasm. The tone of its voice always stays the same</li><li>Phase 12: eyes, the camera opens when you ask (laptop webcam). Greeting you as you walk in comes later</li><li>Phase 13: speaks up first</li><li>Phase 14: the living screen, with the brain you saw. Only the neurons a task needs light up, and its colour follows JARVIS’s mood</li></ul></div><div class="cost">₹0</div></li>
+<li class="buy"><div><h3>Move the brain, and give it a body in your room</h3><ul><li>Phase 15, first part: free tests on a trial server</li><li>Phase 15, second part: the cloud server, if the tests pass</li><li>Phase 15, third part: JARVIS on your phone</li><li>Phase 15, last part: the Raspberry Pi in your room. The Pi is tested first, then the microphone, camera and speaker are bought</li></ul></div><div class="cost">₹20,900 to ₹24,800 once, then about ₹2,900 a month</div></li>
+<li><div><h3>Live with it</h3><p>You use it every day for as long as you want. We fix what bothers you until you are fully sure.</p></div><div class="cost">about ₹2,900 a month</div></li>
+<li><div><h3>Add the big abilities</h3><ul><li>Phase 16: hands, moving things in the air</li><li>Phase 17: the 3D workshop, where rented GPU hours begin</li><li>Phase 18: big jobs from one sentence</li></ul></div><div class="cost">never above ₹5,000 a month</div></li>
+<li><div><h3>Grow and share it</h3><ul><li>Phase 19: the 55 inch glass screen we build ourselves, and more rooms</li><li>Phase 20: the open source release</li></ul></div><div class="cost">glass screen: priced then</div></li>
+<li><div><h3>Later, only when you are sure and have the money</h3><p>JARVIS can move to a stronger computer of your own. It is built so that it can move without starting again.</p></div><div class="cost">your choice</div></li>
+</ol></section>
+
+<section id="safe" class="two"><div><h2>Safe from the first day</h2><ul class="plain">
+<li>One locked way into the server, and a separate key for every device</li><li>A lost phone can be shut out alone</li><li>Risky steps still need your voice, or on the phone your fingerprint or face unlock</li><li>In your room, voice and face recordings stay on the Raspberry Pi; only words go to the server</li><li>An encrypted backup every night, tested by restoring it</li><li>Security updates install by themselves</li><li>An alert well before the monthly limit</li></ul></div>
+<div><h2>Tested before you pay</h2><ul class="plain">
+<li>Does Google's free AI answer from a cloud server?</li><li>Does JARVIS's voice work on the phone when home is offline? It may sound different then</li><li>Does an answer come as quickly as today?</li><li>Does a big build finish with the laptop off?</li><li>Does the Raspberry Pi understand you as well as the laptop does?</li></ul>
+<p style="margin-top:14px">If a test fails, we fix that first. You don't buy anything before it passes, except the Raspberry Pi itself with its power supply, cooler and card, which are needed for the last test.</p></div></section>
+
+<p class="src">Prices looked up on 30 December 2026, at about ₹94 to the dollar, and checked again before buying. The server price is the general one; the Mumbai price is not confirmed. Sources:
+<a href="https://aws.amazon.com/lightsail/pricing">server</a>, <a href="https://www.hackceleration.com/labs/runpod-pricing">rented GPU</a>, <a href="https://docs.runpod.io/accounts-billing/billing">prepaid billing</a>, <a href="https://robocraze.com/products/raspberry-pi-27w-usb-c-power-supply-white-colour">power supply</a>, <a href="https://thinkrobotics.com/blogs/product-reviews-buying-guides/raspberry-pi-5-price-india-complete-cost-analysis-and-buying-guide">Pi parts</a>, <a href="https://www.moglix.com/audio-array-2200ohms-usb-plug-play-conference-microphone-for-meetings-video-calling-am-c28/mp/msn75djpg4rv52">microphone</a>.</p>
+</main>
+</body>
+</html>

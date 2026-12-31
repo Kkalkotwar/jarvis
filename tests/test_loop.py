@@ -211,7 +211,7 @@ print("\n=== 4. API failure degrades to a spoken sentence ===")
 RAISE_NEXT[0] = True
 out = b.think("hello")
 print("  reply:", out)
-assert "failed" in out.lower()
+assert out.startswith("I couldn't reach my model") and "network down" not in out
 print("  PASS  no crash on API failure")
 RAISE_NEXT[0] = False
 
@@ -278,7 +278,7 @@ FAIL[main] = FakeAPIError(400, "INVALID_ARGUMENT", "Request contains an invalid 
 out = b.think("hello?")
 print("  reply:", out)
 assert ATTEMPTS == [main], ATTEMPTS
-assert "failed" in out and "400 INVALID_ARGUMENT" in out and "{" not in out, out
+assert out.startswith("I couldn't reach my model") and "INVALID" not in out and "{" not in out, out
 print("  PASS  one attempt, short error, no JSON dump")
 FAIL.clear()
 
@@ -341,7 +341,7 @@ b.reset(); CALLS.clear()
 RAISE_NEXT[0] = True
 b.think("remind me in 2 minutes to stretch")
 RAISE_NEXT[0] = False
-assert b.messages[-1]["role"] == "model" and "failed" in b.messages[-1]["text"], b.messages[-1]
+assert b.messages[-1]["role"] == "model" and "couldn't reach" in b.messages[-1]["text"], b.messages[-1]
 SCRIPT[:] = [FakeResponse([text_part("Half past eight.")])]
 b.think("what's the time?")
 roles = [c.role for c in CALLS[-1]["contents"]]
@@ -458,6 +458,7 @@ SCRIPT[:] = [Stream([text_part("The caliper squeezes")], [text_part(" the pads")
 out, pieces = streamed("explain it again")
 print("  reply:", out)
 assert pieces[0] == "The caliper squeezes" and "lost the connection" in pieces[-1], pieces
+assert "squeezesSorry" not in "".join(pieces), "the apology must be a sentence of its own"
 assert b.messages[-1]["text"].startswith("The caliper squeezes Sorry"), b.messages[-1]["text"]
 print("  PASS  a mid-reply dropout keeps what was said and says so, never repeats it")
 
@@ -841,6 +842,8 @@ b.llm._bench.clear(); FAIL.clear()
 
 print("\n=== 26. Phase 9: the clock rides in the message (Google's prompt cache) ===")
 import core.brain as brain_mod
+from core.mood import Mood
+from core.guests import GUEST_ONLY
 from datetime import datetime as _real_dt
 class _Clock(_real_dt):
     at = _real_dt(2026, 12, 17, 10, 1)
@@ -848,7 +851,7 @@ class _Clock(_real_dt):
     def now(cls, tz=None):
         return cls.at
 brain_mod.datetime = _Clock
-b.reset(); FAIL.clear(); b.llm._bench.clear(); CALLS.clear(); ATTEMPTS.clear()
+b.reset(); b.mood = Mood(None, cfg); FAIL.clear(); b.llm._bench.clear(); CALLS.clear(); ATTEMPTS.clear()
 cfg._raw.setdefault("cache", {})["clock_in_message"] = True
 cfg._raw["cache"]["enabled"] = True
 _Clock.at = _real_dt(2026, 12, 17, 10, 1)
@@ -1093,7 +1096,7 @@ print("  PASS  a follow-up keeps the group for two turns, then it goes")
 CALLS.clear(); SCRIPT[:] = [FakeResponse([text_part("I've updated the file.")]),
                             FakeResponse([text_part("OK")])]
 bt.think("hmm, make it blue")
-assert sent(CALLS[1]) == set(reg.names()), "the claimed-action check must see every tool"
+assert sent(CALLS[1]) == set(reg.names()) - GUEST_ONLY, "the claimed-action check must see every tool"
 print("  PASS  the claimed-action check is sent every tool")
 CALLS.clear(); SCRIPT[:] = [FakeResponse([text_part("Hello.")])]
 bt.add_note("The calendar meeting was moved."); bt.think("hello")

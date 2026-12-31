@@ -41,11 +41,24 @@ class Config:
 
     @property
     def address_as(self) -> str:
+        """What to call whoever is speaking: the owner's own form, or while
+        somebody else speaks (`speaking`, set by jarvis.py), theirs. '' when
+        it isn't known: no title beats a wrong one."""
+        return self.owner_address if self.speaking is None else self.speaking.title
+
+    speaking = None             # a core.address.Speaking, or None for the owner
+
+    @property
+    def owner_address(self) -> str:
         return self.get("user.address_as", "sir")
 
     @property
     def address_also(self) -> str:
         """The address JARVIS uses now and then instead ("Boss"), or ''."""
+        return self.owner_also if self.speaking is None else ""
+
+    @property
+    def owner_also(self) -> str:
         return str(self.get("user.address_sometimes", "") or "")
 
     def address(self, devanagari: bool = False, chance=None) -> str:
@@ -65,9 +78,11 @@ class Config:
 
     def address_devanagari(self, form: str) -> str:
         """`form` ("Sir", "Boss") as it's written in a Hindi or Marathi reply."""
-        known = {self.address_as.lower(): self.get("user.address_as_devanagari", ""),
-                 self.address_also.lower(): self.get("user.address_sometimes_devanagari", ""),
-                 "sir": "सर", "boss": "बॉस"}
+        from core.address import DEVANAGARI
+
+        known = {self.owner_address.lower(): self.get("user.address_as_devanagari", ""),
+                 self.owner_also.lower(): self.get("user.address_sometimes_devanagari", ""),
+                 **DEVANAGARI}
         return str(known.get(str(form).lower()) or form)
 
     @property
@@ -100,7 +115,8 @@ class Config:
                 for p in self.get("safety.forbidden_paths", [])]
 
     def needs_confirmation(self, tool_name: str) -> bool:
-        return tool_name in (self.get("safety.confirm_before", []) or [])
+        # Giving somebody the owner's access is asked about whatever config.yaml says.
+        return tool_name == "trust_person" or tool_name in (self.get("safety.confirm_before", []) or [])
 
 
 @functools.lru_cache(maxsize=1)

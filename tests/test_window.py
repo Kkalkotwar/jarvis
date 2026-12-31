@@ -299,8 +299,8 @@ monitor.obey = real
 
 
 print("=== 2. the page fits every screen ===")
-EDGE = next((p for p in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe") if os.path.exists(p)), None)
+from edge import SIZES, EDGE, Browser, ascii_js
+
 # every tile inside the screen, none over another, no line of text cut in half
 FITS = """(() => { const B=document.body, bad=[], q=s=>document.querySelector(s), box=e=>e.getBoundingClientRect(), on=e=>e&&e.offsetWidth&&e.offsetHeight;
  const t=[...document.querySelectorAll(".tile")].filter(on), card=B.classList.contains("card");
@@ -319,10 +319,6 @@ FITS = """(() => { const B=document.body, bad=[], q=s=>document.querySelector(s)
  for(const id of ["#ask","#words","#stop"]){const e=q(id); if(on(e)){const r=box(e); if(r.right>innerWidth||r.width<(id=="#words"?110:20)) bad.push(id+" squeezed to "+Math.round(r.width))}}
  const rem=parseFloat(getComputedStyle(document.documentElement).fontSize); if(B.classList.contains("far")&&rem<Math.min(innerWidth,innerHeight)*.0278) bad.push("too small to read from afar "+rem);
  return JSON.stringify({cls:B.className,rem,core:Math.round(o.width),errors:__jv.errors,bad}) })()"""
-SIZES = [("card", 460, 150, 0, 1.5), ("laptop", 1280, 800, 0, 1.5), ("full hd", 1920, 1080, 0, 1), ("tv", 1280, 720, 1, 1.5),
-         ("projector", 1024, 768, 1, 1), ("turned", 800, 1280, 0, 1), ("phone-shaped", 412, 860, 0, 1.5), ("half", 700, 760, 0, 1),
-         ("small", 800, 500, 0, 1), ("wide", 2560, 1080, 0, .6), ("4k desk", 2560, 1440, 0, .6), ("old", 1024, 768, 0, 1),
-         ("tv full hd", 1920, 1080, 1, 1), ("old projector", 800, 600, 1, 1)]
 SHORT = {"state": "listening", "you": "", "reply": "Yes, Sir?"}
 LONG = {"state": "speaking", "who": "unsure", "tool": "Searching our conversations", "alert": "The free web searches are nearly used up: 912 of 1,000 this month",
         "you": "Could you go through every report I have written about the brake caliper since October, compare the load cases with the ones in the new document, and tell me where the numbers no longer agree?",
@@ -344,66 +340,6 @@ BATCH = {"restart": True, "clock": now, "build": {"id": 7, "name": "Solar tracke
          "steps": STEPS, "typed": {"step": "last", "text": CODE}, "which": [{"id": "live", "label": "What I'm doing"}, {"id": 7, "label": "Solar tracker page"}],
          "gauges": {k: {"share": .4, "text": t} for k, t in (("cpu", "100%"), ("ram", "61%"), ("disk", "118"), ("net", "0.4"))},
          "plan": ["13% of the 5-hour limit used", "17% of the weekly limit used"]}
-
-
-class Browser:
-    """The page in Edge, out of sight, at any size."""
-
-    def __init__(self, html, port=9347):
-        self.dir = Path(tempfile.mkdtemp(prefix="jarvis_window_"))
-        (self.dir / "page.html").write_text(html, encoding="utf-8")
-        self.port, self.n = port, 0
-
-    async def __aenter__(self):
-        import aiohttp
-        self.proc = subprocess.Popen([EDGE, "--headless=new", f"--remote-debugging-port={self.port}", f"--user-data-dir={self.dir / 'edge'}",
-                                      "--hide-scrollbars", "--ignore-gpu-blocklist", "--use-angle=d3d11", "--enable-gpu", "about:blank"],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.http = aiohttp.ClientSession()
-        for _ in range(100):
-            try:
-                tabs = await (await self.http.get(f"http://127.0.0.1:{self.port}/json")).json()
-                break
-            except Exception:
-                await asyncio.sleep(0.1)
-        self.ws = await self.http.ws_connect([t for t in tabs if t["type"] == "page"][0]["webSocketDebuggerUrl"], max_msg_size=0)
-        return self
-
-    async def __aexit__(self, *_):
-        try:
-            await asyncio.wait_for(self.ask("Browser.close"), 3)
-        except Exception:
-            pass
-        await self.http.close()
-        self.proc.kill()
-
-    async def ask(self, method, **params):
-        self.n += 1
-        await self.ws.send_json({"id": self.n, "method": method, "params": params})
-        while True:
-            got = json.loads((await asyncio.wait_for(self.ws.receive(), 30)).data)
-            if got.get("id") == self.n:
-                return got.get("result") or got
-
-    async def js(self, code):
-        r = await self.ask("Runtime.evaluate", expression=code, awaitPromise=True)
-        return r["result"].get("value", r.get("exceptionDetails"))
-
-    async def size(self, w, h, scale=1.0):
-        await self.ask("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=scale, mobile=False)
-
-    async def open(self):
-        await self.ask("Page.navigate", url=(self.dir / "page.html").as_uri())
-        for _ in range(100):
-            if await self.js("document.readyState==='complete' && !!window.jvMonitor"):
-                return
-            await asyncio.sleep(0.05)
-
-    async def shot(self, path):
-        Path(path).write_bytes(base64.b64decode((await self.ask("Page.captureScreenshot"))["data"]))
-
-
-ascii_js = lambda v: json.dumps(v).replace("</", "<\\/")
 
 
 PAGE = W.page().replace('data-effects="auto"', 'data-effects="light"')

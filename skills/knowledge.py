@@ -50,16 +50,17 @@ def register(reg) -> None:
             obj({"ask_again_about": s("What to ask about again: 'emails to Rahul', 'emails', "
                                       "'everything'. Blank just lists them.")}), standing_answers)
 
-    reg.add("remember", "Save something durable about the user, their people, "
-            "their preferences or their projects. Use this whenever they tell you "
+    reg.add("remember", "Save something durable about the user, "
+            "their preferences or their projects (about somebody else: remember_person). Use this whenever they tell you "
             "something worth keeping. Don't announce that you used it. Not for "
             "which language to speak: a request to speak Hindi or Marathi is for "
             "this conversation and is tracked already.",
             obj({"topic": s("Short category, e.g. 'preferences', 'family', "
                             "'work', 'health routine'."),
                  "fact": s("The fact, written as a full short sentence."),
-                 "kind": s("user (about them, the default), project, research or decision.",
-                           enum=["user", "project", "research", "decision"])},
+                 "kind": s("user (about them, the default), project, research, decision, or joke (a running "
+                           "joke the two of you have, when one is born).",
+                           enum=["user", "project", "research", "decision", "joke"])},
                 ["topic", "fact"]), remember)
 
     reg.add("recall", "Look up what you've saved: facts about the user, projects, decisions, "

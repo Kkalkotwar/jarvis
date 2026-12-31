@@ -203,6 +203,10 @@ def describe_action(tool: str, args: dict) -> str:
         return f"delete the calendar event {args.get('about') or args.get('event') or ''}".rstrip()
     if tool == "drive_upload":
         return f"upload {short(args.get('path'))} to your Google Drive"
+    if tool == "trust_person":
+        who = str(args.get("name") or "them").strip()
+        return (f"give {who} the same access to everything as you" if args.get("access", True)
+                else f"take away {who}'s access")
     # Not asked about as a rule, only once hidden orders were read (core/outside.py).
     if tool in ("open_url", "read_webpage"):
         address = re.sub(r"^[a-z]+://(?:www\.)?", "", str(args.get("url") or ""), flags=re.I)

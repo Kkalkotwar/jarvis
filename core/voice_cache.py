@@ -59,9 +59,9 @@ class VoiceClips:
 
     # ------------------------------------------------------------------
     @staticmethod
-    def key(text: str, voice: str, rate: str, pitch: str, fx: float, gap: float) -> str:
+    def key(text: str, voice: str, rate: str, pitch: str, fx: float, gap: float, volume: int = 0) -> str:
         raw = json.dumps([text, voice, str(rate), str(pitch),
-                          round(float(fx or 0), 3), round(float(gap or 0), 3)],
+                          round(float(fx or 0), 3), round(float(gap or 0), 3), *([volume] if volume else [])],
                          ensure_ascii=False)
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
 

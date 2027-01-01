@@ -52,11 +52,24 @@ from core.memory import Memory
 from skills.registry import Registry
 import core.brain as brain_mod
 
+# "python tests/test_skills.py 2 4" runs only those parts; no number runs all. The
+# five parts don't share anything, so they can run at the same time.
+_LINES = Path(__file__).read_text(encoding="utf-8").splitlines()
+_STARTS = [next(i for i, line in enumerate(_LINES, 1) if line.startswith(start))
+           for start in ('print("\\n=== interrupt by voice', "def _turn_slow_reply", 'print("\\n=== claude_code',
+                         'print("\\n=== Phase 7: UI builder')]
+_ONLY = {int(a) for a in sys.argv[1:] if a.isdigit()}
+from time import perf_counter as _clock
 fails = []
 def check(label, fn):
+    line = sys._getframe(1).f_lineno
+    if _ONLY and 1 + sum(line >= s for s in _STARTS) not in _ONLY:
+        return
+    began = _clock()
     try:
         r = fn()
-        print(f"  PASS  {label}: {str(r)[:110]}")
+        took = _clock() - began
+        print(f"  PASS  {label}: {str(r)[:110]}" + (f"  ({took:.0f} s)" if took >= 3 else ""))
     except Exception as e:
         fails.append(label)
         print(f"  FAIL  {label}: {type(e).__name__}: {e}")
@@ -101,7 +114,7 @@ check("path guard blocks /etc", lambda: path_is_allowed(cfg, "/etc/passwd"))
 check("path guard blocks .ssh", lambda: path_is_allowed(cfg, "~/.ssh/id_rsa"))
 
 print("\n=== memory ===")
-db = cfg.data_dir / "test.db"
+db = cfg.data_dir / f"test{''.join(map(str, sorted(_ONLY)))}.db"
 db.unlink(missing_ok=True)
 mem = Memory(db)
 check("remember", lambda: mem.remember("preferences", "Drinks chai, not coffee"))
@@ -248,7 +261,7 @@ def _weather_defaults_to_base_city():
     geocoded = [p["name"] for u, p in asked if "geocoding" in u]
     base = (cfg.get("user.location") or "").split(",")[0].strip()
     assert geocoded == [base, "London"], f"looked up {geocoded} (second London should be cached)"
-    assert london.startswith("London, Somewhere, Testland: light drizzle, 13°C"), london
+    assert london.startswith("London, Somewhere, Testland: light drizzle, now 13°C"), london
     assert "sunrise 07:43 AM, sunset 03:55 PM" in london, london
     return london
 check("weather: no city -> base city; named city wins; places cached", _weather_defaults_to_base_city)
@@ -302,6 +315,8 @@ check("run_shell", lambda: call("run_shell", command="echo hi"))
 check("smart home unconfigured msg", lambda: __import__("skills.smart_home", fromlist=["x"]).list_devices())
 
 import skills.system_control as sc
+from core import nearby
+nearby.Nearby._save = lambda self: None         # made-up routes never reach the user's own list of places
 def _volume_roundtrip():
     # Sets the volume to the level it's already at, so nothing audible changes.
     if sc.OS != "Windows":
@@ -2333,9 +2348,12 @@ _cmds = []
 cc.build_command = lambda exe, task, resume=None, **kw: _cmds.append(kw) or [exe, "-c", FAKE_SLOW]
 def _saved_at_start():
     cc.delegate_to_claude("build a hud", name="saved early")
-    time.sleep(0.5)
-    data = json.loads(cc._STATE_FILE.read_text(encoding="utf-8"))
-    rec = max(data["jobs"].values(), key=lambda j: j["id"])
+    for _ in range(14):                 # starting a program takes longer when the suites run together
+        time.sleep(0.1)
+        data = json.loads(cc._STATE_FILE.read_text(encoding="utf-8"))
+        rec = max(data["jobs"].values(), key=lambda j: j["id"])
+        if rec.get("pid"):
+            break
     assert rec["status"] == "running" and rec["pid"] and rec["session_id"], rec
     assert _cmds[-1].get("session_id") == rec["session_id"], (_cmds, rec)
     cc.wait_for_jobs(60)
@@ -2929,7 +2947,7 @@ _WIKI = {"wikipedia.org": _Resp({"query": {"search": [{"title": "Disc brake",
                                                        "snippet": "<span>disc</span> brake"}]}})}
 def _search_keyed(sess):
     out = web.web_search("brakes", 3)
-    assert out == "T1\nbody\nu1" and web.last_service == "tavily", out
+    assert out == "T1\nbody\nu1" + web.ONLY and web.last_service == "tavily", out
     assert len(sess.seen) == 1 and sess.seen[0][1]["headers"]["Authorization"] == "Bearer k", sess.seen
     return out.replace("\n", " | ")
 check("search: a keyed service first", lambda: _with_search(_TAVILY, {"TAVILY_API_KEY": "k"}, _search_keyed))
@@ -3885,7 +3903,7 @@ import types as _types
 
 # Fake voices: the owner a 200 Hz tone, a guest a 1500 Hz one, and a voice
 # between them (mostly the guest's). The fake model's "embedding" is the RMS
-# of each in the audio, so scores come out 1.0, ~0 and ~0.29, and audio
+# of each in the audio, so scores come out 1.0, ~0 and ~0.42, and audio
 # judged together mixes in proportion to how long each voice spoke.
 _OWNER_HZ, _GUEST_HZ = 200.0, 1500.0
 def _tone(hz, seconds, amp=0.6, pad=0.5):
@@ -3893,7 +3911,7 @@ def _tone(hz, seconds, amp=0.6, pad=0.5):
     z = np.random.default_rng(int(hz)).normal(0, 1e-4, int(pad * 16000)).astype("float32")
     return np.concatenate([z, (amp * np.sin(2 * np.pi * hz * t)).astype("float32"), z])
 def _mixed(seconds):
-    a, b = _tone(_OWNER_HZ, seconds, 0.3), _tone(_GUEST_HZ, seconds, 1.0)
+    a, b = _tone(_OWNER_HZ, seconds, 0.46), _tone(_GUEST_HZ, seconds, 1.0)
     return (a + b).astype("float32")
 def _fake_embed(x):
     power = np.abs(np.fft.rfft(x)) ** 2
@@ -4459,3 +4477,4 @@ mem.conn.close()
 db.unlink(missing_ok=True)
 print("\n" + ("="*50))
 print("ALL GREEN" if not fails else f"FAILURES: {fails}")
+sys.exit(1 if fails else 0)

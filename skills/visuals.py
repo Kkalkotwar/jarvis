@@ -476,6 +476,10 @@ def show_visual(html: str, title: str = "JARVIS Display", name: str = "",
     built elsewhere, shown exactly as it is, e.g. an advanced build)."""
     try:
         handle = _slug(name or title)
+        if kit and (route := _route_page(f"{handle} {title}")):
+            # 1 Jan: the real route map was written over, twice, with a page that had no map.
+            return _again(route) + (" That's the route map plan_route made, with its real map and stops; your page was "
+                                    "NOT used, it would have replaced it. To change the route, call plan_route again.")
         path = save_page(handle, html, title, kit=kit)
         # A page shown as it is has no error collector to ask.
         errors = present(handle, path, title, wait_errors=kit)
@@ -486,6 +490,55 @@ def show_visual(html: str, title: str = "JARVIS Display", name: str = "",
                 f"edit that source, then show_visual again with name='{handle}'.")
     except Exception as e:
         return f"Couldn't display that: {e}"
+
+
+def _pages() -> list[Path]:
+    """The pages made so far, the newest first."""
+    return sorted((p for p in _visuals_dir().glob("*.html") if not p.name.endswith(".src.html") and not p.name.startswith("_")),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+_FILLER = {"the", "a", "an", "my", "your", "that", "this", "to", "from", "of", "for", "and", "you", "made", "prepared", "page", "map", "maps",
+           "route", "plan", "bike", "trip", "visual", "dashboard", "screen", "again", "back", "with", "in", "on"}
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[^\W_]+", (text or "").lower()) if w not in _FILLER}
+
+
+def _route_page(words: str) -> Path | None:
+    """The route map these words are about, made in the last two days."""
+    said = _words(words)
+    return next((p for p in _pages() if p.name.startswith("route-") and time.time() - p.stat().st_mtime < 172800
+                 and (places := _words(p.stem)) and places <= said), None)
+
+
+def _again(path: Path) -> str:
+    title = _titles.get(path.stem) or path.stem.replace("-", " ")
+    kind = "route" if path.name.startswith("route-") else "page"
+    present(path.stem, path, title, wait_errors=False, kind=kind)
+    return f"On screen again: '{path.stem}', as it was made."
+
+
+def show_page(name: str = "") -> str:
+    """One made earlier, put back on screen exactly as it was."""
+    try:
+        pages = _pages()
+        if not pages:
+            return "NOT shown: no page has been made yet."
+        said, kind = _words(name.replace("-", " ")), re.search(r"\b(?:map|route|trip|ride)\b", name, re.I)
+        pool = [p for p in pages if p.name.startswith("route-")] or pages if kind else pages
+        if said:
+            fits = [(len(said & (_words(p.stem) | _words(_titles.get(p.stem, "")))), p) for p in pool]
+            most = max(n for n, _p in fits)
+            page = next((p for n, p in fits if n == most), None) if most else None
+        else:
+            page = next((p for p in pool if p.stem == _last[0]), pool[0])
+        if page is None:
+            return f"NOT shown: no page called '{name}'. The latest are: {', '.join(p.stem for p in pages[:6])}."
+        return _again(page)
+    except Exception as e:
+        return f"Couldn't show that: {e}"
 
 
 def list_visuals() -> str:
@@ -534,6 +587,11 @@ def register(reg) -> None:
                  "title": s("Window title."),
                  "name": s("Save handle. Reuse an earlier one to replace it.")}, ["html"]),
             show_visual)
+
+    reg.add("show_page",
+            "Put a page you made earlier back on screen just as it was: a route map, a dashboard, a visual. Use for "
+            "'bring it back', 'open the map you prepared', 'I can't see it, show it again'. Never rebuild a page for that.",
+            obj({"name": s("Which one, in the user's words ('the map', 'Pune route'). Blank = the latest.")}), show_page)
 
     reg.add("list_visuals", list_visuals.__doc__, obj({}), list_visuals)
 

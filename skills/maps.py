@@ -187,7 +187,9 @@ def find_place(name: str) -> tuple[float, float, str] | None:
     try:
         from skills.web import _geocode
         hit = _geocode(name)
-        if hit:
+        rest = [p.strip().lower() for p in name.split(",")[1:] if p.strip()]
+        # "Blue Ridge, Hinjawadi" is not the town in Georgia: it takes the first of that name.
+        if hit and (not rest or any(p in hit[2].lower() for p in rest)):
             return float(hit[0]), float(hit[1]), hit[2]
     except Exception:
         pass
@@ -267,14 +269,32 @@ def _place_search(name: str) -> list[dict]:
     return _searches[key]
 
 
-def _nominatim(q: str) -> list[dict]:
+def near():
+    from core import nearby
+    return nearby.shared(_cfg)
+
+
+def _around_home() -> dict:
+    """Nominatim's own way to prefer what's near the user's home: one request
+    finds "FC Road" in Pune and "Taj Mahal" in Agra."""
+    try:
+        from skills.web import _geocode
+        lat, lon = _geocode(str(_cfg.get("user.location", "") or ""))[:2]
+        return {"viewbox": f"{lon - .4:.2f},{lat + .4:.2f},{lon + .4:.2f},{lat - .4:.2f}"}
+    except Exception:
+        return {}
+
+
+def _nominatim(q: str, around: bool = False) -> list[dict]:
+    extra = _around_home() if around else {}
     with _nominatim_lock:                  # their policy: one request a second
         wait = 1.05 - (time.time() - _nominatim_last[0])
         if wait > 0:
             time.sleep(wait)
         try:
             r = _session.get("https://nominatim.openstreetmap.org/search",
-                             params={"q": q, "format": "jsonv2", "limit": 5}, timeout=10)
+                             params={"q": q, "format": "jsonv2", "limit": 5, **extra},
+                             headers={"Accept-Language": "en"}, timeout=10)
             r.raise_for_status()
             return r.json()
         except Exception:
@@ -308,10 +328,12 @@ def resolve_place(name: str, home: bool) -> tuple[tuple | None, str]:
     """((lat, lon, label) or None, a note for the model). With home=True the
     trip is in the user's country: only places there count, and a small or
     unknown one that sounds like a usual place becomes that place."""
-    raw = (name or "").strip()
+    raw = _cleaned(name)
     parts = [p.strip() for p in raw.split(",") if p.strip()]
-    if not parts or raw.lower() in _HERE or _COORDS.match(raw) or len(parts) > 1:
-        return find_place(raw), ""         # "Kune, Maharashtra": the user was specific
+    if not parts or raw.lower() in _HERE or _COORDS.match(raw):
+        return find_place(raw), ""
+    if len(parts) > 1:                     # "Kune, Maharashtra": the user was specific
+        return _precise(raw, parts)
     first = parts[0]
     country = _home_country() if home else ""
     usual = usual_places()
@@ -339,12 +361,20 @@ def resolve_place(name: str, home: bool) -> tuple[tuple | None, str]:
                         f"meant, call again with '{first}, {where}'.")
             return hit, (f"Heard '{first}' and took it as {like}, the user's usual place that "
                          f"sounds like it (speech recognition mishears names).{also}")
+    here = near().closest(first) if home else None
+    if here:
+        return _near_hit(here), ("" if _norm(here[0]) == _norm(first) else
+                                 f"Heard '{first}' and took it as {here[0]}, the place near the user's home that sounds like it.")
     if best:
         return (best["latitude"], best["longitude"], _label(best)), ""
     if not country:
         return find_place(raw), ""
     # Towns and villages only: "Lisbon, India" is otherwise a lane in Shastri Nagar.
-    hits = [r for r in _nominatim(f"{first}, {country}")
+    answers = _nominatim(f"{first}, {country}")
+    # A sight or a building is a place to go too ("Statue of Unity", 1 Jan), by its full name.
+    sights = [r for r in answers if " " in first and _norm(r.get("name")) == _norm(first)
+              and r.get("addresstype") not in _WAYS]
+    hits = sights[:1] or [r for r in answers
             if r.get("addresstype") in _SETTLEMENT
             and difflib.SequenceMatcher(None, _norm(first), _norm(r.get("name"))).ratio() >= 0.8]
     hits.sort(key=lambda r: _norm(r.get("name")) != _norm(first))
@@ -357,7 +387,109 @@ def resolve_place(name: str, home: bool) -> tuple[tuple | None, str]:
                       f"{', '.join(where)}. Ask the user which place they meant (it may have been "
                       f"misheard); for one abroad, call again with its country, e.g. "
                       f"'{first}, {where[0]}'.")
+    if area := _area_in(first):
+        return _near_hit(area), _inexact(raw, area[0])
     return None, ""
+
+
+INEXACT = "Not on the map by itself:"
+_WAYS = {"road", "primary", "secondary", "tertiary", "residential", "railway", "highway", "service", "unclassified", "trunk"}
+
+
+def _inexact(asked: str, took: str) -> str:
+    return (f"{INEXACT} '{asked}', so the route uses {took}. Say that in a few words; the Google Maps link "
+            f"has the full name and finds the exact spot.")
+
+
+def maps_name(asked: str, hit: tuple, note: str) -> str:
+    """What Google Maps is asked for: it knows buildings OpenStreetMap doesn't."""
+    return _cleaned(asked) if note.startswith(INEXACT) else hit[2]
+
+
+def _cleaned(name: str) -> str:
+    """Without the model's question marks and JARVIS's own name ("Lonauda Jarvis")."""
+    out = " ".join(re.sub(r"[?!]", " ", str(name or "")).split()).strip(" ,.")
+    own = re.escape(str(_cfg.get("assistant.name", "Jarvis")))
+    return re.sub(rf"(?i)[\s,]+{own}$", "", out) or out
+
+
+def _near_hit(place: tuple) -> tuple:
+    city = str(_cfg.get("user.location", "") or "").split(",")
+    return float(place[2]), float(place[3]), ", ".join([place[0], *(p.strip() for p in city[1 if place[1] in ("town", "city") else 0:])])
+
+
+def _area_in(words: str) -> tuple | None:
+    """A place near home among these words: "Punawale Lakeview Horizon"."""
+    names = re.findall(r"[A-Za-z]{5,}", words)
+    return next((p for n in names if (p := near().exact(n))), None) or next((p for n in names if (p := near().closest(n, 0.8))), None)
+
+
+def _precise(raw: str, parts: list[str]) -> tuple[tuple | None, str]:
+    """A name with its area: as it stands; the same name without the street in
+    between, the one nearest that street; else the area it's in."""
+    if here := near().exact(parts[0]):
+        return _near_hit(here), ""
+    if hit := find_place(raw):
+        return hit, ""
+    first, last = parts[0], parts[-1]
+    if len(parts) > 2:
+        same = [h for h in _nominatim(f"{first}, {last}") if _norm(h.get("name")) == _norm(first)]
+        if same:
+            street = next(iter(_nominatim(f"{parts[-2]}, {last}")), None) if len(same) > 1 else None
+            if street:
+                there = float(street["lat"]), float(street["lon"])
+                same.sort(key=lambda h: haversine(there, (float(h["lat"]), float(h["lon"]))))
+            h = same[0]
+            return (float(h["lat"]), float(h["lon"]), ", ".join([first, *_area(h)[:3]])), \
+                f"No {first} on the map in {parts[-2]}: took the one in {', '.join(_area(h)[:3])}. Say so in a few words."
+    whole = {_norm(p) for p in usual_places()}
+    for part in parts[1:] + parts[:1]:
+        area = near().exact(part) or _area_in(part)
+        if area and _norm(area[0]) not in whole:
+            return _near_hit(area), _inexact(raw, area[0])
+    for i in range(1, len(parts) - (_norm(last) in whole)):       # all of Pune isn't an area
+        if hit := find_place(", ".join(parts[i:])):
+            return hit, _inexact(raw, hit[2].split(",")[0])
+    return None, ""
+
+
+def _area(hit: dict) -> list[str]:
+    """Where a find is, the way a person says it: "Koregaon Park", "Pune"."""
+    home = _norm(_home_country())
+    parts = [p.strip() for p in str(hit.get("display_name") or "").split(",")]
+    parts = [re.sub(r" District$", "", p) for p in parts]
+    return list(dict.fromkeys(p for p in parts[1:] if p and _norm(p) not in (home, _norm(hit.get("name")))
+                              and not re.search(r"\d{3,}|district|^ward\b|^\d+$", p, re.I)))
+
+
+def where_is(place: str, keep: bool = True) -> str:
+    """One request to OpenStreetMap, in about a second."""
+    asked = _cleaned(place)
+    if not asked:
+        return "NOT FOUND: no place was named. Ask which one."
+    country, took = _home_country(), ""
+    def look(name: str) -> list[dict]:
+        # Something small by that name abroad isn't it: "EPC Road" is a lane in South Sudan.
+        return [h for h in _nominatim(name, around=True) if not country or float(h.get("importance") or 0.5) > 0.3
+                or _norm(country) in _norm(h.get("display_name"))]
+    try:
+        hits = look(asked) or ("," in asked and look(asked.split(",")[0])) or []
+        if not hits and (near_by := near().closest(asked.split(",")[0]) or _area_in(asked)):
+            took = f"Heard '{asked}', which isn't on the map; the closest name around here is {near_by[0]}. "
+            hits = look(near_by[0])
+    except Exception as e:
+        return f"Couldn't look it up just now ({e}). Say so; never guess where it is."
+    if not hits:
+        return (f"NOT FOUND: '{asked}' isn't on the map. Say you can't find it, and ask whether the name was heard right. "
+                "Never guess where it is.")
+    found = {}
+    for h in hits:
+        found.setdefault(", ".join(_area(h)[:4]), h)
+    lines = [f"{h.get('name') or asked} ({str(h.get('addresstype') or 'place').replace('_', ' ')}): {area}" for area, h in list(found.items())[:3]]
+    if keep and not took:
+        near().used(asked)
+    return (took + "On the map: " + "; ".join(lines) + ". Say only this about it: what it's like, what's on there and how busy "
+            "it is aren't here. For opening hours or what's on, search the web.")
 
 
 def _valhalla(points, vehicle: str) -> dict:
@@ -407,7 +539,11 @@ def road_route(points, vehicle: str) -> dict:
 
 
 def _overpass(bbox: str, first: int = 0) -> list[dict]:
-    """One box of places, from the first Overpass server that answers
+    return ask_overpass(OVERPASS_QUERY.format(bbox=bbox), first)
+
+
+def ask_overpass(query: str, first: int = 0) -> list[dict]:
+    """A query's answer, from the first Overpass server that answers
     (starting at server number `first`, so two fetches at once go to
     different servers). A server that fails rests for a while."""
     servers = list(_cfg.get("maps.overpass_servers") or [
@@ -415,7 +551,6 @@ def _overpass(bbox: str, first: int = 0) -> list[dict]:
         "https://overpass-api.de/api/interpreter",
         "https://overpass.private.coffee/api/interpreter"])
     servers = servers[first % len(servers):] + servers[:first % len(servers)]
-    query = OVERPASS_QUERY.format(bbox=bbox)
     problems = []
     deadline = time.monotonic() + float(_cfg.get("maps.piece_timeout_seconds", 180))
     for attempt in range(3):
@@ -782,13 +917,16 @@ def plan_route(origin: str, destination: str, via: str = "", vehicle: str = "car
         names = [origin or "", *stops, destination or ""]
         country = _home_country()
         home = bool(country) and any(_at_home(n, country) for n in names)
-        found, notes = [], []
+        found, notes, spoken = [], [], []
         for n in names:
             hit, note = resolve_place(n, home)
+            if hit:
+                near().used(_cleaned(n) if note.startswith(INEXACT) or not note else "")
             if hit is None:
                 return note or (f"Couldn't find '{n or 'the start'}' on the map. Ask for a nearby "
                                 f"town or the full name.")
             found.append(hit)
+            spoken.append(maps_name(n, hit, note))
             if note:
                 notes.append(note)
         said = " ".join(notes) + (" Say which place you took it as. " if notes else "")
@@ -820,7 +958,7 @@ def plan_route(origin: str, destination: str, via: str = "", vehicle: str = "car
                     "provider": "Google" if places_from == "google" else "OpenStreetMap",
                     "complete": False}
             plan["days"][-1]["end"] = labels[-1]
-        plan["gmaps"] = _gmaps_dir(found[0][2], found[-1][2], [f[2] for f in found[1:-1]],
+        plan["gmaps"] = _gmaps_dir(spoken[0], spoken[-1], spoken[1:-1],
                                    VEHICLES[vehicle][2])
         path = visuals.save_page(name, page_html(plan), title, keep_source=False)
         errors = visuals.present(name, path, title, kind="route")
@@ -989,3 +1127,8 @@ def register(reg) -> None:
                  "daily_km": integer("Kilometres a day when splitting into days. Optional.")},
                 ["destination"]),
             plan_route)
+
+    reg.add("where_is",
+            "Where a place is: its area and city, from the map, in a second. Use for 'where is FC Road', "
+            "'where's that bakery', an address. Never say where something is without it.",
+            obj({"place": s("The name, with its city if they said one.")}, ["place"]), lambda place: where_is(place, keep=reg.is_owner()))

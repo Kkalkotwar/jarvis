@@ -58,20 +58,22 @@ def room(role=None, at=100.0, **kw):
     return r
 
 
-R = lambda r, who, seconds=2.0, text="How are you?", now=105.0, cut_in=False: r.role(who, seconds, text, now, cut_in)
+# What such a voice scores (data/speaker.log): "not sure" is 0.36 unless said otherwise.
+R = lambda r, who, seconds=2.0, text="How are you?", now=105.0, cut_in=False, score=0.36: r.role(who, seconds, text, now, cut_in, score=score)
 check("no voiceprint: everyone is the owner", Room(voiceprint=False).role("off", 0, "my calendar", 1.0) == "owner")
 check("you: the owner", R(room(), "you") == "owner")
 check("not you: a guest", R(room("owner"), "not_you") == "guest")
 check("not sure over a second: a guest", R(room("owner"), "unsure") == "guest")
 check("'and tomorrow?' right after the owner's answer: the owner", R(room("owner"), "unsure", 0.7, "And tomorrow?") == "owner")
-check("...20 seconds later: not", R(room("owner"), "unsure", 0.7, "And tomorrow?", now=120.0) == "guest")
+check("...half a minute later too: that's what his short sentences score", R(room("owner"), "unsure", 0.7, "And tomorrow?", now=130.0) == "owner")
+check("...but not at what a stranger's do", R(room("owner"), "unsure", 0.7, "And tomorrow?", score=0.12) == "guest")
 r = room("owner"); r.heard_other(101.0)
-check("...after somebody else was heard: not", R(r, "unsure", 0.7, "And tomorrow?") == "guest")
-check("...until ten minutes later", (r.answered("owner", 720.0), R(r, "unsure", 0.7, "And tomorrow?", now=725.0))[1] == "owner")
+check("a weaker one, after somebody else was heard: not", R(r, "unsure", 0.7, "And tomorrow?", score=0.26) == "guest")
+check("...until ten minutes later", (r.answered("owner", 720.0), R(r, "unsure", 0.7, "And tomorrow?", now=725.0, score=0.26))[1] == "owner")
 check("cutting in on the owner's answer, not sure (JARVIS's voice under it): the owner",
-      R(room("owner"), "unsure", 2.0, "No, the other one.", cut_in=True) == "owner")
+      R(room("owner"), "unsure", 2.0, "No, the other one.", cut_in=True, score=0.25) == "owner")
 check("...asking for something private: asked to say it again",
-      R(room("owner"), "unsure", 2.0, "What's on my calendar?", cut_in=True) == "unsure")
+      R(room("owner"), "unsure", 2.0, "What's on my calendar?", cut_in=True, score=0.25) == "unsure")
 check("cutting in on a guest's answer: the guest", R(room("guest"), "unsure", 2.0, "What about it?", cut_in=True) == "guest")
 r = room("owner", at=0.0)
 check("not sure, and it needs the owner: asked to say it again, once",
@@ -238,7 +240,7 @@ from core.attention import Attention
 
 def verdict(who, seconds=2.0, vec=None, after=0.0):
     f = Future()
-    v = types.SimpleNamespace(who=who, score=0.5, seconds=seconds, vec=vec, label=who, describe=lambda: who)
+    v = types.SimpleNamespace(who=who, score={"you": 0.7, "not_you": 0.1}.get(who, 0.36), seconds=seconds, vec=vec, label=who, describe=lambda: who)
     if after:
         threading.Timer(after, lambda: f.set_result(v)).start()
     else:
@@ -511,8 +513,7 @@ v8 = vid8.judge(unit(0.05, 0.9, 0.43, 0), 3.0)
 check("trusted: counts as you, and says who", v8.who == "you" and v8.person == pid8 and v8.score > 0.8, v8)
 check("the owner stays the owner", vid8.judge(unit(1, 0.1, 0, 0), 3.0).person is None)
 check("a stranger stays a guest", vid8.judge(unit(0.1, 0.1, 0, 1), 3.0).who == "not_you")
-check("between the two of them: nobody in particular", vid8.judge(unit(0.5, 0.5, 0.7, 0), 3.0).who != "you"
-      or vid8.judge(unit(0.5, 0.5, 0.7, 0), 3.0).person is None)
+check("between the two of them: nothing is learned from it", not vid8.consider(vid8.judge(unit(0.5, 0.5, 0.7, 0), 3.0)))
 heard_vec[0] = unit(0, 1, 0, 0)
 check("their yes approves", vid8.approves(speech[0]).who == "you" and vid8.approves(speech[0]).person == pid8)
 before8 = len(vid8.learned)

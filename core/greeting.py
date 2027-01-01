@@ -66,11 +66,13 @@ def day_key(now: datetime) -> str:
 
 def _is_birthday(cfg, now: datetime) -> bool:
     raw = str(cfg.get("user.birthday", "") or "").strip()
-    m = re.search(r"(\d{1,2})-(\d{1,2})$", raw)        # "MM-DD" or "YYYY-MM-DD"
-    if not m:
+    # "MM-DD", the year before or after it or not at all; "21-02" can only be the day first.
+    numbers = [int(n) for n in re.findall(r"\d+", raw) if len(n) <= 2]
+    if len(numbers) != 2:
         return False
+    month, date = numbers if numbers[0] <= 12 else numbers[::-1]
     day = now - timedelta(hours=DAY_STARTS_AT)
-    return (int(m.group(1)), int(m.group(2))) == (day.month, day.day)
+    return (month, date) == (day.month, day.day)
 
 
 def _recent(memory) -> list[str]:

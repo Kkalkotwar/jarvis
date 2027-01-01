@@ -64,7 +64,7 @@ from pathlib import Path
 
 import numpy as np
 
-from core import address
+from core import address, likely
 
 SAMPLE_RATE = 16000
 
@@ -266,7 +266,9 @@ class Verdict:
     ms: float = 0.0             # time to judge it
     vec: np.ndarray | None = field(default=None, repr=False)
     person: int | None = None   # YOU, but the card of somebody trusted, not the owner
+    odds: dict | None = field(default=None, repr=False)     # card (None: the owner) -> core/likely.py: ratio
     woman: float | None = None  # how much it sounds like a woman's voice (address.sounds_like)
+    loud: float = 0.0           # of the speech, in dBFS: how far away they were (the log)
 
     @property
     def label(self) -> str:
@@ -470,43 +472,52 @@ class VoiceID:
             return self._print
 
     # -- judging --------------------------------------------------------
-    def judge(self, vec: np.ndarray, seconds: float) -> Verdict:
-        """you at or above `accept`, not you below `reject`, not sure in
-        between. Under `min_seconds` of speech, only a score above
-        `short_accept` counts as you, and nothing counts as not you: a
-        lone "Yes." is too short to recognise anyone by.
-
-        Somebody the owner trusts (`trusted`) counts as you by the same bars
-        against their own voice, when it's clearly nearer than the owner's;
-        `person` then says who."""
-        def who(score: float) -> str:
-            if seconds < self.min_seconds:
-                return YOU if score >= self.short_accept else UNSURE
-            return YOU if score >= self.accept else NOT_YOU if score < self.reject else UNSURE
-
-        score = float(np.dot(vec, self.voiceprint()))
-        best, pid = self._nearest_trusted(vec)
-        if pid is not None and best >= score + self.VISITOR_CLEAR:
-            theirs = who(best)
-            if theirs == YOU:
-                return Verdict(YOU, best, seconds, vec=vec, person=pid)
-            if theirs == UNSURE and who(score) == NOT_YOU:      # ask again rather than refuse
-                return Verdict(UNSURE, best, seconds, vec=vec)
-        return Verdict(who(score), score, seconds, vec=vec)
+    def judge(self, vec: np.ndarray, seconds: float, cut_in: bool = False) -> Verdict:
+        """Whose voice, by itself: you when it's far likelier the owner's (or
+        somebody's with the owner's access: `person`) than a stranger's, not
+        you when it's the other way round, else not sure (core/likely.py).
+        Under `min_seconds` of speech nothing counts as not you: a lone "Yes."
+        is too short to refuse anyone by. What was said before it is added by
+        guests.Room, from `odds`."""
+        owner = float(np.dot(vec, self.voiceprint()))
+        seen = {None: owner, **self._scores(vec)}
+        odds = {pid: likely.ratio(s, seconds, self.quality(pid), cut_in) for pid, s in seen.items()}
+        ids, strangers = self._trusted_ids(), likely.STRANGER
+        for pid in [p for p in odds if p is not None and p not in ids]:     # known, but no more than a guest
+            strangers += likely.STRANGER * odds.pop(pid)
+        known = {pid: r * (1.0 if pid is None else likely.STRANGER) for pid, r in odds.items()}
+        pid = max(known, key=known.get)
+        sure = sum(known.values()) / (sum(known.values()) + strangers)
+        who = YOU if sure >= likely.SURE else NOT_YOU if sure <= likely.NEVER and seconds >= self.min_seconds else UNSURE
+        # Whose score is told: theirs, if it's theirs.
+        odds = {p: r * likely.STRANGER / strangers for p, r in odds.items()}
+        return Verdict(who, seen[pid], seconds, vec=vec, person=pid if who == YOU else None, odds=odds)
 
     trusted = staticmethod(lambda: ())      # the cards with the owner's access (jarvis.py)
 
-    def _nearest_trusted(self, vec: np.ndarray) -> tuple:
+    def _trusted_ids(self) -> set:
         try:
-            ids = set(self.trusted())
+            return set(self.trusted())
         except Exception as e:              # nobody then, never a wrong somebody
             print(f"[voice id] couldn't read who is trusted ({e}).")
-            ids = set()
-        scores = [(float(np.dot(vec, v)), pid) for pid, (path, v) in self._known().items()
-                  if pid in ids and path.exists()] if ids else []
+            return set()
+
+    def _scores(self, vec: np.ndarray) -> dict:
+        """card: its score, for everybody whose voice is kept."""
+        return {pid: float(np.dot(vec, known[1])) for pid, known in self._known().items() if known[0].exists()}
+
+    def quality(self, pid: int | None = None) -> float:
+        """How good the kept voice is (core/likely.py): the owner's, or a card's."""
+        if pid is None:
+            return likely.quality(len(self.enrolled), len(self.learned), owner=True)
+        return likely.quality(*self._known()[pid][2:])
+
+    def _nearest_trusted(self, vec: np.ndarray) -> tuple:
+        ids = self._trusted_ids()
+        scores = [(s, pid) for pid, s in self._scores(vec).items() if pid in ids] if ids else []
         return max(scores) if scores else (0.0, None)
 
-    def check(self, *audios: np.ndarray) -> Verdict:
+    def check(self, *audios: np.ndarray, cut_in: bool = False) -> Verdict:
         """Judge one recording, or several of the same person together (a
         request and its "yes": the longer, the surer)."""
         if not self.ready:
@@ -522,13 +533,14 @@ class VoiceID:
         except Exception as e:
             print(f"[voice id] couldn't check the voice ({e}).")
             return Verdict(UNSURE, seconds=seconds)
-        v = self.judge(vec, seconds)
+        v = self.judge(vec, seconds, cut_in)
         if (v.who != YOU or v.person is not None) and seconds >= 0.8:     # Sir or Ma'am? (core/address.py)
             try:
                 v.woman = address.sounds_like(vec, address.pitch(speech), self.model)
             except Exception as e:
                 print(f"[voice id] couldn't tell how to address them ({e}).")
         v.ms = (time.perf_counter() - started) * 1000
+        v.loud = 10 * float(np.log10(np.mean(np.square(speech, dtype=np.float64)) + 1e-12))
         return v
 
     # -- visitors, who agreed to it (Phase 11) --------------------------
@@ -552,8 +564,7 @@ class VoiceID:
     def visitor(self, vec: np.ndarray) -> int | None:
         """Whose card this voice belongs to; None unless it's clear. It only
         gives a guest a name, never anything more."""
-        scores = sorted(((float(np.dot(vec, v)), pid) for pid, (path, v) in self._known().items()
-                         if path.exists()), reverse=True)
+        scores = sorted(((s, pid) for pid, s in self._scores(vec).items()), reverse=True)
         if not scores or scores[0][0] < self.VISITOR:
             return None
         next_best = max([s for s, _ in scores[1:]] + [float(np.dot(vec, self.voiceprint()))])
@@ -564,15 +575,18 @@ class VoiceID:
         return pid in self._known() and self._known()[pid][0].exists()
 
     def _known(self) -> dict:
-        """card id: (its file, its voiceprint)."""
+        """card id: (its file, its voiceprint, sentences kept, turns learned)."""
         if self._visitors is None:
             known = {}
             for path in (self.cfg.data_dir / "voices").glob("*.npz"):
                 try:
                     with np.load(path, allow_pickle=False) as z:
                         if str(z["model"]) == self.model:
-                            known[int(path.stem)] = (path, _blend(
-                                z["voice"], z["learned"] if "learned" in z else (), self.FULL_LEARNED))
+                            learned = z["learned"] if "learned" in z else ()
+                            # Four sentences said in one sitting: what's learned since
+                            # counts as much as they do from as many turns on.
+                            known[int(path.stem)] = (path, _blend(z["voice"], learned, len(z["voice"])),
+                                                     len(z["voice"]), len(learned))
                 except Exception as e:
                     print(f"[voice id] couldn't read a visitor's voice ({e}).")
             self._visitors = known
@@ -619,7 +633,8 @@ class VoiceID:
             return v
         if self.yes_used and self.yes is not None and v.vec is not None:
             v.score = max(v.score, float(np.dot(v.vec, _mean(self.yes))))
-        if v.seconds >= self.approve_seconds and v.score >= self.approve:
+        mine = v.person is None and v.score >= self.approve
+        if v.seconds >= self.approve_seconds and (mine or self._theirs(v)):
             who = YOU
         elif v.seconds >= self.min_seconds and v.score < self.reject:
             who = NOT_YOU
@@ -631,22 +646,31 @@ class VoiceID:
         """A request that is itself proof enough of the owner's voice (for
         "yes for everything", which skips the question): judged you, at
         `approve` or more, over `approve_seconds` of speech."""
-        return (verdict is not None and verdict.who == YOU and verdict.score >= self.approve
-                and verdict.seconds >= self.approve_seconds)
+        return (verdict is not None and verdict.who == YOU and verdict.seconds >= self.approve_seconds
+                and (verdict.score >= self.approve if verdict.person is None else self._theirs(verdict)))
 
-    def submit(self, audio: np.ndarray) -> Future:
+    def _bar(self, pid: int | None, bar: float) -> float:
+        """One of the owner's bars, for a voice known less well than theirs."""
+        return bar if pid is None else bar * max(0.8, self.quality(pid))
+
+    def _theirs(self, v: Verdict) -> bool:
+        """Clear enough to approve a risky step: somebody trusted's."""
+        return v.who == YOU and v.person is not None and v.score >= self._bar(v.person, self.approve)
+
+    def submit(self, audio: np.ndarray, cut_in: bool = False) -> Future:
         """check(audio) on the worker, so the caller never waits for it."""
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-id")
-        return self._pool.submit(self.check, audio)
+        return self._pool.submit(self.check, audio, cut_in=cut_in)
 
     # -- learning -------------------------------------------------------
     def consider(self, verdict: Verdict) -> bool:
         """Learn from a turn JARVIS is confident was the owner's: a long
         request (`learn_seconds`) scored at `learn_score` or more. Only
         requests listened to normally get here (no JARVIS echo in them)."""
-        if (not self.learning or verdict.who != YOU or verdict.vec is None
-                or verdict.score < self.learn_score or verdict.seconds < self.learn_seconds):
+        if (not self.learning or verdict.who != YOU or verdict.vec is None or verdict.seconds < self.learn_seconds
+                or verdict.score < self._bar(verdict.person, self.learn_score)
+                or not self._clearly(verdict)):
             return False
         if verdict.person is not None:
             threading.Thread(target=self._learn_trusted, args=(verdict,), daemon=True, name="voice-id-save").start()
@@ -660,6 +684,11 @@ class VoiceID:
             self._save_queued = True
         threading.Thread(target=self._save_quietly, daemon=True, name="voice-id-save").start()
         return True
+
+    def _clearly(self, v: Verdict) -> bool:
+        """Theirs and nobody else's JARVIS knows: what's learned stays learned."""
+        seen = {None: float(np.dot(v.vec, self.voiceprint())), **self._scores(v.vec)}
+        return all(v.score >= s + self.VISITOR_CLEAR for pid, s in seen.items() if pid != v.person)
 
     def _save_quietly(self) -> None:
         time.sleep(0.3)
@@ -743,9 +772,10 @@ class VoiceID:
             return
         try:
             with open(self.log_file, "a", encoding="utf-8") as f:
-                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{context}\t{verdict.who}\t"
+                who = verdict.who + (f" (person {verdict.person})" if verdict.person is not None else "")
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{context}\t{who}\t"
                         f"{verdict.score:.3f}\t{verdict.seconds:.1f} s\t{verdict.ms:.0f} ms\t"
-                        f"{text[:80]!r}\n")
+                        f"{text[:80]!r}" + (f"\t{verdict.loud:.0f} dB" if verdict.loud else "") + "\n")
         except Exception:
             pass
 

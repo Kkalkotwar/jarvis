@@ -177,12 +177,14 @@ if part(3):
                 "brain": {"state": brain_state, "light": light or {}, "into": into, "mood": mood, "memories": memories, "battery": False}}
 
     async def brain_page(port, page=None, w=1280, h=800, scale=1.0, first=None, before=""):
-        b = Browser(page or W.page().replace('data-effects="auto"', 'data-effects="full"'), port)
+        page = page or W.page().replace('data-effects="auto"', 'data-effects="full"')
+        if before:                  # in the page, ahead of its own scripts: run after them, the 3D had sometimes begun
+            assert "<head>" in page
+            page = page.replace("<head>", f"<head><script>{before}</script>", 1)
+        b = Browser(page, port)
         await b.__aenter__()
         await b.size(w, h, scale)
         await b.open()
-        if before:
-            await b.js(before)
         await b.js(f"hud.arrange({{far:false,zoom:1}}); hud.work(false); hud.update({ascii_js(first or view())}, null)")
         return b
 
@@ -497,7 +499,7 @@ if part(4):
     web.requests.get = lambda _u, params=None, **_k: asked_for.update(params) or types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: meteo)
     out = run("get_weather", location="Pune")
     check("the weather, from this hour on, past midnight", seen and seen[0]["now"] == 24 and [h["at"] for h in seen[0]["hours"]][:7] == ["18:00", "19:00", "20:00", "21:00", "22:00", "23:00", "00:00"] and len(seen[0]["hours"]) == 12, seen)
-    check("...and the words are what they were", out.startswith("Pune, Maharashtra, India: partly cloudy, 24°C (feels like 25°C), humidity 40%, wind 8 km/h. Today 17–30°C, sunrise 07:03 AM"), out)
+    check("...and the words are what they were", out.startswith("Pune, Maharashtra, India: partly cloudy, now 24°C (feels like 25°C), humidity 40%, wind 8 km/h. Today's high 30°C, low 17°C, sunrise 07:03 AM"), out)
     web._geocode, web.requests.get = was
 
     was = G._events, G._messages, G._tasks

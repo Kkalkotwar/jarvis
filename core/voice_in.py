@@ -279,6 +279,19 @@ def is_stop_word(text: str) -> bool:
     return bool(_STOP_WORD.match((text or "").strip()))
 
 
+def own_stop_word(text: str, saying: str) -> bool:
+    """Whether the stop word is in what JARVIS is saying at that moment: "with
+    stops ready" came back as "Stop, right?" and it cut itself off (1 Jan).
+    The start of a longer word counts ("waiting"), "no" in "know" doesn't."""
+    m = _STOP_WORD.match((text or "").strip())
+    if not m:
+        return False
+    word = re.sub(r"[^a-z' ]", "", m[0].lower()).split()[-1]
+    word = {"stob": "stop", "stoop": "stop", "weight": "wait"}.get(word, word)
+    stem = re.sub(r"(?:ping|ped|ing|ed|s)$", "", word) if len(word) > 4 else word
+    return any(w == word or (len(stem) >= 4 and w.startswith(stem)) for w in _plain_words(saying))
+
+
 # Said aside, not to stop anything: before JARVIS has said a word, "Thank
 # you." is no interruption (and it's also what Whisper makes of a cough).
 _ASIDE = re.compile(r"^(?:(?:okay|ok|oh|yes|yeah|right|jarvis)\b[\s,.!]*)*"
@@ -553,7 +566,12 @@ class Mic:
     Every block is tagged `echo` while JARVIS is speaking and for
     ECHO_SECONDS after, so its own voice is never taken for the user's."""
 
-    def __init__(self, speaker=None, block: int = BLOCK, stream_factory=None):
+    def __init__(self, speaker=None, block: int = BLOCK, stream_factory=None, unfiltered=False):
+        # Without Windows' own noise filter, which takes a voice across the room
+        # for background (core/distance.py)? True, False, or asked with the
+        # microphone's name each time it's opened.
+        self._want_unfiltered, self.unfiltered = unfiltered, unfiltered is True
+        self._no_rumble = None
         self.speaker = speaker
         self.block = block
         self._history: deque = deque(maxlen=int(HISTORY_SECONDS * SAMPLE_RATE / block) + 1)
@@ -579,11 +597,54 @@ class Mic:
             else:
                 import sounddevice as sd
 
-                self._stream = sd.InputStream(samplerate=SAMPLE_RATE, blocksize=self.block,
-                                              channels=1, dtype="float32",
-                                              callback=self._callback)
-                self._stream.start()
+                self._stream = self._open(sd)
             self.last_block_at = time.perf_counter()   # grace for the first block
+
+    def _open(self, sd):
+        how = dict(samplerate=SAMPLE_RATE, blocksize=self.block, channels=1, dtype="float32",
+                   callback=self._callback)
+        self._no_rumble, self.unfiltered = None, False
+        extra = self._unfiltered_settings(sd) if self._want_unfiltered else None
+        if extra is not None:
+            try:
+                self.unfiltered = True
+                stream = sd.InputStream(**how, **extra)
+                stream.start()
+                return stream
+            except Exception as e:
+                self.unfiltered = False
+                print(f"[ears] the microphone doesn't open without Windows' filter ({e}); using it as usual.")
+        stream = sd.InputStream(**how)
+        stream.start()
+        return stream
+
+    def _unfiltered_settings(self, sd) -> dict | None:
+        """How to open Windows' default microphone without its filter; None to open it as usual."""
+        try:
+            from scipy.signal import butter     # here, not in the callback: the first import takes 1.5 s
+
+            index, name = default_mic(sd)
+            if callable(self._want_unfiltered) and not self._want_unfiltered(name):
+                return None
+            sos = butter(4, 150, "high", fs=SAMPLE_RATE, output="sos")
+            self._no_rumble = [sos, np.zeros((sos.shape[0], 2))]
+            settings = sd.WasapiSettings(auto_convert=True)
+            settings._streaminfo.streamOption = 1       # AUDCLNT_STREAMOPTIONS_RAW; sounddevice has no name for it
+            return {"device": index, "extra_settings": settings}
+        except Exception as e:                          # not Windows, or another sounddevice
+            if self._want_unfiltered is True:
+                print(f"[ears] no way to open the microphone without Windows' filter here ({e}).")
+            return None
+
+    def _without_rumble(self, block: np.ndarray) -> np.ndarray:
+        """Without the filter most of the room is under 150 Hz: out, across blocks without a seam."""
+        from scipy.signal import butter, sosfilt
+
+        if self._no_rumble is None:
+            sos = butter(4, 150, "high", fs=SAMPLE_RATE, output="sos")
+            self._no_rumble = [sos, np.zeros((sos.shape[0], 2))]
+        out, self._no_rumble[1] = sosfilt(self._no_rumble[0], block, zi=self._no_rumble[1])
+        return out.astype("float32")
 
     def restart(self) -> None:
         """Windows' default microphone changed (a headset, core/devices.py):
@@ -603,6 +664,8 @@ class Mic:
         now = time.perf_counter()
         block = np.array(indata[:, 0] if np.ndim(indata) > 1 else indata,
                          dtype="float32", copy=True)
+        if self.unfiltered:
+            block = self._without_rumble(block)
         if self.speaker is not None and self.speaker.is_speaking.is_set():
             self._spoke_at = now
         item = (now, block, now - self._spoke_at < ECHO_SECONDS)
@@ -691,6 +754,12 @@ class Mic:
     def close(self) -> None:
         with self._start_lock:
             self._close_stream()
+
+
+def default_mic(sd) -> tuple[int, str]:
+    """Windows' default microphone by its full name (the usual way in cuts it at 31 letters)."""
+    api = next(a for a in sd.query_hostapis() if a["name"] == "Windows WASAPI")
+    return api["default_input_device"], sd.query_devices(api["default_input_device"])["name"]
 
 
 class _Guess:
@@ -849,7 +918,8 @@ class Ears:
                  city, *(cfg.get("user.places", []) or [])]
         self.hotwords = ", ".join(dict.fromkeys(str(v).strip() for v in vocab if v and str(v).strip()))
 
-        self.mic = mic or Mic(speaker)
+        from core.distance import without_filter
+        self.mic = mic or Mic(speaker, unfiltered=lambda name: without_filter(cfg, name))
         # Called when the user starts speaking, and when they pause (probably
         # finished). jarvis.py warms the online voice and Gemini there: the
         # start gives them seconds of lead, the pause covers a long sentence.
@@ -878,6 +948,7 @@ class Ears:
         # didn't confirm) must say to stop JARVIS; jarvis.py widens it to
         # yes/no while it asks a question.
         self.word_accept = is_stop_word
+        self.saying = lambda: ""        # the sentences JARVIS is saying now (jarvis.py)
         self.word_log: deque = deque(maxlen=20)   # (time, text, sure, accepted) per word check
         # Know who's talking (Phase 8, core/speaker.py): jarvis.py sets
         # voice_id once the owner has enrolled. listen() keeps the audio it
@@ -962,13 +1033,19 @@ class Ears:
         except Exception as e:
             print(f"[ears] Parakeet unavailable ({e}): Whisper instead.")
 
+    nearby = None                   # core/nearby.py: the places around home, set by jarvis.py
+
+    def _local_names(self) -> list[str]:
+        """Only for Parakeet: Whisper's list of names has to be short."""
+        return self.nearby.names() if self.nearby is not None else []
+
     def _parakeet_hears(self, audio: np.ndarray) -> tuple[str, float | None] | None:
         """(words, score) or None when it isn't there, or has just failed."""
         if self.parakeet is None:
             return None
         try:
             with self._transcribing():
-                text, score = self.parakeet.hear(audio, self.hotwords)
+                text, score = self.parakeet.hear(audio, ", ".join([self.hotwords, *self._local_names()]))
             return collapse_repeats(text), score
         except Exception as e:
             print(f"[ears] Parakeet stopped working ({e}): Whisper from now on.")
@@ -1027,7 +1104,7 @@ class Ears:
             accepted = False
             if text and sure:
                 try:
-                    accepted = bool(self.word_accept(text))
+                    accepted = bool(self.word_accept(text)) and not self._own_word(text, audio)
                 except Exception:
                     accepted = False
             log = getattr(self, "word_log", None)
@@ -1039,6 +1116,15 @@ class Ears:
                 guard.word_checked(text, accepted)
 
         threading.Thread(target=run, daemon=True, name="word-check").start()
+
+    def _own_word(self, text: str, audio: np.ndarray) -> bool:
+        """A stop word JARVIS is saying itself just now: the user's only if it sounds like them."""
+        if not own_stop_word(text, self.saying()):
+            return False
+        if self.voice_id is None:
+            return True
+        odds = self.voice_id.check(audio, cut_in=True).odds
+        return max(odds.values(), default=0.0) < 1.0
 
     @contextmanager
     def _transcribing(self):
@@ -1297,6 +1383,10 @@ class Ears:
         isn't sure (spoken Hindi, which Whisper puts into English). Two that
         heard much the same: the better listener's words. Two that didn't:
         Whisper's if it is sure, else neither was, and JARVIS asks again."""
+        text = self._best_hearing(audio)
+        return self.nearby.settle(text) if text and self.nearby is not None else text
+
+    def _best_hearing(self, audio: np.ndarray) -> str:
         first = self._parakeet_hears(audio)
         if first is None:
             return self._whisper_hears(audio)[0]
@@ -1619,7 +1709,8 @@ class Ears:
         early, self.last_early = self.last_early, None
         if audio is None or self.voice_id is None:
             return None
-        return {"verdict": self.voice_id.submit(audio) if judge else None,
+        more = {"cut_in": True} if self.last_cut_in else {}
+        return {"verdict": self.voice_id.submit(audio, **more) if judge else None,
                 "audio": audio, "cut_in": self.last_cut_in,
                 "early": early.verdict() if early is not None else None}
 
@@ -1629,7 +1720,7 @@ class Ears:
         audio, self.last_word_audio = self.last_word_audio, None
         if audio is None or self.voice_id is None:
             return None
-        return {"verdict": self.voice_id.submit(audio) if judge else None,
+        return {"verdict": self.voice_id.submit(audio, cut_in=True) if judge else None,
                 "audio": audio, "cut_in": True}
 
     @staticmethod

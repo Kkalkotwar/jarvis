@@ -242,7 +242,7 @@ class Speaker:
             try:
                 from core.live_voice import LiveVoice, TwoLines
 
-                keep, after = float(cfg.get("voice.keep_connection_seconds", 300)), float(cfg.get("voice.second_line_after_seconds", 0.6))
+                keep, after = float(cfg.get("voice.keep_connection_seconds", 300)), float(cfg.get("voice.second_line_after_seconds", 0.35))
                 self.live = TwoLines(LiveVoice(keep), LiveVoice(keep), after) if after > 0 else LiveVoice(keep)
             except Exception:
                 self.live = None      # older/newer edge-tts: one connection per sentence

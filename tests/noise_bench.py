@@ -3,6 +3,7 @@ the speech detector, when a request ends, the name, Whisper. Not a pass/fail tes
 
     python tests/noise_bench.py requests car traffic     # some of: requests, name, talk
     python tests/noise_bench.py name crowd --model small # then the noises (default: all)
+    python tests/noise_bench.py requests name far        # from 0.5, 1, 2 and 3 metres, in a room
 
 The clips are Microsoft's voices (Indian, British, American, Hindi and Marathi ones
 speaking English), made once into data/bench/; the noises are made here. Sound is
@@ -26,7 +27,7 @@ os.chdir(ROOT)
 sys.stdout.reconfigure(encoding="utf-8")
 
 import numpy as np
-from scipy.signal import butter, sosfilt
+from scipy.signal import butter, fftconvolve, sosfilt
 
 SR, BLOCK = 16000, 1024
 VOICES = ["en-IN-NeerjaNeural", "en-IN-PrabhatNeural", "hi-IN-SwaraNeural", "hi-IN-MadhurNeural",
@@ -40,6 +41,7 @@ TALK = {"t1": "Hey Travis, how was the service at that new place?", "t2": "I was
         "t5": "Did you see the match yesterday? It was over in twenty minutes."}
 NOISES = ("car", "traffic", "wind", "music", "crowd", "talker")
 LEVELS = (15, 10, 5, 0)             # how much louder the voice is than the noise, in dB
+METRES = (0.5, 1, 2, 3)             # "far": how far the speaker is from the microphone
 rng = np.random.default_rng(7)
 
 
@@ -112,6 +114,28 @@ def noise(kind: str, n: int, talk: list) -> np.ndarray:
     return z / (np.std(z) + 1e-9)
 
 
+def far(voice, metres: float, echo: float = 0.6) -> np.ndarray:
+    """The voice from that far away, in a 4 x 3.5 x 2.8 m room that rings for `echo`
+    seconds (tiles, bare walls). The direct sound halves with every doubling of the
+    distance; what the walls send back is as loud everywhere. At half a metre it's
+    as loud as the user reading at the laptop was (3 Dec: -30.5 dBFS, the room -53)."""
+    n = int(echo * SR)
+    tail = np.random.default_rng(3).normal(0, 1, n) * 10 ** (-3 * np.arange(n) / n)
+    tail[: int(0.004 * SR)] = 0
+    same_loudness = 0.057 * np.sqrt(4 * 3.5 * 2.8 / echo)        # where direct and echo are equal
+    tail *= 1 / same_loudness / np.sqrt(np.sum(tail ** 2))
+    tail[0] = 1 / metres
+    out = fftconvolve(np.concatenate([voice, np.zeros(n // 2)]), tail)[: len(voice) + n // 2]
+    return out * 0.03 * 0.5 / level(voice)
+
+
+def hum(n: int) -> np.ndarray:
+    """The room itself: a fan and the laptop, more low than high."""
+    white = rng.normal(0, 1, n)
+    z = sosfilt(butter(1, 400, "low", fs=SR, output="sos"), white) * 3 + 0.35 * white
+    return z / np.std(z) * 0.0022
+
+
 class Scene:
     """Real Ears on a microphone that plays `audio`."""
 
@@ -180,7 +204,11 @@ ROOM = 45 * BLOCK                   # ~3 s of the room before anyone speaks
 
 
 def scene(voice, kind, snr, talk, after=6.0):
-    """The voice at a laptop microphone's usual level with the noise `snr` dB under it."""
+    """The voice at a laptop microphone's usual level with the noise `snr` dB under it ("far": from `snr` metres)."""
+    if kind == "far":
+        voice = far(voice, snr)
+        x = np.concatenate([np.zeros(ROOM + 4 * BLOCK), voice, np.zeros(int(after * SR))])
+        return np.clip(x + hum(len(x)), -1, 1), (ROOM + 4 * BLOCK + len(voice) - int(0.3 * SR)) / BLOCK
     voice = voice * (0.05 / level(voice))
     x = np.concatenate([np.zeros(ROOM + 4 * BLOCK), voice, np.zeros(int(after * SR))])
     z = noise(kind, len(x), talk) * 0.05 * 10 ** (-snr / 20) if kind != "quiet" else 0
@@ -252,7 +280,8 @@ def main():
     from core.config import Config
     from core.voice_in import Ears
     cfg = Config()
-    kinds = [w for w in a.what if w in NOISES] or list(NOISES)
+    kinds = [w for w in a.what if w in NOISES or w == "far"] or list(NOISES)
+    rows_of = lambda: [("quiet", 0)] * (kinds != ["far"]) + [(k, l) for k in kinds for l in (METRES if k == "far" else a.levels)]
     talk_clips = clips(TALK)
     talk = list(talk_clips.values())
     s = Scene(cfg, a.model, clean=gtcrn(a.filter) if a.filter else None, threads=a.threads)
@@ -260,7 +289,7 @@ def main():
     began = time.time()
     if "requests" in a.what:
         made = list(clips(REQUESTS).items())
-        for kind, snr in [("quiet", 0)] + [(k, l) for k in kinds for l in a.levels]:
+        for kind, snr in rows_of():
             rows = []
             for i in rng.permutation(len(made))[:a.each]:
                 (v, key), voice = made[i]
@@ -272,12 +301,12 @@ def main():
                 if a.v:
                     print("     ", rows[-1], got, flush=True)
             bad = [r for r in rows if r[0] > 0.25]
-            print(f"  requests {kind:8}{snr:3} dB  words wrong {np.mean([r[0] for r in rows]) * 100:3.0f}%   ended after "
+            print(f"  requests {kind:8}{snr:3} {"m " if kind == "far" else "dB"}  words wrong {np.mean([r[0] for r in rows]) * 100:3.0f}%   ended after "
                   f"{np.median([r[1] for r in rows]):4.1f} s (worst {max(r[1] for r in rows):4.1f})   badly heard "
                   f"{len(bad)}/{len(rows)}, of which taken as right {sum(r[2] and r[3] for r in bad)}", flush=True)
     if "name" in a.what:
         made = list(clips(NAMES).items())
-        for kind, snr in [("quiet", 0)] + [(k, l) for k in kinds for l in a.levels]:
+        for kind, snr in rows_of():
             hit, n = 0, 0
             for i in rng.permutation(len(made))[:a.each]:
                 (v, key), voice = made[i]
@@ -293,7 +322,7 @@ def main():
                 n, hit = n + 1, hit + box["called"]
                 if a.v:
                     print("     ", key, v, box, repr(got), flush=True)
-            print(f"  name     {kind:8}{snr:3} dB  heard {hit}/{n}", flush=True)
+            print(f"  name     {kind:8}{snr:3} {"m " if kind == "far" else "dB"}  heard {hit}/{n}", flush=True)
     if "talk" in a.what:                # ordinary talk that must not wake it
         gap = np.zeros(int(1.2 * SR))
         woke, seconds = [], 0.0

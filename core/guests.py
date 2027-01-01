@@ -14,9 +14,11 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 
+from core import likely
+
 # All a guest gets. A new tool is closed until it's added here.
 GUEST_TOOLS = frozenset({
-    "get_weather", "current_time", "web_search", "get_news", "read_webpage", "define_word",
+    "get_weather", "current_time", "web_search", "get_news", "read_webpage", "define_word", "where_is",
     "search_papers", "calculate", "solve_carefully", "set_reply_language", "guest_open",
 })
 GUEST_ONLY = frozenset({"guest_open"})      # the owner has open_url: their own browser
@@ -47,6 +49,28 @@ def needs_owner(text: str) -> bool:
 _NOTHING_ASKED = re.compile(
     r"\W*(?:(?:jarvis|hey|hi|hello|ok|okay|yes|yeah|no|right|sure|fine|great|good|nice|cool|perfect|wow|"
     r"thanks|thank you|what|sorry|pardon|stop|wait|hold on|got it|all ?right|hmm?|oh)\b\W*)+", re.I)
+
+
+_WILL_SPEAK = (r"\b{name}\b(?! (?:said|told|asked))[^.?!]{{0,40}}?\b(?:will|'ll|(?:is |'s )?(?:going|about) to|is gonna|wants? to|would like to)\s+(?:now )?(?:be )?"
+               r"(?:speak|talk|ask|test|say|chat)|\b(?:talk|speak|hello|hi) (?:to|with) {name}\b|"
+               r"\b(?:here is|here's|this is|now it's) {name}\b")
+_I_AM = r"(?<!not )\b(?:i am|i'm|this is|it is|it's|my name is|me is)\s+{name}\b(?!'s)"
+
+
+def introduced(text: str, people: list, owner: bool) -> tuple | None:
+    """(card id, whether they only said so themselves) when these words say who
+    speaks next: "after some time Priya will be speaking" from the owner, "I'm
+    Priya" from anybody. It makes it likelier, never certain (Room.expect)."""
+    text = (text or "").replace("\u2019", "'")
+    for card in people:
+        name = re.escape(str(card.get("name") or "").split(" ")[0])
+        if not name:
+            continue
+        if re.search(_I_AM.format(name=name), text, re.I) and not re.search(rf"\bnot {name}\b", text, re.I):
+            return card["id"], not owner
+        if owner and re.search(_WILL_SPEAK.format(name=name), text, re.I):
+            return card["id"], False
+    return None
 
 
 def safe_address(url: str) -> str | None:
@@ -128,22 +152,32 @@ def how_to_address(title: str, devanagari: str = "") -> str:
 
 
 class Room:
-    """Who has been heard lately, and so whose request this is."""
+    """Who has been heard lately, and so whose request this is: the voice check's
+    odds (core/likely.py) weighed with what came before it, as anybody in the
+    room would. `person` is then who (a card, None for the owner)."""
 
-    SHORT = 1.0             # seconds of speech too short to know anyone by (speaker.min_seconds)
     GONE = 120.0            # a guest quiet for this long: the next one starts afresh
-    ALONE = 600.0           # nobody else heard for this long: a doubtful word is likely the owner's
-    NEARLY = 0.41           # above every score of the one real guest (0.30 to 0.38), below speaker.accept
+    ALONE = 600.0           # somebody else heard within this: likelier to be them again
+    JUST_NOW = 60.0         # whoever spoke last is likely to go on
+    AGAIN, ABOUT = 3.0, 5.0             # how much likelier each of those makes it
+    EXPECTED, CLAIMED = 6.0, 2.0        # the owner said they'd speak next; they gave that name themselves
+    ENOUGH, PRIVATE = 0.7, 0.95         # how sure, to answer as the owner's; to give or do something private
 
     def __init__(self, voiceprint: bool, fresh: float = 15.0):
         self.voiceprint = voiceprint        # the owner has enrolled: `who` means something
         self.fresh = fresh                  # voice.reply_window_seconds
         self._reply = self._other = self._guest = self._asked = -1e9
         self._last, self._doubt = "owner", False
+        self.person, self._spoke, self._expect = None, -1e9, {}
 
     def heard_other(self, now: float) -> None:
         """A voice that isn't the owner's, whether it spoke to JARVIS or not."""
         self._other = now
+
+    def expect(self, pid: int, now: float, claimed: bool = False) -> None:
+        """This person will be speaking: the owner said so, or (`claimed`) somebody
+        gave that name, which makes it likelier but is never proof."""
+        self._expect[pid] = (now, self.CLAIMED if claimed else self.EXPECTED)
 
     def answered(self, role: str, now: float) -> None:
         self._reply, self._last = now, role
@@ -167,31 +201,62 @@ class Room:
         """Somebody else may be in the room: say nothing private unasked."""
         return now - self._other <= self.ALONE
 
+    def _weigh(self, odds: dict, now: float) -> tuple:
+        """(who it is likeliest to be of those with the owner's access, how sure
+        it's one of them)."""
+        recent = now - self._reply <= self.JUST_NOW
+        weights = {}
+        for pid, ratio in odds.items():
+            w = ratio * (1.0 if pid is None else likely.STRANGER)
+            if recent and self._last == "owner" and pid == self._spoke_last:
+                w *= self.AGAIN
+            at, more = self._expect.get(pid, (-1e9, 1.0))
+            weights[pid] = w * (more if now - at <= self.ALONE else 1.0)
+        stranger = likely.STRANGER * (self.ABOUT if self.guest_about(now) else 1.0)
+        if recent and self._last == "guest":
+            stranger *= self.AGAIN
+        pid = max(weights, key=weights.get)
+        known = sum(weights.values())
+        return pid, known / (known + stranger)
+
+    _spoke_last = None          # the person last answered as the owner
+    sure = True                 # sure enough of this one to tell them private things
+
+    def knows(self, odds: dict | None, now: float) -> bool:
+        """"Not sure" by the voice alone, but sure with what came before it."""
+        return bool(odds) and self._weigh(odds, now)[1] >= self.PRIVATE
+
     def role(self, who: str, seconds: float, text: str, now: float, cut_in: bool = False,
-             score: float = 0.0) -> str:
-        """"owner", "guest", or "unsure": ask them to say it again. `who` is a
-        speaker.Verdict's; "not sure" is never simply taken for the owner: the
-        one real guest so far scored exactly that (0.30 to 0.38, 16 Dec)."""
-        self._doubt = False
-        if not self.voiceprint or who in ("you", "off"):
+             score: float = 0.0, odds: dict | None = None) -> str:
+        """"owner" (him, or somebody with his access: `person`), "guest", or
+        "unsure": ask them to say it again. `who`, `seconds`, `score` and `odds`
+        are a speaker.Verdict's."""
+        self._doubt, self.sure = False, True
+        if not self.voiceprint or who == "off" or (who == "you" and not odds):
+            self.person = self._spoke_last = None
             return "owner"
-        if who != "not_you" and self._last == "owner" and not self.guest_about(now):
-            # A second of speech can't be told apart: "And tomorrow?" came back
-            # "not sure" 15 times in 33 (speaker.log, 16-30 Dec). And cutting in,
-            # JARVIS's own voice is under theirs and lowers the score.
-            if cut_in and not needs_owner(text):
-                return "owner"
-            if _NOTHING_ASKED.fullmatch(text or ""):
-                return "owner"
-            if not cut_in and now - self._reply <= self.fresh and (
-                    seconds < self.SHORT or (score >= self.NEARLY and not needs_owner(text))):
-                return "owner"
-        if (who != "not_you" and needs_owner(text) and not self.with_guest(now)
+        if not odds:
+            odds = {None: likely.ratio(score, seconds, cut_in=cut_in)}
+        pid, sure = self._weigh(odds, now)
+        self.sure, private = sure >= self.PRIVATE, needs_owner(text)
+        if (who != "not_you" and sure < self.PRIVATE and not private and self._last == "owner"
+                and not self.guest_about(now) and _NOTHING_ASKED.fullmatch(text or "")):
+            # "Okay." is whoever was speaking: nothing can get out by answering it.
+            expected = pid is not None and now - self._expect.get(pid, (-1e9,))[0] <= self.ALONE
+            return self._known(pid if expected or now - self._reply > self.JUST_NOW else self._spoke_last)
+        if who != "not_you" and sure >= (self.PRIVATE if private else self.ENOUGH):
+            return self._known(pid)
+        if (who != "not_you" and private and not self.with_guest(now)
                 and now - self._asked > 60):
             self._asked = now
             return "unsure"
-        self._doubt = who != "not_you" and (seconds < self.SHORT or score >= self.NEARLY)
-        self._guest = now
+        # Too little to tell by, or nearly: no proof that somebody else is here.
+        self._doubt = who != "not_you" and (seconds < 1.0 or sure >= 0.4)
+        self.person, self._guest = None, now
         if not self._doubt:
             self._other = now
         return "guest"
+
+    def _known(self, pid) -> str:
+        self.person = self._spoke_last = pid
+        return "owner"

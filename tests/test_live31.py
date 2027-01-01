@@ -52,13 +52,15 @@ def the_owner_stays_the_owner():
     check("...asking for something private: still asked to say it again",
           r.role("unsure", 1.8, "Read my emails.", 112.0, score=0.43) == "unsure")
     r = Room(voiceprint=True); r.answered("owner", 100.0)
-    check("the real guest's scores (0.30 to 0.38) stay a guest",
-          r.role("unsure", 1.8, "Tell me about black holes.", 105.0, score=0.37) == "guest")
+    check("the real guest's scores (0.30 over 2 s, 0.38 over 3.6) stay a guest",
+          r.role("unsure", 1.8, "Tell me about black holes.", 105.0, score=0.37) == "guest"
+          and r.role("unsure", 2.0, "Tell me about black holes.", 105.0, score=0.295) == "guest"
+          and r.role("unsure", 3.6, "Tell me about black holes.", 105.0, score=0.378) == "guest")
     r.answered("guest", 106.0)
     check("...and then they're about", r.guest_about(300.0))
     check("...and their 'Okay.' is theirs", r.role("unsure", 0.5, "Okay.", 108.0, score=0.30) == "guest")
     r = Room(voiceprint=True); r.answered("owner", 100.0)
-    check("a short doubtful request long after: a guest", r.role("unsure", 0.7, "And tomorrow?", 130.0, score=0.3) == "guest")
+    check("a short request in a voice unlike his: a guest", r.role("unsure", 0.7, "And tomorrow?", 130.0, score=0.12) == "guest")
     r.answered("guest", 131.0)
     check("...but that isn't somebody else in the room for ten minutes", not r.guest_about(135.0))
 

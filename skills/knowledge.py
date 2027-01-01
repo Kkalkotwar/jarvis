@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 from skills.registry import boolean, integer, obj, s
@@ -10,7 +11,25 @@ from skills.registry import boolean, integer, obj, s
 def register(reg) -> None:
     mem = reg.memory
 
+    def nobody_said(fact: str) -> bool:
+        """The model kept "enjoys hiking in the Alps" from nowhere (1 Jan). A
+        fact has to come from the user's words now, or from this conversation;
+        asked to remember something, whatever it writes is a try at that."""
+        from core.memory import _words, stem
+
+        now = reg.user_text or ""
+        if not now.strip() or re.search(r"(?<!you )\bremember\b(?! me\b)|\bnote\b|\bkeep (?:it|that|this) in mind\b|\bsave\b", now, re.I) or re.search(r"[^\W\d_a-zA-Z\u00c0-\u024f]", now):
+            return False                    # nothing to compare, or said in Hindi and noted in English
+        words = {w for w in _words(fact) if stem(w) not in {stem(x) for x in _words(reg.cfg.user_name)} | {"user"}}
+        said = {stem(w) for w in re.findall(r"[\w']+", now.lower())}
+        return bool(words) and not any(stem(w) in said for w in words) and (
+            2 * sum(bool(reg.seen(w)) for w in words) < len(words))
+
     def remember(topic: str, fact: str, kind: str = "user") -> str:
+        if (known := mem.known(fact, me=reg.cfg.user_name)) is not None:
+            return f"Already noted: {known}"
+        if nobody_said(fact):
+            return "Not saved: the user didn't say that, now or earlier in this conversation. Only keep what they told you."
         return mem.remember(topic, fact, kind)
 
     def recall(query: str = "", limit: int = 25, learned: bool = False) -> str:
@@ -72,7 +91,7 @@ def register(reg) -> None:
 
     reg.add("forget", "Delete saved facts matching a phrase. For 'forget that', words from the "
             "fact just mentioned.",
-            obj({"query": s("What to forget.")}, ["query"]), forget)
+            obj({"query": s("The words that matter, from the fact itself: 'chai over coffee'.")}, ["query"]), forget)
 
     reg.add("search_past_conversations",
             "Search everything you and the user have ever said to each other.",

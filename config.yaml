@@ -13,7 +13,7 @@ user:
   address_sometimes: "Boss"
   address_sometimes_devanagari: "बॉस"
   address_sometimes_share: 0.2
-  # Your birthday as "MM-DD" (e.g. "03-21"), for a birthday greeting. Blank = none.
+  # Your birthday, for a greeting: "MM-DD" (e.g. "03-21"), or with the year. Blank = none.
   birthday: "02-21-1996"
   timezone: "Asia/Kolkata"
   # Your city, e.g. "Mumbai, India". Used for "what's the weather" when you
@@ -227,7 +227,7 @@ voice:
   first_chunk_min_chars: 50
   # The voice service hasn't sent a sentence after this long: a second line to
   # it is asked too, and the quicker one is used. 0 = one line only.
-  second_line_after_seconds: 0.6
+  second_line_after_seconds: 0.35
   # When a reply has to wait for a tool (weather, search, ...), say a quick
   # "Let me look." or "Right, on it." at once instead of seconds of silence.
   acknowledge_tools: true
@@ -320,6 +320,10 @@ voice:
   # For this long after JARVIS speaks, even a short "okay" is taken as meant for
   # it. Later, only your voice (or anyone saying "Jarvis").
   reply_window_seconds: 15
+  # Windows' own noise filter on the microphone: auto (the way --check-distance
+  # found hears you best), on, or off. It can take a voice across the room away:
+  # python jarvis.py --check-distance   (a minute, once for each microphone)
+  mic_filter: auto
   # Move to a headset when one is plugged in or connected, and back.
   follow_headset: true
   # How long to wait for an answer to a question ("Shall I go ahead?").
@@ -394,21 +398,21 @@ mood:
 speaker:
   # Know who's talking: your voiceprint, checked on this laptop (nothing is
   # uploaded). Once you've run `python jarvis.py --enrol-voice` (about a
-  # minute), only your voice approves the steps JARVIS asks about first
-  # (safety.confirm_before); anyone else gets a polite no. Everything else
-  # works for anyone, and anyone can wake it. Typed answers are trusted.
+  # minute), you get everything and a guest gets little (core/guests.py); only
+  # your voice, or that of somebody you gave your access ("give Priya my
+  # access"), approves the steps JARVIS asks about first. Typing is trusted.
   enabled: true
   # In an open conversation, answer only you: other people in the room are
   # let go unless they say "Jarvis". false = anyone. (Needs the voiceprint.)
   only_owner: true
   model: "wespeaker_en_voxceleb_resnet34_LM"   # 26.5 MB, downloaded at enrolment
-  # Scores are the cosine between a voice and your voiceprint. On your
-  # recordings others stayed under 0.27; in the first live test (16 Dec) a
-  # real guest in the same room scored 0.30-0.38, your requests 0.48-0.81.
-  accept: 0.45               # at or above: you
-  reject: 0.20               # below: not you. In between: not sure
-  min_seconds: 1.0           # less speech than this is never called "not you"...
-  short_accept: 0.50         # ...and counts as you only from this score
+  # Who is speaking is worked out from the score, how long they spoke and who
+  # spoke last (core/likely.py): there's no single bar to set. These are only for
+  # a voice that changes in the middle of a recording, and for approvals:
+  accept: 0.45               # clearly you
+  reject: 0.20               # an answer under this is somebody else's...
+  min_seconds: 1.0           # ...if it's at least this long
+  short_accept: 0.50
   # A yes to a risky step is judged on its own, never with the request
   # (judged together, your request outweighed anyone's short "yes" to it).
   # It approves from this score over at least approve_seconds of speech, so

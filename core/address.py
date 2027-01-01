@@ -71,6 +71,77 @@ def title_said(text: str) -> str:
     return ""
 
 
+def title_for(text: str, name: str) -> str:
+    """What the owner says somebody is to be called: "answer Priya with ma'am",
+    "call Priya madam"; else ""."""
+    text, name = (text or "").replace("\u2019", "'"), re.escape(name.split(" ")[0]) if name else ""
+    if not name or not re.search(rf"\b{name}\b(?!'s)", text, re.I) or re.search(r"\b(?:don'?t|do not|never|stop)\b", text, re.I):
+        return ""
+    if not re.search(r"\b(?:call|address|say|saying|reply|replying|answer|answering|refer|use|greet)\b", text, re.I):
+        return ""
+    said = [t for t, word in ((MAAM, _MAAM_WORD), (SIR, _SIR_WORD)) if re.search(rf"(?<!\w){word}(?!\w)", text, re.I)]
+    return said[0] if len(said) == 1 else ""
+
+
+# A title used to speak to somebody ("Right away, Sir."), never one talked about
+# ("I'll call her ma'am", "Sir Isaac Newton", "Madam Tussauds").
+_TO_THEM = (r"(?:(?P<open>(?:^|[.!?\u0964]\s+|\n\s*))|(?P<after>[,;\u2014\u2013]\s*|\b(?:hello|hi|hey|yes|no|right|thanks|thank you|okay|ok|sorry|"
+            r"welcome|understood|certainly|sure|of course|good (?:morning|afternoon|evening|night))\s+))"
+            r"(?P<title>{words})(?(open)(?=\s*[,\u2014\u2013])|(?=\s*(?:[,.!?;:\u2014\u2013\u2026\u0964\n]|-\s|$)))")
+_WRONG = {"sir": re.compile(_TO_THEM.format(words="ma['\u2019]?am|madam|mam|\u092e\u0948\u092e|\u092e\u0948\u0921\u092e"), re.I),
+          "ma'am": re.compile(_TO_THEM.format(words="sir|\u0938\u0930"), re.I)}
+
+
+def right_title(text: str, title: str) -> str:
+    """A reply with the title of whoever is being spoken to. The voice says who
+    that is; the model went by what was talked about, and called the owner
+    "ma'am" for ten replies after one about his wife (1 Jan)."""
+    wrong = _WRONG.get((title or "").lower())
+    if wrong is None or not text:
+        return text
+
+    def put(m: re.Match) -> str:
+        own = DEVANAGARI[title.lower()] if ord(m["title"][0]) > 0x900 else title
+        return (m["open"] or m["after"] or "") + own
+    return wrong.sub(put, text)
+
+
+# The end of a piece that may turn out to be a title, or is one whose next
+# character isn't here yet.
+_HOLD = re.compile(r"(?<![\w'\u2019])(?:m(?:a(?:d(?:a(?:m\s?-?)?)?|['\u2019]?(?:a(?:m\s?-?)?)?|m\s?-?)?)?|s(?:i(?:r\s?-?)?)?|"
+                   r"\u092e\S{0,3}|\u0938\u0930?)$", re.I)
+
+
+class Titles:
+    """right_title() for a reply that arrives in pieces: feed() passes it on at
+    once, all but a last word that may be a title."""
+
+    def __init__(self, title: str, emit):
+        self.title, self.emit = title, emit
+        self._held, self._before = "", ""       # not passed on yet; the last of what was
+        self._on = (title or "").lower() in _WRONG
+
+    def feed(self, text: str) -> None:
+        if not self._on:
+            self.emit(text)
+            return
+        text, self._held = self._held + text, ""
+        if m := _HOLD.search(text):
+            text, self._held = text[:m.start()], text[m.start():]
+        self._pass(text)
+
+    def flush(self) -> None:
+        text, self._held = self._held, ""
+        self._pass(text)
+
+    def _pass(self, text: str) -> None:
+        if text:
+            text = right_title(self._before + text, self.title)[len(self._before):]
+            whole = self._before + text
+            self._before = whole if len(whole) <= 40 else "\0" + whole[-39:]     # \0: not the start of anything
+            self.emit(text)
+
+
 def pitch(audio: np.ndarray, rate: int = 16000) -> float:
     """How high a voice is, in Hz: the median over its steady vowels; 0.0 when
     there's too little of one to tell."""

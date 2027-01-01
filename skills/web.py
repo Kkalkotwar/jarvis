@@ -12,6 +12,7 @@ from pathlib import Path
 
 import requests
 
+from core.cache import looks_failed
 from core.config import Config
 from skills.registry import boolean, integer, obj, s
 
@@ -264,7 +265,12 @@ def _search(query: str, n: int, news: bool = False) -> str:
 
 
 def web_search(query: str, max_results: int = 6) -> str:
-    return _search(query, max_results)
+    out = _search(query, max_results)
+    return out if looks_failed(out) or out.startswith("Nothing found") else out + ONLY
+
+
+ONLY = ("\n\n(Only what's written here is known. The rest, such as what a place or an evening is like, who is on, food or prices, "
+        "isn't known: say so in a few words, never describe it.)")
 
 
 # ---- research papers --------------------------------------------------------
@@ -381,20 +387,42 @@ def get_weather(location: str = "") -> str:
     # No place named: the user's base city from config.yaml, not wttr.in's
     # guess from the IP address, which on a company VPN is the VPN's city.
     location = (location or "").strip() or (Config().get("user.location") or "")
-    problems = []
+    problems, took = [], ""
     if location:
+        location, took = _place_meant(location)
         try:
             report = _open_meteo(location)
+            if report and took:
+                report += took
             if report:
                 return report
             problems.append(f"Open-Meteo doesn't know '{location}'")
         except Exception as e:
             problems.append(f"Open-Meteo: {e}")
     try:
-        return _wttr(location)
+        return _wttr(location) + took
     except Exception as e:
         problems.append(f"wttr.in: {e}")
     return "Couldn't get the weather (" + "; ".join(problems) + ")."
+
+
+def _place_meant(location: str) -> tuple[str, str]:
+    """A place no map knows, as the closest name around home ("Lonava"), and
+    what to say about it. "Lonauda Jarvis": without JARVIS's own name."""
+    try:
+        from skills import maps
+
+        location = maps._cleaned(location)
+        first = location.split(",")[0].strip()
+        known = _geocode(location)
+        if known and maps._norm(known[2].split(",")[0]) == maps._norm(first):
+            return location, ""
+        if near := maps.near().closest(first):
+            return near[0], (f" (Heard '{first}' and took it as {near[0]}, the closest name around here: name the place in your answer.)"
+                             if near[0].lower() != first.lower() else "")
+    except Exception as e:
+        print(f"   [weather] {e}")
+    return location, ""
 
 
 def _load_places() -> dict:
@@ -445,7 +473,10 @@ def _geocode(location: str) -> list | None:
     r.raise_for_status()
     results = r.json().get("results") or []
     if not results:
-        return None
+        from skills import maps         # it has never heard of Lonavala
+
+        here = maps.near().exact(name)
+        return list(maps._near_hit(here)) if here else None
 
     def fits(res: dict) -> bool:
         where = " ".join(str(res.get(k) or "") for k in
@@ -507,11 +538,11 @@ def _open_meteo(location: str) -> str | None:
                           "sunrise": _clock(day["sunrise"][0]), "sunset": _clock(day["sunset"][0]), "hours": hours})
     except (KeyError, TypeError, IndexError):
         pass                        # only the panel is lost
-    return (f"{label}: {desc}, {round(cur['temperature_2m'])}°C "
+    return (f"{label}: {desc}, now {round(cur['temperature_2m'])}°C "
             f"(feels like {round(cur['apparent_temperature'])}°C), "
             f"humidity {round(cur['relative_humidity_2m'])}%, "
             f"wind {round(cur['wind_speed_10m'])} km/h. "
-            f"Today {round(day['temperature_2m_min'][0])}–{round(day['temperature_2m_max'][0])}°C, "
+            f"Today's high {round(day['temperature_2m_max'][0])}°C, low {round(day['temperature_2m_min'][0])}°C, "
             f"sunrise {_clock(day['sunrise'][0])}, sunset {_clock(day['sunset'][0])}.")
 
 
@@ -533,10 +564,10 @@ def _wttr(location: str) -> str:
                       "humidity": cur["humidity"], "wind": cur["windspeedKmph"], "min": today["mintempC"], "max": today["maxtempC"],
                       "sunrise": today["astronomy"][0]["sunrise"], "sunset": today["astronomy"][0]["sunset"]})
     return (
-        f"{place}: {cur['weatherDesc'][0]['value']}, {cur['temp_C']}°C "
+        f"{place}: {cur['weatherDesc'][0]['value']}, now {cur['temp_C']}°C "
         f"(feels like {cur['FeelsLikeC']}°C), humidity {cur['humidity']}%, "
         f"wind {cur['windspeedKmph']} km/h. "
-        f"Today {today['mintempC']}–{today['maxtempC']}°C, "
+        f"Today's high {today['maxtempC']}°C, low {today['mintempC']}°C, "
         f"sunrise {today['astronomy'][0]['sunrise']}, "
         f"sunset {today['astronomy'][0]['sunset']}."
     )

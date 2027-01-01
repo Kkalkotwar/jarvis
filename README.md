@@ -510,8 +510,12 @@ lines close to the laptop, repeat three after it from across the room, and
 say a few short answers ("Yes.", "Stop."). Only the voiceprint is kept
 (`data/voiceprint.npz`, a few hundred numbers); the recordings are not.
 
-From then on every request is checked against it: **you**, **not you**,
-or **not sure**. Only the steps JARVIS asks about first need your voice:
+From then on JARVIS knows who is speaking: **you**, somebody you gave your own
+access ("Jarvis, give Priya my access": she's known by her voice too, and gets
+everything you do), or a **guest**, who can chat, look things up and open
+websites, but never sees your files, emails or memories. A single short word is
+too little to know anyone by, so it also goes by who spoke last; "Priya will be
+speaking now" helps it. The steps JARVIS asks about first need your voice:
 
 - someone else asks: "That one needs Sir's voice, so I won't delete it."
 - your yes has to be yours on its own: someone else saying "yes" to *your*
@@ -529,6 +533,11 @@ so a cold or another room doesn't throw it. The HUD shows a small "you" or
 If it keeps asking your "yes, go ahead" again, teach it that phrase, with
 someone else there for two minutes to compare: `python jarvis.py --enrol-yes`.
 It's only used if your guest's voice stays clearly below yours.
+
+**From further away.** Windows runs a noise filter on a laptop's microphone that
+can take a voice across the room away. `python jarvis.py --check-distance`
+(a minute, once) has you read six lines, from the chair to two metres away, and
+keeps whichever way hears you best.
 
 To try it with someone else's voice: `python jarvis.py --check-voice`
 (each thing said gets "you" or "not you" and its score). Enrol again any

@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -125,6 +126,49 @@ _LATER = re.compile(r"(?:(?:ok|okay|so|alright|well|then|thanks|thank you|fine|r
                     r"(?:talk|speak) to you|see you|catch you|bye(?: bye)?|we(?:'ll| will) (?:come|be) back)"
                     r"(?: (?:later|soon|tomorrow|tonight|again|then|some other time|another time|in a while|bye|by|jarvis|thanks|thank you|for now|ok|okay))*")
 
+# "Okay, you c can you shut down?", "I would like you yourself to shut down." went to the
+# model, which said it couldn't (1 Jan). Said to JARVIS, and about nothing else.
+_SHUT_DOWN = re.compile(r"\b(?:shut(?:ting)? (yourself )?down|shutdown|power (yourself )?(?:down|off)|(?:turn|switch) (yourself )?off)\b")
+_ROUND_SHUT_DOWN = set("""ok okay so you yourself c can could will would please i uh um like want need to now just for me
+the then bye thanks thank hey alright right well go ahead and it's time sir""".split())
+
+
+def _shuts_down(clean: str, name: str) -> bool:
+    m = _SHUT_DOWN.search(clean)
+    if not m:
+        return False
+    before, after = clean[:m.start()].split(), clean[m.end():].split()
+    odd = [w for w in before + after if w not in _ROUND_SHUT_DOWN and w != name]
+    if len(odd) > 1 or odd and not odd[0].startswith("j"):      # "Okay Javi, shut down."
+        return False
+    if "i" in before and not {"you", "yourself"} & set(before):
+        return False                    # "I want to shut down": what?
+    # "Turn off." may be the lights'.
+    return not m[0].startswith(("turn", "switch")) or bool(m[3] or odd or name in before + after)
+
+
+_HEARD_YOU = set("""ok okay uh um uhh umm huh hmm hm mm mhm uhhuh ah oh acha accha achha fine all right alright got it i see
+cool whatever well then ठीक है अच्छा ओके हम्म""".split())
+# JARVIS offered something, if not as a question: "Okay." takes it.
+_OFFER = re.compile(r"\bif you(?:'d| would)? (?:like|want|prefer|wish)|\bif you need\b|\bsay the word\b|\bjust say\b|\btell me (?:if|when|which)\b|"
+                    r"\blet me know\b|\b(?:shall|should) i\b|\bi (?:can|could)\b|\bwant me to\b|\bwould you\b|चाहें|बताइए|कहिए|सकता हूँ", re.I)
+
+
+def only_acknowledges(text: str) -> bool:
+    """"Okay.", "Uh-huh.", "Acha, okay?": heard, and nothing asked. Each got a
+    model's answer, and a "Let me think." first (1 Jan). "Yes" and "no" mean more."""
+    words = re.findall(r"[\w\u0900-\u097f]+", text.lower().replace("।", " "))     # \w leaves out the vowel signs
+    return 0 < len(words) <= 5 and all(w in _HEARD_YOU for w in words)
+
+
+def only_name(text: str, name: str, spellings=()) -> bool:
+    """"Jarvis?", "Jarvis, are you there?"."""
+    from core.attention import called
+
+    rest = called(text, name, spellings)
+    return rest is not None and not re.match(r"\W*(?:hello|hi)\b", text, re.I) and _plain(rest) in {"", "are you there", "you there", "can you hear me", "are you listening", "do you hear me"}
+
+
 _CUT_IN_LOG = threading.Lock()
 
 # Requests that may lead to a yes/no question (safety.confirm_before): no
@@ -158,7 +202,7 @@ def exit_intent(text: str, name: str = "jarvis") -> str | None:
     end the conversation) or None for anything else."""
     name = name.lower()
     clean = _plain(text)
-    if clean in GOODBYES or clean.startswith("goodbye"):
+    if clean in GOODBYES or clean.startswith("goodbye") or _shuts_down(clean, name):
         return "quit"
     if _LATER.fullmatch(clean) or (len(clean.split()) <= 8 and re.search(rf"\b(?:bye|by) {re.escape(name)}$", clean)):
         return "end"
@@ -220,6 +264,7 @@ class Jarvis:
 
             self.speaker = Speaker(self.cfg)
             self.ears = Ears(self.cfg, speaker=self.speaker)
+            self.ears.saying = lambda: " ".join(self._saying)
             self.ears.on_speech = self._on_speech
             self.ears.on_pause = self._on_pause
             self.ears.on_transcribing = lambda on: self.hud.quiet(8 if on else 0)
@@ -297,6 +342,7 @@ class Jarvis:
         if self.voice is not None:
             self.registry.learn_voice = lambda pid, name: setattr(self, "_voice_wanted", (pid, name))
             self.registry.knows_voice = self.voice.knows
+            self.registry.voice_checked = lambda: self.voice is not None and self.voice.ready
             self.voice.trusted = lambda: [c["id"] for c in self.memory.trusted()]
         if self.cfg.get("learning.enabled", True):
             from core.learn import Learner
@@ -343,6 +389,7 @@ class Jarvis:
             self.speaker.say(text, pin=True) if pin else self.speaker.say(text)
             return True
         self._last_said = text
+        self._saying.append(text)
         return (self._speak_interruptibly(text, pin=True) if pin
                 else self._speak_interruptibly(text))
 
@@ -429,6 +476,7 @@ class Jarvis:
     _correction = None      # a no that said what is wanted instead: (words, voice), the next request
     _asked_at, _asking = None, 0.0      # this turn's yes/no question: when, and the seconds it took
     _last_said = ""         # the last fixed line, to know its own words by
+    _saying: deque = deque(maxlen=2)    # the last two sentences it said, for the same reason
 
     def _voice_of(self, word: bool = False, judge: bool = True) -> dict | None:
         """Who said what was just heard (Phase 8): from listen(), or from
@@ -595,8 +643,10 @@ class Jarvis:
         def judged(future) -> None:
             try:
                 verdict = self._as_heard(future.result(), cut_in)
-                self.hud.voice("guest" if self._role == "guest" else verdict.label)
-                self.voice.log("request" + (" (cut in)" if cut_in else ""), verdict, text)
+                # What it was taken for, with what came before it (guests.Room).
+                self.hud.voice("guest" if self._role == "guest" else "you" if self.room is not None else verdict.label)
+                self.voice.log("request" + (" (cut in)" if cut_in else "")
+                               + (" as a guest" if self._role == "guest" else ""), verdict, text)
                 if not cut_in:
                     self.voice.consider(verdict)
             except Exception as e:      # never let this break a turn
@@ -610,6 +660,8 @@ class Jarvis:
         if self.voice is None:
             return True
         verdict = self._request_verdict()
+        if self.room is not None and self._role == "owner" and verdict is not None and verdict.who != "not_you":
+            return self.room.sure               # by the voice and what came before it
         return verdict is not None and verdict.who == "you"
 
     def _blanket_covers(self, request) -> bool:
@@ -887,6 +939,7 @@ class Jarvis:
         self._first_line = False
         # One write (other threads print too; see the [tool] line in brain.py).
         print(f"{lead}{text}\n", end="", flush=True)
+        self._saying.append(text)
         self.hud.subtitle(text)
 
     def _nobody_talking(self) -> bool:
@@ -1095,6 +1148,9 @@ class Jarvis:
         begun = time.perf_counter()
         stopped = (self._turn_heard or {}).get("speech_end") or begun
         slow_at = (stopped if 0 <= begun - stopped < 30 else begun) + slow
+        # After a long sentence it came the moment the model was asked, and put the
+        # answer off by its own second (1 Jan): the model gets its usual time first.
+        slow_at = max(slow_at, begun + min(slow, 1.2))
         if slow <= 0 or may_ask or not self.cfg.get("voice.acknowledge_tools", True):
             slow_at = never
         elif self._aside:               # perhaps not for JARVIS: no "Let me think" into their talk
@@ -1177,6 +1233,7 @@ class Jarvis:
             self.guard.disarm()
             print("  ● you cut in")
             self._pending_voice = self._voice_of(word=True)
+            self.ears.last_timing = {}          # an older request's: 23 s was printed for a "stop"
             return heard
         self._wait_for_echo_tail()
         audio, since = self.guard.capture()
@@ -1548,7 +1605,7 @@ class Jarvis:
         v, card = self._heard, None
         self._visitor = ""
         if role == "owner":
-            pid = getattr(v, "person", None)
+            pid = self.room.person if self.room is not None else getattr(v, "person", None)
             card = self.memory.person(pid) if pid is not None else None
             if card is None:
                 self.cfg.speaking = None
@@ -1601,6 +1658,21 @@ class Jarvis:
         return (order[0] == "theme" and not re.search(r"theme|colou?r|look|back|change|go\b", text, re.I)
                 and str((last or {}).get("text") or "").rstrip().endswith("?"))
 
+    def _learn_places(self) -> None:
+        """The names of the places around home (core/nearby.py): fetched once, well
+        after start-up, then expected by the speech model and the map tools."""
+        from core import nearby
+        from skills import maps
+
+        here = nearby.shared(self.cfg)
+        if self.ears is not None:
+            self.ears.nearby = here
+
+        def fetch() -> None:
+            time.sleep(float(self.cfg.get("maps.places_after_seconds", 30)))
+            here.fetch(maps.ask_overpass, maps.find_place)
+        threading.Thread(target=fetch, daemon=True, name="places").start()
+
     def _teach_names(self) -> None:
         """Whisper expects the names of the user and their people: it wrote
         "Vishnu", "Veshna" and "Vishali" for Vaishnavi (30 Dec)."""
@@ -1643,8 +1715,11 @@ class Jarvis:
             if self.room.guest_gone(now):           # the next guest starts afresh
                 self.brain.guest_left()
                 (self._met or {}).pop(0, None)
-            score = float(getattr(self._heard, "score", 0.0) or 0.0)
-            role = self.room.role(who, seconds, text, now, bool((turn or {}).get("cut_in")), score=score)
+            score, odds = float(getattr(self._heard, "score", 0.0) or 0.0), getattr(self._heard, "odds", None)
+            self._introduced(text, now, owner=False)
+            role = self.room.role(who, seconds, text, now, bool((turn or {}).get("cut_in")), score=score, odds=odds)
+            if role == "owner" and self.room.person is None and self.room.sure:
+                self._introduced(text, now, owner=True)
             if role == "unsure":
                 self._pending_voice = None
                 print("  (not sure whose voice that was)")
@@ -1667,6 +1742,19 @@ class Jarvis:
                 self.room.answered(self._role, self._now())
             if self._role == "guest":           # what JARVIS says next unasked is the owner's
                 self.cfg.speaking = None
+
+    def _introduced(self, text: str, now: float, owner: bool) -> None:
+        """"Priya will be speaking now", "I'm Priya": who to expect. And from the
+        owner, what somebody is to be called."""
+        try:
+            cards = self.memory.people(text)
+            if (who := guests.introduced(text, cards, owner)) is not None:
+                self.room.expect(who[0], now, claimed=who[1])
+            for card in cards if owner else ():
+                if title := address.title_for(text, card["name"]):
+                    self.memory.set_title(card["id"], title)
+        except Exception as e:                  # never at the cost of a turn
+            print(f"  [people] {e}")
 
     _voice_wanted = None                # (card, name): "remember Rahul's voice", once the reply is out
     VISITOR_SAYS = ("The weather has been lovely this week.", "I'd like a cup of tea and something sweet.",
@@ -1709,6 +1797,12 @@ class Jarvis:
         else:
             self.say("I couldn't hear that well enough, so I haven't kept anything.", pin=True)
 
+    def _offered(self) -> bool:
+        """Whether JARVIS's last words asked or offered something "Okay." may answer."""
+        last = next((m for m in reversed(getattr(self.brain, "messages", None) or []) if m.get("role") == "model"), None)
+        said = str((last or {}).get("text") or "").strip().replace("’", "'")
+        return said.endswith("?") or bool(_OFFER.search(" ".join(re.split(r"(?<=[.!?।])\s+", said)[-2:])))
+
     def _close_page(self, order: tuple) -> str | None:
         """"Close this dashboard": a page in a window of its own."""
         if order[0] != "close" or "visuals" not in getattr(self.registry, "loaded", ()):
@@ -1748,6 +1842,14 @@ class Jarvis:
         if owner and _BE_QUIET.search(clean) and is_stop_request(text):     # it already has: nothing to answer
             self._pending_voice = None
             print("  (quiet)")
+            return "continue"
+        if only_name(text, self.cfg.assistant_name):
+            self._pending_voice = None
+            self.say(f"Yes, {self.cfg.address()}?" if self.cfg.address() else "Yes?")
+            return "continue"
+        if only_acknowledges(text) and not self._offered():
+            self._pending_voice = None
+            print("  (nothing asked)")
             return "continue"
         if owner and language.only_switch(text) and self.brain.set_language_from(text):
             self._pending_voice = None
@@ -1799,7 +1901,7 @@ class Jarvis:
         if again:                   # "No, send it to Rahul instead.": now that
             words, voice = again
             if voice and voice.get("audio") is not None and self.voice is not None:
-                voice = {**voice, "verdict": self.voice.submit(voice["audio"]), "cut_in": True}
+                voice = {**voice, "verdict": self.voice.submit(voice["audio"], cut_in=True), "cut_in": True}
             self._pending_voice = voice
             return self.handle(words)
         if intent == "after":       # "...So bye.": answered; now it's over
@@ -2035,6 +2137,8 @@ class Jarvis:
         now, sure = self._now(), (self.ears.last_timing or {}).get("sure", True)
         who, seconds, _vec = self._whose(self._pending_voice)
         guest = self.room is not None and self.room.with_guest(now)
+        if who == "unsure" and self.room is not None and self.room.knows(getattr(self._heard, "odds", None), now):
+            who = "you"
         decision = self.attention.decide(text, who, sure, now, guest=guest)
         if decision.action == "again":
             print(f"  (not sure of that: {text!r})")
@@ -2072,6 +2176,8 @@ class Jarvis:
         if "visuals" in self.registry.loaded:
             from skills import visuals
             visuals.prewarm(float(self.cfg.get("ui.prewarm_after_seconds", 25)))
+        if "maps" in self.registry.loaded:
+            self._learn_places()
         if "google" in self.registry.loaded:
             from skills import google_services
             google_services.prewarm(float(self.cfg.get("google.prewarm_after_seconds", 15)))
@@ -2481,9 +2587,33 @@ def _check_speaker(cfg: Config) -> None:
         return
     print(f"    ok    voice ID on: enrolled {voice.enrolled_at} ({len(voice.enrolled)} lines), "
           f"{len(voice.learned)} turns learned since; {ms:.0f} ms a 3 s check; "
-          f"you from {voice.accept:.2f}, not you below {voice.reject:.2f}; a yes approves "
+          f"a yes approves "
           f"from {voice.approve:.2f} over {voice.approve_seconds:.1f} s on its own"
           + ("; it knows your \"yes, go ahead\"" if voice.yes_used else ""))
+
+
+def _check_hearing(cfg: Config, device: str = "") -> None:
+    """Which way the microphone is listened to, and the names of places around
+    home it knows. Both make themselves; neither is ever MISSING."""
+    from core import distance, nearby
+
+    if not device:
+        try:
+            import sounddevice as sd
+            from core.voice_in import default_mic
+            device = default_mic(sd)[1]
+        except Exception:
+            return
+    if distance.without_filter(cfg, device):
+        print("    ok    hears you without Windows' noise filter on this microphone")
+    elif distance.tried(cfg, device):
+        print("    ok    hears you best through Windows' noise filter on this microphone")
+    else:
+        print("    note  hearing you from across the room: python jarvis.py --check-distance finds the "
+              "best way for this microphone (a minute, once)")
+    names = nearby.Nearby(cfg).places
+    print(f"    ok    knows {len(names)} place names around home" if names else
+          "    note  the place names around home aren't here yet: voice mode fetches them, once, soon after it starts")
 
 
 def _check_people(cfg: Config) -> None:
@@ -2920,6 +3050,7 @@ def preflight() -> None:
     _check_voice(cfg)
     try:
         _check_speaker(cfg)
+        _check_hearing(cfg)
         _check_people(cfg)
     except Exception as e:
         print(f"    note  couldn't check voice ID: {e}")
@@ -2955,6 +3086,8 @@ def main() -> None:
                     help="teach JARVIS your \"yes, go ahead\", with a guest to compare (~1 min)")
     ap.add_argument("--check-voice", action="store_true",
                     help="say a few things and see whose voice JARVIS thinks it is")
+    ap.add_argument("--check-distance", action="store_true",
+                    help="read six lines, from the chair to two metres away, so JARVIS finds the best way to hear you (~1 min)")
     ap.add_argument("--teach-name", action="store_true",
                     help="say \"Jarvis\" a few times, so it knows how you say it (~30 s)")
     ap.add_argument("--clear-cache", action="store_true",
@@ -2976,6 +3109,10 @@ def main() -> None:
         from core import enrol
         (enrol.enrol if args.enrol_voice else
          enrol.enrol_yes if args.enrol_yes else enrol.check)(Config())
+        return
+    if args.check_distance:
+        from core import distance
+        distance.check(Config())
         return
     if args.teach_name:
         from core import enrol

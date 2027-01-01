@@ -53,8 +53,9 @@ box = Toolbox(reg)
 print("=== 1. only the tools a request needs ===")
 names = set(reg.names())
 grouped = {t for g in GROUPS.values() for t in g.tools}
-check("no tool is in two places", not (grouped & set(CORE))
-      and sum(len(g.tools) for g in GROUPS.values()) == len(grouped))
+check("no tool is always sent and in a group too", not (grouped & set(CORE)), grouped & set(CORE))
+every = [t["name"] for t in box.schemas(set(GROUPS))]
+check("none is sent twice, though one may be in two groups", len(every) == len(set(every)), sorted(n for n in every if every.count(n) > 1))
 sent = {t["name"] for t in box.schemas(set())}
 check("a tool in no group is always sent", names - grouped <= sent, names - grouped - sent)
 check("a plain request gets none of the groups", not (sent & grouped), sent & grouped)

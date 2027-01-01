@@ -122,6 +122,45 @@ def _words(text: str) -> set[str]:
     return {re.sub(r"\W", "", w) for w in content_words(text) if len(w) > 1} - {""}
 
 
+# What a fact about somebody's taste says, apart from what it's about.
+_TASTE = frozenset("like love lov lik prefer enjoy favourit favorit want fond into choos choic preferenc".split())
+_AGAINST = frozenset("dislike dislik hate hat not never no don't doesn't didn't isn't can't won't avoid stop allergic".split())
+_AGAINST |= {w.replace("'", "") for w in _AGAINST}
+_SUBJECT = re.compile(r"\s*((?:the )?user(?:'s)?|(?:[A-Z][\w.-]*(?:'s|’s)?\s+)+)")
+
+
+def stem(word: str) -> str:
+    """Enough for 'prefer' to find 'prefers' and 'hiking' 'hike'; not a dictionary."""
+    for end in ("ing", "ed", "es", "s"):
+        if word.endswith(end) and len(word) - len(end) >= 3 and not word.endswith("ss"):
+            word = word[:-len(end)]
+            break
+    return word[:-1] if word.endswith("e") and len(word) > 3 else word
+
+
+def _gist(text: str) -> tuple[frozenset[str], bool, bool]:
+    """(what it's about, as stems; whether it's for it; whether it's about taste at all)."""
+    words = {stem(w) for w in _words(text)} | {w for w in re.findall(r"[\w']+", text.lower().replace("’", "'"))
+                                               if w in _AGAINST}
+    return (frozenset(words - _TASTE - _AGAINST - {"user"}), not words & _AGAINST,
+            bool(words & (_TASTE | _AGAINST)))
+
+
+_NOT = re.compile(r"\b(?:not|never|no|\w+n['’]?t|cannot)\b", re.I)
+
+
+def _details(text: str) -> tuple:
+    """What makes two facts with the same words two facts: a "not", and the
+    signs too short to be words ("blood group B", "number 7")."""
+    return bool(_NOT.search(text)), frozenset(re.findall(r"(?<!^)\b(?:\d|[A-HJ-Z])\b", text))
+
+
+def _about_whom(fact: str) -> set[str]:
+    """The words a fact opens with that only name whose it is."""
+    m = _SUBJECT.match(fact)
+    return {stem(w) for w in _words(m[1])} - _TASTE - _AGAINST - {"user"} if m else set()
+
+
 def _index(conn, table: str, columns: str) -> None:
     """SQLite's own word search (FTS5) over a table, kept in step by
     triggers and filled from what's there the first time."""
@@ -173,12 +212,9 @@ class Memory:
     def remember(self, topic: str, fact: str, kind: str = "user") -> str:
         topic = topic.strip().lower()
         now = time.time()
-        cur = self.conn.execute(
-            "SELECT id FROM facts WHERE topic=? AND lower(fact)=?",
-            (topic, fact.strip().lower()),
-        )
-        if cur.fetchone():
-            return f"Already noted under '{topic}'."
+        if (known := self.known(fact)) is not None:
+            return f"Already noted: {known}"
+        near = self.also_about(fact)
         self.conn.execute(
             "INSERT INTO facts (topic, fact, kind, created, updated) VALUES (?,?,?,?,?)",
             (topic, fact.strip(), kind if kind in KINDS else "user", now, now),
@@ -187,7 +223,40 @@ class Memory:
             self.conn.execute("DELETE FROM facts WHERE kind='joke' AND id NOT IN "
                               "(SELECT id FROM facts WHERE kind='joke' ORDER BY id DESC LIMIT ?)", (MAX_JOKES,))
         self.conn.commit()
-        return f"Noted under '{topic}'."
+        return f"Noted under '{topic}'." + (
+            " Also on file about the same thing (if it's out of date now, forget it): "
+            + "; ".join(f'"{f}"' for f in near) if near else "")
+
+    def known(self, fact: str, me: str = "") -> str | None:
+        """The fact on file that says the same, whoever's name it opens with:
+        "Kunal prefers chai over coffee" and "Kunal Kalkotwar prefers chai
+        over coffee." were both kept (1 Jan), and only one of them deleted."""
+        about, pro, _taste = _gist(fact)
+        whom, mine = _about_whom(fact), {stem(w) for w in _words(me)}
+        for r in self.conn.execute("SELECT fact FROM facts WHERE kind NOT IN ('document', 'build')"):
+            if r["fact"].strip().lower() == fact.strip().lower():
+                return r["fact"]
+            if _details(r["fact"]) != _details(fact):
+                continue
+            theirs, their_pro, _t = _gist(r["fact"])
+            who = _about_whom(r["fact"])
+            same_person = whom == who or (whom and who and (whom < who or who < whom)) or not (whom | who) - mine
+            if about - whom and pro == their_pro and about - whom == theirs - who and same_person:
+                return r["fact"]
+        return None
+
+    def also_about(self, fact: str) -> list[str]:
+        """Other facts of taste about the same thing: the new one may replace them."""
+        about, _pro, taste = _gist(fact)
+        about = about - _about_whom(fact)
+        if not taste:
+            return []
+        found = []
+        for r in self.conn.execute("SELECT fact FROM facts WHERE kind IN ('user', 'learned') ORDER BY updated DESC"):
+            theirs, _p, their_taste = _gist(r["fact"])
+            if their_taste and about & (theirs - _about_whom(r["fact"])):
+                found.append(r["fact"])
+        return found[:3]
 
     def joke(self, now: float) -> str | None:
         """A running joke not used in the last day, the longest unused first."""
@@ -285,21 +354,29 @@ class Memory:
 
     def forget(self, query: str) -> str:
         """Memories holding the phrase, automatic notes included; when none
-        does, those holding every one of its words (never just some)."""
-        like = f"%{query.strip().lower()}%"
-        if not query.strip():
-            return "Removed 0 item(s)."
-        cur = self.conn.execute(
-            "DELETE FROM facts WHERE lower(fact) LIKE ? OR lower(topic) LIKE ?",
-            (like, like),
-        )
-        gone = cur.rowcount
+        does, those holding every one of its words in any form (never just
+        some), and never a dislike for a like. Says which went, or plainly
+        that nothing did: told "cleared" when two notes about chai were still
+        there, the user asked four times (1 Jan)."""
+        phrase = " ".join(query.split())
+        rows = self.conn.execute("SELECT id, topic, fact FROM facts ORDER BY updated DESC").fetchall()
+        gone = []
+        if phrase:
+            at_a_word = re.compile(r"(?<!\w)" + re.escape(phrase), re.I)
+            gone = [r for r in rows if at_a_word.search(r["fact"]) or at_a_word.search(r["topic"])]
+        about, pro, taste = _gist(phrase)
+        if not gone and about:
+            for r in rows:
+                theirs, their_pro, _t = _gist(f"{r['fact']} {r['topic']}")
+                if about <= theirs and (not taste or pro == their_pro):
+                    gone.append(r)
         if not gone:
-            ids = [(r["id"],) for r in self._search("facts", "facts.id", _words(query), 100, " AND ")]
-            self.conn.executemany("DELETE FROM facts WHERE id=?", ids)
-            gone = len(ids)
+            near = [r["fact"] for r in rows if about & _gist(r["fact"])[0]][:3]
+            return (f"NOT DONE: nothing on file says '{phrase}', so nothing was removed. Tell the user that."
+                    + (" The closest: " + "; ".join(f'"{f}"' for f in near) + "." if near else ""))
+        self.conn.executemany("DELETE FROM facts WHERE id=?", [(r["id"],) for r in gone])
         self.conn.commit()
-        return f"Removed {gone} item(s)."
+        return f"Removed {len(gone)}: " + "; ".join(f'"{r["fact"][:120]}"' for r in gone[:6]) + "."
 
     def _profile_rows(self, skip=None, limit: int = 60) -> list[dict]:
         """The facts about the user sent with every request: the newest that

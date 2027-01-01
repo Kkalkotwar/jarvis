@@ -71,6 +71,7 @@ class Registry:
         # Whether this turn is clearly the owner's (jarvis.py, with voice ID):
         # morning_briefing tells anyone else only the weather.
         self.is_owner = lambda: True
+        self.voice_checked = lambda: False      # whether voices are told apart at all (jarvis.py)
         # The session's cache (core/cache.py, Phase 9), set by the brain when
         # it has one: solve_carefully keeps and reuses checked answers there.
         self.cache = None

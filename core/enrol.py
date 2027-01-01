@@ -166,7 +166,7 @@ def enrol(cfg) -> None:
     agree = report["agreement"]
     print(f"\n  Voiceprint saved ({report['sentences']} lines, {report['seconds']} s of speech).")
     print(f"  How alike your lines are, each against the rest: {min(agree):.2f} to {max(agree):.2f}"
-          f" (counted as you from {voice.accept:.2f})")
+          f" ({voice.accept:.2f} and up is clear)")
     if report["short"]:
         print("  Short answers against it: " + ", ".join(
             f"{w} {s:+.2f}" for w, s in zip([w for w, a in zip(SHORT, short) if a is not None],
@@ -237,8 +237,8 @@ def check(cfg) -> None:
         print("\n  No voiceprint yet: python jarvis.py --enrol-voice\n")
         return
     ears = _ears(cfg)
-    print(f"\n  Say anything, a few seconds at a time; anyone can try. Counted as you "
-          f"from {voice.accept:.2f}, not you below {voice.reject:.2f}. Ctrl-C to stop.")
+    print(f"\n  Say anything, a few seconds at a time; anyone can try. The more is said, the "
+          "surer it is. In a conversation it also goes by who spoke last. Ctrl-C to stop.")
     quiet = 0
     try:
         while quiet < 2:

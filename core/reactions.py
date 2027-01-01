@@ -125,6 +125,13 @@ def pick(ready: list, kind: str, kinds: dict[str, str]):
     return fits[0]
 
 
+_HELP_DESK = re.compile(
+    r"\W*(?:(?:just|please|so|and|feel free to|do) )*let me know "
+    r"(?:(?:if|whether) (?:you(?:'d| would) like|you (?:want|need|have|prefer)|any of (?:these|those|them|that))|"
+    r"(?:what|which)(?: one| ones)? (?:you(?:'d| would) (?:like|prefer)|you (?:want|need|think|prefer)))\b[^.?!,]{0,70}[.!]*\W*|"
+    r"\W*(?:so |and |now )?how (?:can|may|could|might) i (?:help|assist|be of (?:service|help|assistance))(?: you)?"
+    r"(?: (?:today|tonight|now|right now|further|this (?:morning|afternoon|evening)|with (?:that|anything)(?: else)?))*,?(?: \w+)?\?\W*|"
+    r"\W*if there(?:'s| is) anything else you(?:'d like| need| want)\b[^?]{0,50}", re.I)
 _CLOSER = re.compile(
     r"\W*(?:just |please )?let me know if (?:you (?:need|want|would like|have)|you'd like|there(?:'s| is))\s+"
     r"(?:anything|something) else\b.{0,40}|\W*(?:is there |do you need )?anything else\b[^?]{0,40}\?\W*", re.I)
@@ -133,7 +140,8 @@ _CLOSER = re.compile(
 def is_closer(sentence: str) -> bool:
     """"Let me know if you need anything else.": a help desk's line, not a
     friend's. PERSONA rules it out and the model says it all the same."""
-    return bool(_CLOSER.fullmatch((sentence or "").strip().replace("’", "'")))
+    line = (sentence or "").strip().replace("’", "'")
+    return bool(_CLOSER.fullmatch(line) or _HELP_DESK.fullmatch(line) and not re.search(r"\bme to\b", line))
 
 
 def without_opener(sentence: str, names: tuple[str, ...] = ()) -> str:

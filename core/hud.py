@@ -122,6 +122,8 @@ TOOL_LABELS = {
     "open_google": "Opening it in the browser",
     "build_ui": "Starting the display",
     "plan_route": "Planning the route",
+    "where_is": "Finding it on the map",
+    "show_page": "Bringing it back",
     "more_tools": "Getting more tools",
     "standing_answers": "Checking your standing answers",
     "drop_checked_answer": "Dropping the old answer",

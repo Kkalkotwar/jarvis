@@ -26,8 +26,8 @@ TOOLS = {tool: group for group, tools in {
     "files": "list_files find_files read_file write_file move_file delete_file drive_search drive_read drive_upload",
     "documents": "create_document add_to_document read_document fill_figure_slots remove_figure create_google_doc "
                  "add_to_google_doc create_google_slides",
-    "maps": "plan_route",
-    "screens": "show_visual build_ui list_visuals read_visual generate_image show_monitor",
+    "maps": "plan_route where_is",
+    "screens": "show_visual show_page build_ui list_visuals read_visual generate_image show_monitor",
     "data": "inspect_data chart_data quick_model create_google_sheet read_google_sheet add_rows_to_google_sheet",
     "builds": "delegate_to_claude refine_claude_job check_claude_jobs show_claude_job cancel_claude_job "
               "claude_edit_project claude_usage redirect_claude_job",

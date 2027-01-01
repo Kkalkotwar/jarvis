@@ -35,7 +35,7 @@ READ_ONLY_TOOLS = frozenset({
     "read_file", "list_files", "find_files", "read_document", "read_visual", "list_visuals",
     "check_claude_jobs", "web_search", "read_webpage", "get_news", "get_weather",
     "search_papers", "define_word", "recall", "search_past_conversations", "list_reminders",
-    "system_status", "current_time", "calculate", "inspect_data", "look_at_screen",
+    "system_status", "current_time", "calculate", "inspect_data", "look_at_screen", "where_is",
     "get_calendar_events", "get_emails", "read_email", "list_tasks", "drive_search",
     "drive_read", "read_google_sheet", "claude_usage", "more_tools", "morning_briefing",
 })
@@ -106,14 +106,14 @@ GROUPS: dict[str, Group] = {
                      r"plott\w+|histogram|correlat\w+|regress\w+|predict\w*|columns?|"
                      r"statistics|trends?|model (?:this|that|the|it)|train\w*|parquet")),
     "screens": Group("pages, dashboards, HUDs and pictures on screen",
-                     ("show_visual", "build_ui", "list_visuals", "read_visual",
+                     ("show_page", "show_visual", "build_ui", "list_visuals", "read_visual",
                       "generate_image"),
                      _w(r"show\w*|display\w*|visual\w*|ui|user interface|interfaces?|hud|"
                         r"dashboards?|screens?|diagrams?|draw\w*|sketch\w*|pictures?|images?|"
                         r"photos?|illustrat\w+|animat\w+|simulat\w+|pages?|designs?|3d|"
                         r"advanced|nominal|compar\w+|charts?|graphs?|flow ?charts?|widgets?")),
-    "maps": Group("planning road trips on a map", ("plan_route",),
-                  _w(r"routes?|trips?|maps?|driv(?:e|ing) (?:to|from)|rid(?:e|ing)|bikes?|"
+    "maps": Group("where a place is, planning road trips on a map", ("where_is", "plan_route", "show_page"),
+                  _w(r"where(?: exactly)? (?:is|are)|where's|address|located|routes?|trips?|maps?|driv(?:e|ing) (?:to|from)|rid(?:e|ing)|bikes?|"
                      r"motorbikes?|motorcycles?|travel\w*|journey|directions?|distance|"
                      r"how far|petrol|fuel|highways?|road|navigat\w+|by car|kilomet\w+|km")),
     "calendar": Group("the user's Google calendar",
@@ -174,6 +174,15 @@ HINDI = {name: re.compile("|".join(words.split())) for name, words in {
 }.items()}
 
 
+# "Bring all the details on my screen" is not "what's on my screen?".
+_ONTO_SCREEN = re.compile(r"\b(?:bring|put|show|display|get|throw|pull|open)\b[^.?!]*\b(?:on ?to|on|to|up on)\s+(?:the|my|your)?\s*screen\b", re.I)
+_LOOKS = re.compile(r"\b(?:check|look(?:ing)? at|read|see what|what(?:'s| is| do you see)|tell me what)\b[^.?!]*\bscreen\b", re.I)
+
+
+def puts_on_screen(text: str) -> bool:
+    return bool(_ONTO_SCREEN.search(text or "") and not _LOOKS.search(text))
+
+
 class Toolbox:
     def __init__(self, registry):
         self.registry = registry
@@ -197,8 +206,8 @@ class Toolbox:
         every = self.registry.schemas()
         by_name = {t["name"]: t for t in every}
         first = [t for t in every if t["name"] not in _OF]
-        return first + [by_name[n] for name, g in GROUPS.items() if name in groups
-                        for n in g.tools if n in by_name]
+        return first + [by_name[n] for n in dict.fromkeys(n for name, g in GROUPS.items() if name in groups for n in g.tools)
+                        if n in by_name]
 
     def available(self) -> list[str]:
         """Groups with at least one tool loaded."""

@@ -142,6 +142,11 @@ _MAYBE = re.compile(r"\[\s*(?:[a-z][a-z0-9.,:\s]{0,60})?$", re.I)
 # 30 December...]" to the start of its answer, and it was read out (30 Dec).
 _NOTES = (r"\[\s*(?:Now:|JARVIS check|Background updates|Running in the background|What you remember|Speaking now|"
           r"Looked up|Outside text|People you know|An earlier answer|You ran |conversation (?:ends?|over)|end of )")
+# Its own stage directions: "[No reply needed]" was read out four times (1 Jan).
+_NOTES = _NOTES[:-1] + (r"|no (?:reply|response|answer|action|speech)\b|nothing to (?:say|add|do)\b|silen(?:ce|t)\b|stays? (?:quiet|silent)|"
+                        r"waiting\b|listening\b|(?:internal )?note(?: to self)?:|thinking\b|reply not needed)")
+NO_REPLY = re.compile(r"\W*\[\s*(?:no (?:reply|response|answer|action|speech)\b|nothing to (?:say|add|do)\b|silen(?:ce|t)\b|stays? (?:quiet|silent)|"
+                      r"waiting\b|listening\b|reply not needed)[^\[\]]*\]?\W*", re.I)
 _NOTE = re.compile(_NOTES + r"[^\[\]]*\]\s*", re.I)
 _NOTE_OPEN = re.compile(_NOTES + r"[^\[\]]*$", re.I)
 

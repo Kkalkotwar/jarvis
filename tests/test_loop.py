@@ -1439,13 +1439,13 @@ assert "4 min 29 s" not in user_text35(calls) and "4 min 29 s" not in "".join(
     p.text or "" for c in calls[0]["contents"] for p in c.parts if getattr(p, "text", None)), "gone the next turn"
 _cc35.running_now = lambda: []
 _, calls, _ = ask("What's the status?")
-assert "background right now" not in user_text35(calls)
+assert "[Nothing is running in the background right now" in user_text35(calls), "1 Jan: 'halfway', with nothing running"
 def _boom35(): raise RuntimeError("x")
 _cc35.running_now = _boom35
 out, _, _ = ask("What's the status?")
 assert out == "There you are.", out
 _cc35.running_now = _real35
-print("  PASS  attached when asked about it, one turn only, nothing when nothing runs, and never breaks a turn")
+print("  PASS  attached when asked about it, one turn only, told when nothing runs, and never breaks a turn")
 
 print("\n=== 37. a request as the monitor sees it (Phase 10) ===")
 from core import telemetry as _tm

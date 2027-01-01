@@ -62,6 +62,7 @@ class TwoLines:
     def __init__(self, first, second, after: float = 0.6):
         self.lines, self.after = [first, second], after
         self._busy = {id(first): 0, id(second): 0}
+        self._quick = first             # the line that had the last sentence first
         self._guard = threading.Lock()
 
     @property
@@ -91,13 +92,16 @@ class TwoLines:
                 answer = e
             with self._guard:
                 self._busy[id(line)] -= 1
+                if out.empty() and not out.won and not isinstance(answer, BaseException):
+                    self._quick, out.won = line, True
             out.put(answer)
         threading.Thread(target=run, daemon=True, name="voice-line").start()
 
     def synthesize(self, text: str, voice: str, rate: str = "+0%", pitch: str = "+0Hz") -> bytes:
         with self._guard:               # one still busy with a lost sentence comes second
-            order = sorted(self.lines, key=lambda line: self._busy[id(line)])
+            order = sorted(self.lines, key=lambda line: (self._busy[id(line)], line is not self._quick))
         args, out = (text, voice, rate, pitch), queue.Queue()
+        out.won = False
         self._ask(order[0], args, out)
         asked = 1
         try:

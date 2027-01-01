@@ -21,12 +21,13 @@ from core import gemini, greeting, language
 from core import openai_chat, openrouter
 from core.router import SIMPLE_TOOLS, is_simple, limited_tools
 from core import guests, outside, panels, telemetry
-from core.toolbox import GROUPS, READ_ONLY_TOOLS, Toolbox
+from core.toolbox import GROUPS, READ_ONLY_TOOLS, Toolbox, puts_on_screen
 from core.window import wants_new_look
 from core.cache import INVALIDATES, age_words, args_key, looks_failed
 from core.config import known_folders
-from core.mood import LOVED, RULES, Marks, Mood
-from core.address import tidy
+from core.mood import LOVED, NO_REPLY, RULES, Marks, Mood
+from core.speech_stream import Once
+from core.address import Titles, right_title, tidy, title_of
 from core.language import LANGUAGES
 from core.lines import translated
 from core.consent import Declined, describe_action, parse_yes_no
@@ -45,10 +46,50 @@ _ABOUT_WORK = re.compile(r"\b(?:status|progress|happening|doing|build\w*|built|f
                          r"chang\w*|working|update\w*|going|yet|left)\b", re.I)
 
 
+# ... and a question about work, when nothing runs at all.
+_IS_IT_DONE = re.compile(r"\bare you (?:still |currently |even )?(?:working|doing|building|making|busy)\b|"
+                         r"\bwhat(?:'s| is| are) (?:you (?:doing|working)|(?:the )?(?:status|progress|happening|running))\b|\b(?:status|progress) of\b|"
+                         r"\bis (?:the |that |this |it|your |everything|all)[^.?!]{0,30}\b(?:done|ready|complete|completed|finished|running)\b|"
+                         r"\bhow (?:much|long)(?: more)?(?: time)? (?:(?:will|does|would|is|it|this|that) ){1,2}(?:take|left|need)\b[^.?!]{0,12}[.?!]*$|"
+                         r"\b(?:have|did) you (?:finish|complete|done)|\bin the background\b|\bwhen will (?:it|that|this) be\b", re.I)
+
+
 _ABOUT_ITSELF = re.compile(
     r"\bopen ?router\b|\b(?:which|what|whose) (?:ai |language )?models?\b(?=[^.?!]*\b(?:you|jarvis|using|running|read|used|we)\b)(?![^.?!]*\bshould i\b)|"
     r"\b(?:how (?:much|many)|what)\b[^.?!]*\bcredits?\b(?! cards?)[^.?!]*\b(?:left|used?|using|spent|remain\w*|have|will)\b|"
     r"\bare you (?:using|running on|powered by)\b|\byour (?:model|credits?)\b", re.I)
+
+
+# "Where is FC Road?" was answered from what the model thought it knew: Kalyani
+# Nagar, the other side of the city, with a jazz trio playing there (1 Jan). A
+# place by name goes to the map first. Things, people and "where were we" don't.
+_WHERE = re.compile(r"\bwhere(?:'s|’s|\s+(?:exactly\s+)?(?:is|are))\s+(?:exactly\s+|located\s+)?([^.?!]+)", re.I)
+_A_PLACE = re.compile(r"\b(?:road|street|station|airport|bakery|caf[eé]s?|restaurants?|hotels?|malls?|hospitals?|temples?|forts?|parks?|"
+                      r"schools?|colleges?|city|town|village|nearest|located)\b", re.I)
+_A_THING = re.compile(r"^(?:my|your|our|his|her|their|its?|that|this|those|these|every\w+|he|she|they|we|i|you|the (?:map|page|others?))\b|"
+                      r"\b(?:documents?|files?|folders?|reports?|e-?mails?|messages?|builds?|pages?|windows?|panels?|buttons?|settings?|"
+                      r"apps?|meetings?|reminders?|phones?|laptop|charger|keys?|wallet|you|we)\b", re.I)
+
+
+def asks_where(text: str, people=()) -> bool:
+    for m in _WHERE.finditer(text or ""):
+        what = m[1].strip()
+        known = {str(p).lower() for p in people} | {"jarvis"}
+        if what and not _A_THING.search(what) and what.split()[0].lower().strip(",'s") not in known \
+                and (re.search(r"\b[A-Z]", what) or _A_PLACE.search(what)):
+            return True
+    return False
+
+
+_EVENTS = re.compile(r"\b(?:events?|concerts?|gigs?|festivals?|exhibitions?|trivia nights?|comedy (?:nights?|shows?))\b", re.I)
+_DETAILS = re.compile(r"\b(?:details?|describe|more about|about (?:that|those|these|the)|what time|when (?:does|is|do)|tickets?)\b", re.I)
+_OWN_EVENTS = re.compile(r"\b(?:calendar|meetings?|schedule|add|move|change|delete|cancel|create|remind\w*|my (?:events?|next|day))\b", re.I)
+
+
+def asks_about_events(text: str) -> bool:
+    """More about what's on in town: an earlier search has one line on each,
+    and the model made up the rest (1 Jan: themed games, prizes, "cocktail specials")."""
+    return bool(_EVENTS.search(text or "") and _DETAILS.search(text) and not _OWN_EVENTS.search(text))
 
 
 def asks_about_itself(text: str) -> bool:
@@ -96,18 +137,21 @@ _DOING = (r"creating|drafting|writing|preparing|generating|building|making|addin
           r"working on|starting|having|spinning up|putting together|setting up|bringing up|"
           r"pulling up|rendering|designing|redesigning|rebuilding|mapping|plotting|upgrading|"
           r"engineering|assembling|compiling|launching|dispatching|deploying|constructing|"
-          r"sending|opening|loading")
+          r"sending|opening|loading|polishing|refining|replacing|swapping|refreshing|pulling|fetching|gathering|finalising|finalizing|pausing")
 _CLAIMS = re.compile(
     r"\b(i'?m on it|i am on it|"
     r"i'?ll (have|get|create|draft|prepare|make|write|build|generate|put|add|update|"
-    r"start|set up|send|run|open|save|insert|render|map|design|upgrade|bring up|pull up)\b|"
-    r"i(?: have|'ve) (created|drafted|written|added|updated|generated|saved|inserted|"
+    r"start|set up|send|run|open|save|insert|render|map|design|upgrade|bring up|pull|replace|swap|polish|pause|resume|finish|refresh|"
+    r"fix|remove|delete|change|switch|close|move|rename|keep an eye on)\b|"
+    r"i(?: have|'ve) (?:just |now |already |also )?(finished|completed|swapped|paused|polished|refreshed|pulled|created|drafted|written|added|updated|generated|saved|inserted|"
     r"replaced|started|made|built|opened|sent|noted|remembered|recorded|sorted|changed|adjusted|switched|fixed|arranged|"
     r"scheduled|booked|turned|granted|given|deleted|removed|cleared|moved|renamed|closed|rendered|designed|redesigned|rebuilt|mapped|"
     r"plotted|upgraded|engineered|assembled|launched|dispatched|deployed|brought up|"
     r"pulled up|put together|set up)\b|"
     r"i(?:'m| am) (" + _DOING + r")\b|"
-    r"(?:^|[.!?]\s+)(?:" + _DOING + r")\b[^.!?]{0,140}\b(?:now|immediately|right away)\b|"
+    r"(?:^|[.!?]\s+)(?:just |still )?(?:" + _DOING + r")\b[^.!?]{0,140}\b(?:now|immediately|right away|for you)\b|"
+    r"\b(?:it|that|this|everything)(?:'ll| will) be (?:done|ready|up|finished|fixed)\b|"
+    r"\b(?:is|are|'s|'re) now (?:saved|stored|kept|fixed|done|ready|replaced|removed|deleted|cleared|closed)\b|"
     # Any "I am <doing> ... now" ("I am initiating the interface build now"),
     # but not JARVIS's ordinary states.
     r"i(?:'m| am) (?!standing|waiting|listening|keeping|happy|glad|afraid|sorry|looking forward)"
@@ -149,6 +193,7 @@ SEARCHED_ENOUGH = ("Not run: that's enough searches for one request. Answer with
                    "have, and say so if it isn't enough.")
 
 
+KEPT_LONGER = {"web_search": 1200}   # "what were those events again?", and it made them up
 RESULT_KEPT = 400           # characters of a tool result, once it's over two turns old
 _SHORTENED = " [shortened: look it up again if you need the rest]"
 
@@ -161,8 +206,9 @@ def shorten_old_results(messages: list[dict]) -> None:
     if len(turns) < 3:
         return
     for m in messages[:turns[-2]]:
-        if m["role"] == "tool" and len(str(m["content"])) > RESULT_KEPT + len(_SHORTENED):
-            m["content"] = str(m["content"])[:RESULT_KEPT] + _SHORTENED
+        kept = KEPT_LONGER.get(m.get("tool_name"), RESULT_KEPT)
+        if m["role"] == "tool" and len(str(m["content"])) > kept + len(_SHORTENED):
+            m["content"] = str(m["content"])[:kept] + _SHORTENED
             if m.get("orders") and not outside.orders_in(m["content"]):
                 del m["orders"]         # the hidden orders went with the rest
 
@@ -252,6 +298,9 @@ just to double-check data you already received — that only slows you down.
 - If a search doesn't find it, rephrase once at most, then say what you found: \
 every extra search costs {user} seconds of waiting.
 - If a tool fails, say what broke in one plain sentence.
+- About places, shops, events, times and prices, say only what a lookup in this \
+conversation says. What it doesn't say, look up, or say you don't know: never fill \
+in an address, a programme or what a place is like. Ask about a name you don't know.
 - {outside_rule}
 - Only report what tool results confirm. If a step failed or {user} declined \
 it, say that part didn't happen; never describe it as done.
@@ -320,6 +369,7 @@ class Brain:
         self._outcome = "done"
         self._cancel = threading.Event()   # set by cancel() when the user cuts in
         self._emit = _ignore               # the current turn's on_text, if any
+        self._titles = Titles("", _ignore)
         self.timing: dict = {}
         self._greeting: dict = {}          # why a greeting is due this turn (core/greeting.py)
         # The one language replies are in (core/language.py): set when the
@@ -410,6 +460,7 @@ class Brain:
             if isinstance(part, str):
                 emit(part)
                 continue
+            self._titles.flush()            # the words before the mark keep the voice before it
             self.mood_now.felt(part, time.time())
             if self.on_feeling is not None:
                 try:
@@ -476,10 +527,16 @@ class Brain:
                 m["groups"] = sorted(set(m["groups"]) | set(groups))
                 break
 
-    def _config(self) -> types.GenerateContentConfig:
-        """The request's settings, with the tools of this turn's groups."""
+    def _tools_now(self, user_text: str) -> list[dict]:
         tools = self._shown(self.registry.schemas() if self.toolbox is None or self._for_guest
                             else self.toolbox.schemas(self._groups))
+        if puts_on_screen(user_text):       # it looked at the screen instead (1 Jan)
+            tools = [t for t in tools if t["name"] != "look_at_screen"]
+        return tools
+
+    def _config(self) -> types.GenerateContentConfig:
+        """The request's settings, with the tools of this turn's groups."""
+        tools = self._tools_now(getattr(self.registry, "user_text", ""))
         # Going round in circles: no more calls. The tools stay listed, so
         # Google's prompt cache still fits.
         off = {} if not self._no_tools else {"tool_config": types.ToolConfig(
@@ -974,6 +1031,8 @@ class Brain:
             self._span = None
             if self.cache is not None:
                 self.timing["cache"] = self.cache.turn
+            if not self._cancel.is_set():
+                self._titles.flush()
             self._emit = _ignore
             self.registry.speak = lambda _text: False
             if self._greeting and reply and not self._cancel.is_set():
@@ -1014,7 +1073,7 @@ class Brain:
     def _think(self, user_text: str, on_text, t0: float, on_tool=None, on_tool_done=None) -> str:
         streaming = on_text is not None and bool(self.cfg.get("voice.streaming", True))
 
-        def emit(text: str) -> None:
+        def passed_on(text: str) -> None:
             if not text or on_text is None:
                 return
             if self.timing["first_text"] is None and text.strip():
@@ -1023,7 +1082,9 @@ class Brain:
                 on_text(text)
             except Exception as e:      # a speech problem must not break the turn
                 print(f"   [voice] {e}")
-        self._emit = emit
+        # Who is being spoken to is known from the voice, not left to the model.
+        self._titles = Titles(self.cfg.address_as, passed_on)
+        emit = self._emit = self._titles.feed
 
         def tool_speaks(text: str) -> bool:
             """For a tool that streams its answer straight to the user."""
@@ -1075,7 +1136,7 @@ class Brain:
             self.messages[-1]["orders"] = looked_up
         # Kept out of the content, like memories: never for the second service.
         known = {} if guest else {"people": self._people_for(user_text), "memory": self._memories_for(user_text)}
-        memories = "" if guest else self._whose_words() + briefing + under_way + "".join(known.values())
+        memories = "" if guest else self._whose_words() + self._who_is_who(user_text) + briefing + under_way + "".join(known.values())
         if self._also:
             self.messages[-1]["by"] = self._also.name
         if known.get("people"):                 # "add Vaishnavi as a user": what it may need
@@ -1086,6 +1147,11 @@ class Brain:
         elif not guest and getattr(self.registry, "look", None) and self.registry.get("show_monitor") and wants_new_look(user_text):
             self._add_groups(["builds"])
             self._must, mode = "show_monitor", "google"
+        elif self.registry.get("where_is") and asks_where(user_text, () if guest else self._known_names()):
+            self._add_groups(["maps"])
+            self._must, mode = "where_is", "google"
+        elif self.registry.get("web_search") and asks_about_events(user_text):
+            self._must, mode = "web_search", "google"
         if self.on_remembered is not None:
             for part in (k for k, v in known.items() if v):
                 self.on_remembered(part)
@@ -1105,16 +1171,31 @@ class Brain:
         self._log("user", user_text)
         self._trim()
 
+        said: list[str] = []        # this turn so far: a later reply doesn't say it again
         final_text = ""
         config, config_for = self._config(), (set(self._groups), False, self._must)
 
         checked = quiet = False     # the claimed-action check, once per turn
+        skipped = 0                 # times a step that had to call a tool didn't
+
+        def look_first(tool: str) -> None:
+            """It answered from memory, or the service refused that: nothing was
+            said. Once more with a plain reminder, then however it likes."""
+            nonlocal skipped
+            skipped += 1
+            self._must = tool if skipped == 1 else ""
+            self.messages.append({"role": "user", "nudge": True, "content": f"[Look it up first: call {tool}, then answer "
+                                  "from what it returns alone.]"})
+
+        def drop_reminder() -> None:
+            self.messages[:] = [m for m in self.messages if not m.get("nudge")]
         retried = False             # an answer that never came: asked for once more
         for _hop in range(12):  # generous ceiling on tool chaining
             if self._cancel.is_set():
                 return self._interrupted("", None)
             if (self._groups, self._no_tools, self._must) != config_for:    # more_tools, a check, a repeat
                 config, config_for = self._config(), (set(self._groups), self._no_tools, self._must)
+            once = Once(said, emit)
             try:
                 # Google resting altogether: don't make the user wait for it again.
                 if mode == "google" and self._limited_ok() and self.llm.all_resting():
@@ -1127,7 +1208,7 @@ class Brain:
                     try:
                         # Nothing of the check's reply is said as it comes: "OK" must never
                         # be spoken. Streamed all the same, so cutting in ends it at once.
-                        got = self._call_model(config, streaming, (lambda _text: None) if quiet else emit)
+                        got = self._call_model(config, streaming, _ignore if quiet or self._must else once.feed)
                         self._google_answered()
                     except gemini.AllModelsBusy as e:
                         got = self._ask_second("limited", user_text) if self._limited_ok() else None
@@ -1139,17 +1220,24 @@ class Brain:
                         m["mode"] = mode
                         break
                 call_parts, text, cand, used, cut = got
+                text = right_title(text, self.cfg.address_as)
                 self.timing["service"] = mode
                 if mode != "google" and text:
+                    self._no_reply = bool(NO_REPLY.fullmatch(text))
                     marks = Marks()
                     parts = marks.feed(text) + marks.flush()
                     text = "".join(p for p in parts if isinstance(p, str))
                     say_it = streaming and not quiet and not cut
-                    self._heard_marks(parts, emit if say_it else _ignore)
+                    self._heard_marks(parts, once.feed if say_it else _ignore)
                     if say_it:
-                        emit("\n")
+                        once.feed("\n")
             except Exception as e:
+                drop_reminder()
                 partial = getattr(e, "partial_text", "")
+                if self._must and not self._cancel.is_set():
+                    print(f"   [model] {self._must} not called ({gemini.short_error(e)})")
+                    look_first(self._must)
+                    continue
                 if partial:     # it broke off mid-reply, after words were spoken
                     return self._end_turn(f"Sorry, {self.cfg.address()}, I lost the "
                                           f"connection there.", heard=partial)
@@ -1159,7 +1247,11 @@ class Brain:
                     continue
                 return self._end_turn(f"I couldn't reach my model just now, {self.cfg.address()}. "
                                       "Ask me again in a moment.")
-            self._must = ""
+            drop_reminder()
+            forced, self._must = self._must, ""
+            if forced and not call_parts and not cut:
+                look_first(forced)
+                continue
             if _hop == 0:
                 self.timing["cached_tokens"] = getattr(self, "_cached_tokens", None)
             if cut and quiet:           # the answer was already heard: only the check goes
@@ -1183,7 +1275,8 @@ class Brain:
                     self.messages.pop()             # the check: nothing needed doing
                     break
                 else:
-                    emit(text.strip() + "\n")       # a real correction: say it
+                    once.feed(text.strip() + "\n")       # a real correction: say it
+            said = once.done()
 
             if not call_parts and not text.strip():
                 # Nothing usable came back: a length cut-off, a garbled tool
@@ -1192,6 +1285,10 @@ class Brain:
                     self.messages.append({"role": "model", "model": used,
                                           "function_calls": [], "text": final_text})
                     break
+                if self._no_reply and "?" not in user_text:     # "[No reply needed]": then none
+                    self.messages.append({"role": "model", "model": used, "function_calls": [], "text": "Okay."})
+                    self._outcome = "done"
+                    return ""
                 if not retried and self._worth_retrying(cand):
                     retried, mode = True, "google" if mode == "simple" else mode
                     continue
@@ -1313,7 +1410,7 @@ class Brain:
         """What runs in the background, from its own records, when the request
         asks about it. Without it the model made the answer up ("compiling",
         "queued", "five minutes or so": 29 Dec)."""
-        if not _ABOUT_WORK.search(user_text):
+        if not _ABOUT_WORK.search(user_text) and not _IS_IT_DONE.search(user_text):
             return ""
         try:
             from core import background
@@ -1323,7 +1420,11 @@ class Brain:
             print(f"   [builds] {e}")
             return ""
         if not work:
-            return ""
+            # "Halfway through stretch three", with nothing running (1 Jan).
+            return ("[Nothing is running in the background right now: no build, document, map or anything else, and nothing "
+                    "was left to carry on by itself. If they ask how work is going, tell them that plainly, and what this "
+                    "conversation shows was finished or never started. Never give a step, a time or a share.]\n\n"
+                    if _IS_IT_DONE.search(user_text) else "")
         return ("[Running in the background right now, from its own records: " + " ".join(work) +
                 " It's your own work: there's no team, nobody else is on it. If they ask how it's going, say the "
                 "step it's at and how long it has run, only what this says, never that it's nearly done. How long is "
@@ -1344,6 +1445,33 @@ class Brain:
         return f"[{owner} is speaking again.]\n\n" if before else ""
 
     _also, _spoke_last = None, ""
+    _no_reply = False       # the model's last reply was only "[No reply needed]"
+
+    _ABOUT_WHO = re.compile(r"\b(?:as an? |a |the |your )guest\b(?! house)|\bguest mode\b|\bwho(?:'s| is| am)? (?:i|i am|i'm|me|speaking|talking|this is)\b|"
+                            r"\bwhose voice\b|\bvoices?\b[^.?!]{0,30}\b(?:saved|stored|kept|know|knows|recogni[sz]\w*)\b|"
+                            r"\b(?:know|recogni[sz]\w*|saved?|stored?)\b[^.?!]{0,20}\b(?:voices?|me|my name)\b|\baccess\b|"
+                            r"\b(?:ma['\u2019]?am|madam|mam)\b|\b(?:call|address|say|saying|said)\b[^.?!]{0,20}\bsir\b", re.I)
+
+    def _who_is_who(self, user_text: str) -> str:
+        """Who is speaking, whose voices are kept and who has access, when the
+        request is about that. Left to guess, it said "I've switched back from
+        guest mode" and that a voice was saved when nothing had been (1 Jan)."""
+        if not self._ABOUT_WHO.search(user_text) or not self.registry.voice_checked():
+            return ""
+        owner, now = self.cfg.user_name, self._also
+        try:
+            cards = self.memory.people()
+            known = [f"{c['name']}: " + (f'called "{title_of(c)}", ' if title_of(c) else "")
+                     + ("the same access as " + owner if c.get("access") == "full" else "no more access than a guest")
+                     + (", voice kept" if self.registry.knows_voice(c["id"]) else ", voice not kept") for c in cards]
+        except Exception as e:                  # never at the cost of a turn
+            print(f"   [people] {e}")
+            return ""
+        return (f"[From the voice check, not from you: this message is {now.name if now else owner}'s, who is no guest. "
+                f'{owner} is called "{self.cfg.owner_address}"' + (f', now and then "{also}". ' if (also := self.cfg.owner_also) else ". ")
+                + f"People you know: {'; '.join(known) or 'nobody else'}. Anybody else is a guest. It's decided afresh from every "
+                "sentence's voice; a short one can be mistaken. There's no guest mode for you to switch, and a voice is only "
+                "kept by remember_voice or trust_person: say only what this says.]\n\n")
 
     def _memories_for(self, user_text: str) -> str:
         """The memories this request is about, for Google's copy of the
@@ -1373,6 +1501,12 @@ class Brain:
         except Exception as e:                  # never at the cost of a turn
             print(f"   [people] {e}")
             return False
+
+    def _known_names(self) -> list[str]:
+        try:
+            return [self.cfg.user_name, *(c["name"] for c in self.memory.people())]
+        except Exception:
+            return []
 
     def _people_for(self, user_text: str) -> str:
         """The cards of the people this request names, for Google only."""
@@ -1475,7 +1609,8 @@ class Brain:
         last chunk holds an empty or signature-only part, which is skipped."""
         contents = lambda model: [self._to_content(m, model) for m in self.messages]  # noqa: E731
         self._cached_tokens = None
-        marks, texts = Marks(), []          # the hidden marks go no further than here
+        marks, texts, raw = Marks(), [], ""         # the hidden marks go no further than here
+        self._no_reply = False
 
         def heard(parts: list) -> None:
             texts.extend(p for p in parts if isinstance(p, str))
@@ -1486,7 +1621,9 @@ class Brain:
             cand = resp.candidates[0] if resp.candidates else None
             content = getattr(cand, "content", None)
             parts = (getattr(content, "parts", None) or []) if content else []
-            heard(marks.feed("".join(p.text for p in parts if p.text)) + marks.flush())
+            raw = "".join(p.text for p in parts if p.text)
+            self._no_reply = bool(NO_REPLY.fullmatch(raw))
+            heard(marks.feed(raw) + marks.flush())
             return [p for p in parts if p.function_call], "".join(texts), cand, used, False
 
         calls, cand, used = [], None, None
@@ -1502,6 +1639,7 @@ class Brain:
                     if p.function_call:
                         calls.append(p)
                     elif p.text and not getattr(p, "thought", False):
+                        raw += p.text
                         heard(marks.feed(p.text))
                 if self._cancel.is_set():
                     return calls, "".join(texts), cand, used, True
@@ -1519,6 +1657,7 @@ class Brain:
         if self._cancel.is_set():       # cut in before a word came, or on the last one
             return calls, "".join(texts), cand, used, True
         heard(marks.flush())
+        self._no_reply = bool(NO_REPLY.fullmatch(raw))
         if texts:
             emit("\n")      # this hop's text is complete: speak its last sentence now
         return calls, "".join(texts), cand, used, False

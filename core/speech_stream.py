@@ -7,6 +7,7 @@ mid-word sounds broken, and one piece per reply means waiting for all of it.
 
 from __future__ import annotations
 
+import difflib
 import re
 
 # Words whose trailing dot isn't a sentence end ("Dr. Rao", "e.g. this").
@@ -15,7 +16,7 @@ _ABBREVIATIONS = {"mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "e.g",
 # A sentence end: . ! ? … or the Devanagari danda । ॥ (Hindi and Marathi
 # replies), optionally closing quotes/brackets, then space.
 _END = re.compile(r"[.!?…।॥]+[\"')\]*_`]*(?=\s)")
-_SOFT = re.compile(r"[,;:]\s|\s[-–—]\s")
+_SOFT = re.compile(r"[,;:]\s|\s[-–—]\s|[–—](?=\w)")         # "Sir—it's open" has no spaces
 
 _LINK = re.compile(r"!?\[([^\]]+)\]\([^)\s]*\)")
 _LINE_MARK = re.compile(r"^\s*(?:#{1,6}\s+|[-*•+]\s+|>\s+|(?:[-*_]\s*){3,}$)", re.M)
@@ -33,6 +34,61 @@ def spoken(text: str) -> str:
     text = _LINE_MARK.sub("", _LINK.sub(r"\1", text or ""))
     text = _HUM.sub(lambda m: m[1] + (m[2] or "").upper(), text)
     return _EMPHASIS.sub("", text.replace("**", "*")).replace("`", "").strip()
+
+
+_ENDS = re.compile(r"[.!?।…]+[\"')\]]*(?:\s+|$)|\n")
+
+
+def _same_words(a: str, b: str) -> bool:
+    """Nearly the same sentence. In a short one every word counts: "opened in
+    Chrome" isn't "opened in Edge"."""
+    x, y = (re.findall(r"[\w\u0900-\u097f]+", s.lower().replace("’", "").replace("'", "")) for s in (a, b))
+    if min(len(x), len(y)) < 2:
+        return False
+    alike = difflib.SequenceMatcher(None, x, y, autojunk=False).ratio()
+    return alike >= (0.8 if min(len(x), len(y)) >= 8 else 0.95)
+
+
+class Once:
+    """Passes a reply's text on, without the sentences the same turn has said
+    already: asked again after a tool or a check, the model starts over
+    ("Opening it now, Sir." twice, 1 Jan). What one reply repeats itself stays."""
+
+    def __init__(self, said: list[str], emit):
+        self.said, self.emit, self.now = said, emit, []
+        self._held, self._through = "", False
+
+    def feed(self, text: str) -> None:
+        if not self.said:                       # the first reply: nothing held back
+            self.now.append(text)
+            self.emit(text)
+            return
+        self._held += text
+        while (m := _ENDS.search(self._held)) and (m.end() < len(self._held) or m[0][-1].isspace()):
+            sentence, self._held = self._held[:m.end()], self._held[m.end():]
+            self._pass(sentence)
+        if self._held and (self._through or len(self._held) > 50 and not self._may_repeat(self._held)):
+            self._through = True                # a new sentence: no need to wait for its end
+            self.now.append(self._held)
+            self.emit(self._held)
+            self._held = ""
+
+    def _pass(self, sentence: str) -> None:
+        through, self._through = self._through, False
+        if not through and any(_same_words(sentence, s) for s in self.said):
+            return
+        self.now.append(sentence)
+        self.emit(sentence)
+
+    def _may_repeat(self, start: str) -> bool:
+        return any(difflib.SequenceMatcher(None, s[:len(start)].lower(), start.lower()).ratio() > 0.6 for s in self.said)
+
+    def done(self) -> list[str]:
+        """The reply is complete: what has been said so far, sentence by sentence."""
+        if self._held:
+            self._pass(self._held)
+            self._held = ""
+        return self.said + [s.strip() for s in re.split(r"(?<=[.!?।…])\s+|\n", "".join(self.now)) if s.strip()]
 
 
 class SentenceSplitter:
@@ -61,7 +117,7 @@ class SentenceSplitter:
         # user): "...in London," | "Boss, with a high of 13" sounded choppy,
         # so the cut moves past it: "...in London, Boss," | "with a high...".
         words = [re.escape(w) for w in keep_with if w]
-        self._keep = (re.compile(r"\s*(?:" + "|".join(words) + r")\b[,.!?;:]", re.I)
+        self._keep = (re.compile(r"\s*(?:" + "|".join(words) + r")\b(?:[,.!?;:]|\s?[–—])", re.I)
                       if words else None)
         self._buf = ""
         self._first = True

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -105,7 +106,42 @@ def open_app(name: str) -> str:
         return f"Couldn't open {name}: {e}"
 
 
-def close_app(name: str) -> str:
+_BROWSERS = re.compile(r"chrome|msedge|\bedge\b|firefox|brave|opera|vivaldi|safari|browser", re.I)
+_BROWSER_ASKED = re.compile(r"\b(?:chrome|edge|firefox|brave|opera|vivaldi|safari|browser|internet|everything|all (?:the |my |of )*(?:tabs|windows|programs|apps))\b", re.I)
+
+
+def _ask_to_close(pids: list[int], wait: float = 2.5) -> tuple[int, list[int]]:
+    """Windows: ask these programs' windows to close, as clicking the cross
+    does. (how many had a window, those still open after `wait`): one that
+    asks whether to save stays."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    def windows() -> dict[int, list[int]]:
+        found: dict[int, list[int]] = {}
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def each(hwnd, _):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in pids and user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd):
+                found.setdefault(pid.value, []).append(hwnd)
+            return True
+        user32.EnumWindows(each, 0)
+        return found
+    first = windows()
+    for hwnds in first.values():
+        for hwnd in hwnds:
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)         # WM_CLOSE
+    left, until = first, time.monotonic() + wait
+    while left and time.monotonic() < until:
+        time.sleep(0.1)
+        left = windows()
+    return len(first), list(left)
+
+
+def close_app(name: str, said: str | None = None) -> str:
+    """`said`: the user's own words, None when there are none to go by."""
     try:
         import psutil
 
@@ -113,17 +149,24 @@ def close_app(name: str) -> str:
         if page := visuals.close_page(name):            # one of JARVIS's own
             return f"Closed the page {page}."
 
-        killed = 0
-        needle = name.strip().lower()
-        for p in psutil.process_iter(["name"]):
-            pname = (p.info.get("name") or "").lower()
-            if needle in pname:
+        if said is not None and _BROWSERS.search(name) and not _BROWSER_ASKED.search(said):
+            # 1 Jan: "don't open the Google Maps" closed his whole browser.
+            return ("NOT closed: that would shut the whole browser and every tab in it, and the user didn't ask for that. One "
+                    "tab can't be closed from here: say so if that's what they wanted.")
+        needle = {"word": "winword", "edge": "msedge", "powerpoint": "powerpnt"}.get(name.strip().lower(), name.strip().lower())
+        found = [p for p in psutil.process_iter(["name"]) if needle and needle in (p.info.get("name") or "").lower()]
+        killed = len(found)
+        had, left = _ask_to_close([p.pid for p in found]) if found and OS == "Windows" else (0, [])
+        if left:
+            return (f"NOT closed yet: {name} is still open, most likely asking whether to save something. Tell the user to "
+                    "answer it on the screen.")
+        if not had:                                     # nothing on screen to ask: ended
+            for p in found:
                 try:
                     p.terminate()
-                    killed += 1
                 except Exception:
-                    pass
-        return f"Closed {killed} process(es) matching '{name}'." if killed \
+                    killed -= 1
+        return f"Closed {name}." if killed > 0 \
             else (f"NOT closed: no program or page called '{name}' is open. Tell the user nothing was "
                   "closed; never say it was.")
     except Exception as e:
@@ -559,8 +602,9 @@ def register(reg) -> None:
             "notepad, terminal, settings...).",
             obj({"name": s("Application name.")}, ["name"]), open_app)
 
-    reg.add("close_app", "Force-quit an application by name.",
-            obj({"name": s("Application or process name.")}, ["name"]), close_app)
+    reg.add("close_app", "Close a whole program by name (one asking to save stays open), or one of your own pages. "
+            "Only when the user asks for that program to be closed: closing the browser closes all their tabs.",
+            obj({"name": s("Application or process name.")}, ["name"]), lambda name: close_app(name, reg.user_text or None))
 
     reg.add("open_url", "Open a website in the default browser.",
             obj({"url": s("URL or domain.")}, ["url"]), open_url)
@@ -589,7 +633,7 @@ def register(reg) -> None:
 
     reg.add("look_at_screen", "Actually LOOK at what's on screen and answer a "
             "question about it. Use for 'what am I looking at', 'read this error', "
-            "'summarise this page'.",
+            "'summarise this page'. Not for putting something on the screen.",
             obj({"question": s("What to determine from the screen.")}),
             look_at_screen)
 

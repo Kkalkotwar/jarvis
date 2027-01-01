@@ -34,6 +34,7 @@ LINES: dict[str, dict[str, str]] = {
     "Of course. Say {name} when you need me.": {
         _H: "ज़रूर। जब ज़रूरत हो, {name} बोलिएगा।", _M: "नक्की. गरज लागली की {name} म्हणा."},
     "Standing by, {addr}.": {_H: "मैं यहीं हूँ, {addr}।", _M: "मी इथेच आहे, {addr}."},
+    "Yes?": {_H: "जी?", _M: "हो?"},
     "Yes, {addr}?": {_H: "जी, {addr}?", _M: "हो, {addr}?"},
     "My {service} credit has run out, {addr}. Top it up and I'm back.": {
         _H: "{addr}, मेरा {service} का क्रेडिट ख़त्म हो गया है। उसे भर दीजिए, मैं वापस आ जाऊँगा।",
